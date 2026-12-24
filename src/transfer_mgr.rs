@@ -43,11 +43,16 @@ mod outgoing;
 mod peers;
 
 pub(crate) use offers::ReceivedOffer;
+pub(crate) use outgoing::FileLimitError;
 
 /// Selang minimum antar event progres per tawaran (4 Hz).
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
-/// Lama menunggu `TransferAnswer` (pengirim) atau keputusan pengguna (penerima).
+/// Time to receive a decision or an initial destination preparation report.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Only newly staged entries extend the inactivity timer. Even a progressing
+/// transfer must finish setup within four minutes of the first acknowledgment.
+const SETUP_IDLE: Duration = Duration::from_secs(60);
+const SETUP_LIMIT: Duration = Duration::from_secs(240);
 /// Time for a receiver to choose names for staged entries.
 pub const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Antrean lokal `SendFiles` yang menunggu slot (di luar 2 transfer aktif).
@@ -415,6 +420,7 @@ enum Phase {
 #[derive(Clone, Debug)]
 enum TerminalRecord {
     Done(Message),
+    Rejected(RejectReason),
     Cancelled(CancelReason),
 }
 
@@ -422,6 +428,12 @@ struct RetainedReply {
     purpose: Purpose,
     record: TerminalRecord,
     at: Instant,
+}
+
+struct DestinationSetup {
+    prepared: u32,
+    limit: Instant,
+    last_report: Instant,
 }
 
 struct Xfer {
@@ -444,6 +456,10 @@ struct Xfer {
     done: u64,
     flags: JobFlags,
     deadline: Option<Instant>,
+    setup: Option<DestinationSetup>,
+    // A reconnect may replay verification or a final receipt. A retry of
+    // an unanswered offer has no earlier data phase to replay.
+    data_accepted: bool,
     // Fixed once the first conflict appears. While a retry is publishing, the
     // worker has its own I/O timeout and the choice timer is not scheduled.
     conflict_deadline: Option<Instant>,
@@ -459,6 +475,39 @@ struct Xfer {
 }
 
 impl Xfer {
+    /// Enter the preparation phase or record actual progress. A hub receives
+    /// counts from the destination and forwards a bounded stream upstream.
+    fn prepare_destination(&mut self, now: Instant, prepared: u32, out: &mut Vec<Effect>) -> bool {
+        if self.purpose == Purpose::Clipboard || prepared as usize > self.entries.len() {
+            return false;
+        }
+        let first = self.setup.is_none();
+        let setup = self.setup.get_or_insert_with(|| DestinationSetup {
+            prepared,
+            limit: now + SETUP_LIMIT,
+            last_report: now,
+        });
+        if !first && prepared <= setup.prepared {
+            return false;
+        }
+        setup.prepared = prepared;
+        self.phase = Phase::Preparing;
+        self.deadline = Some((now + SETUP_IDLE).min(setup.limit));
+        if self.role != Role::Out
+            && (first || now.saturating_duration_since(setup.last_report) >= PROGRESS_INTERVAL)
+        {
+            setup.last_report = now;
+            out.push(Effect::Send {
+                peer: self.peer,
+                msg: Message::TransferPreparing {
+                    offer: self.offer,
+                    prepared,
+                },
+            });
+        }
+        true
+    }
+
     /// A relay has no resumable data channel at the hub or either endpoint.
     fn relayed(&self) -> bool {
         match self.role {
@@ -521,6 +570,15 @@ fn top_level(entries: &[EntryWire]) -> Vec<(u32, String)> {
     crate::transfer_manifest::top_level_entries(entries.iter().map(|e| e.path.as_str()))
 }
 
+fn unfinished_names(
+    tops: Vec<(u32, String)>,
+    outcomes: &BTreeMap<u32, EntryOutcome>,
+) -> Vec<String> {
+    tops.into_iter()
+        .filter_map(|(idx, name)| (!outcomes.contains_key(&idx)).then_some(name))
+        .collect()
+}
+
 fn label_of<T>(items: &[T], name: impl FnOnce(&T) -> String) -> String {
     match items {
         [] => String::new(),
@@ -547,15 +605,16 @@ fn done_from(entries: &[EntryWire], total: u64, resume: Option<(u32, u64)>) -> O
     Some(before + off)
 }
 
-fn reject_text(why: RejectReason) -> &'static str {
-    match why {
-        RejectReason::Declined => "declined",
+fn rejection_state(why: RejectReason) -> TransferState {
+    let code = match why {
+        RejectReason::Declined => return TransferState::Declined,
         RejectReason::NoPermission => "no_permission",
         RejectReason::Busy => "busy",
         RejectReason::NoSpace => "no_space",
         RejectReason::InvalidManifest => "invalid_manifest",
         RejectReason::Unsupported => "unsupported",
-    }
+    };
+    TransferState::Failed { why: code.into() }
 }
 
 fn answer(
@@ -627,18 +686,15 @@ impl TransferMgr {
         if x.is_terminal() {
             return out;
         }
-        if x.phase == Phase::Conflict && x.deadline.is_some_and(|d| now >= d) {
-            self.expire_conflict(now, offer, &mut out);
-            return out;
+        if matches!(
+            x.phase,
+            Phase::Offered | Phase::AwaitUser | Phase::Preparing | Phase::Conflict
+        ) && x.deadline.is_some_and(|d| now >= d)
+        {
+            return self.tick(now);
         }
         if x.role == Role::In && x.phase == Phase::AwaitUser {
-            self.decline_in(
-                now,
-                offer,
-                RejectReason::Declined,
-                CancelReason::User,
-                &mut out,
-            );
+            self.decline_in(now, offer, RejectReason::Declined, &mut out);
             return out;
         }
         self.end(
@@ -775,7 +831,7 @@ impl TransferMgr {
                         why: "source_changed".into(),
                     },
                     CleanupReason::SourceChanged,
-                    Some(CancelReason::Error),
+                    Some(CancelReason::SourceChanged),
                     None,
                     &mut out,
                 );
@@ -805,7 +861,7 @@ impl TransferMgr {
     }
 
     /// Kewajiban M-2 untuk koneksi data masuk dari `peer` untuk `offer`: tawaran
-    /// ada dan milik `peer`, status menerima koneksi (`Offered`/`Accepted`;
+    /// ada dan milik `peer`, status menerima koneksi (`Offered`/`Preparing`/`Accepted`;
     /// `Suspended` yang belum dilanjutkan ditolak), belum kedaluwarsa, sekali
     /// pakai. Arah (`cx.data_dialer(peer).is_none()`) tetap diperiksa pemanggil.
     pub fn claim_data_connection(
@@ -823,13 +879,17 @@ impl TransferMgr {
             return Err(DataReject::Unknown);
         };
         let ok = match x.role {
-            Role::Out | Role::Relay => matches!(x.phase, Phase::Offered | Phase::Accepted),
+            Role::Out | Role::Relay => {
+                matches!(x.phase, Phase::Offered | Phase::Preparing | Phase::Accepted)
+            }
             Role::In => x.phase == Phase::Accepted,
         };
         if !ok {
             return Err(DataReject::BadState);
         }
-        if x.deadline.is_some_and(|d| now >= d) && x.phase == Phase::Offered {
+        if x.deadline.is_some_and(|d| now >= d)
+            && matches!(x.phase, Phase::Offered | Phase::Preparing)
+        {
             return Err(DataReject::Expired);
         }
         if x.claimed[leg] {
@@ -845,6 +905,38 @@ impl TransferMgr {
     }
 
     // ---------------------------------------------------------- waktu
+
+    /// The engine observes local save progress. If its deadline expires, use
+    /// the same timeout result on both endpoints as for a stalled data stream.
+    pub(crate) fn expire_verified(&mut self, now: Instant, offer: OfferId) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if self
+            .xfers
+            .get(&offer)
+            .is_some_and(|x| matches!(x.phase, Phase::Verified | Phase::Publishing))
+        {
+            self.expire_active(now, offer, &mut out);
+        }
+        out
+    }
+
+    fn expire_active(&mut self, now: Instant, offer: OfferId, out: &mut Vec<Effect>) {
+        let setup = self
+            .xfers
+            .get(&offer)
+            .is_some_and(|x| x.phase == Phase::Preparing && x.setup.is_some());
+        self.end(
+            now,
+            offer,
+            TransferState::Failed {
+                why: if setup { "setup_timeout" } else { "expired" }.into(),
+            },
+            CleanupReason::Expired,
+            Some(CancelReason::Timeout),
+            None,
+            out,
+        );
+    }
 
     /// Jam: lepas event progres tertahan, kedaluwarsakan `Suspended` (120 detik)
     /// dan tenggat jawaban, lupakan hasil terminal tersimpan dan tampilan lama.
@@ -874,26 +966,9 @@ impl TransferMgr {
                     | Phase::Verified
                     | Phase::Publishing
                     | Phase::Suspended,
-                ) => self.end(
-                    now,
-                    offer,
-                    TransferState::Failed {
-                        why: "expired".into(),
-                    },
-                    CleanupReason::Expired,
-                    Some(CancelReason::Timeout),
-                    None,
-                    &mut out,
-                ),
+                ) => self.expire_active(now, offer, &mut out),
                 (Role::In, Phase::Conflict) => self.expire_conflict(now, offer, &mut out),
-                (Role::In, Phase::AwaitUser) => self.decline_in(
-                    now,
-                    offer,
-                    RejectReason::Declined,
-                    CancelReason::Timeout,
-                    &mut out,
-                ),
-                (_, Phase::Offered) => self.end(
+                (Role::In, Phase::AwaitUser) | (_, Phase::Offered) => self.end(
                     now,
                     offer,
                     TransferState::Failed {
@@ -979,6 +1054,16 @@ impl TransferMgr {
     pub fn views(&self) -> Vec<TransferView> {
         self.in_order(|_| true)
             .map(|x| TransferView {
+                preparation: None,
+                destination_progress: x
+                    .setup
+                    .as_ref()
+                    .filter(|_| x.phase == Phase::Preparing)
+                    .map(|setup| crate::engine::api::DestinationProgress {
+                        prepared: setup.prepared,
+                        total: x.entries.len() as u32,
+                    }),
+                saving: None,
                 review: (x.role == Role::In && x.phase == Phase::AwaitUser).then(|| {
                     crate::engine::api::OfferReview {
                         drop_folder: None,
@@ -988,6 +1073,10 @@ impl TransferMgr {
                 }),
                 offer: x.offer,
                 peer: x.peer,
+                counterparty: Some(match x.role {
+                    Role::In => x.origin.id,
+                    Role::Out | Role::Relay => x.destination,
+                }),
                 direction: x.direction(),
                 label: x.label.clone(),
                 done: x.done,
@@ -1087,7 +1176,24 @@ impl TransferMgr {
         if x.is_terminal() {
             return;
         }
+        // A full volume can surface while writing data or while publishing
+        // verified files. Never send OS error text, a path, or a byte count.
+        let cancel = match (&term, cancel) {
+            (TransferState::Failed { why }, Some(CancelReason::Error))
+                if x.role == Role::In && why == "no_space" =>
+            {
+                Some(CancelReason::NoSpace)
+            }
+            _ => cancel,
+        };
         x.flags.cancel.store(true, Ordering::SeqCst);
+        // An open conflict already displays pending names. Keep them in the
+        // receipt summary once the conflict editor disappears.
+        if x.phase == Phase::Conflict {
+            if let Some(partial) = &mut x.partial {
+                partial.unfinished = unfinished_names(std::mem::take(&mut x.top), &x.outcomes);
+            }
+        }
         x.phase = Phase::Terminal;
         if matches!(term, TransferState::Done { .. }) {
             x.partial = None;

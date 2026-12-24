@@ -311,7 +311,7 @@ All scripts with `--report` take an optional filename. When the filename is abse
 | `lib.sh` | Sourced helpers for a temporary directory and cleanup trap, GUI lock, monotonic clock, pairing two headless peers, `dev-hooks-active.json` marker, and report `kv` pairs. | Sourced by other scripts |
 | `_lat.py` | Analyzes latency and recording logs for correlation, percentiles, and transfer windows. | Called by other scripts |
 | `freeze.sh` | L-07. Send SIGSTOP to the controller, then the target, using two `headless_peer` instances. Measure key release and return to local control. | 0/1/2/3 |
-| `latency.sh` | L-14. Run 10,000 paced events, report p50, p95, p99, loss, and duplication. Supports `--under-load` with 1 GiB (60,000 events by default since WS-80 to overlap with the transfer), `--burst`, and `--release`. | 0/1/2/3 (`--soak` returns 3) |
+| `latency.sh` | L-14. Run 10,000 paced events, report p50, p95, p99, loss, and duplication. Supports `--under-load` with 1 GiB (60,000 events by default since WS-80 to overlap with the transfer), `--burst`, and `--release`. The opt-in `--soak` mode now checks a full hour at 100 events/s. Loaded runs require a matching published SHA-256 digest. | 0/1/2 |
 | `big-transfer.sh` | L-10. Run engine transfer tests and `one_gib`, and print a table by subcheck. | 0/1/2 |
 | `tailscale-local.sh` | L-13. Parse `tailscale status --json` and pair via the host's tailnet IP. | 0/1/2/3 (3 means H-5) |
 | `pair-restart.sh` | L-03. Check trust and connection after restart, including refusal of a new identity. | 0/1/2 |

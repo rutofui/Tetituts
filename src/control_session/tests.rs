@@ -86,3 +86,71 @@ fn move_to_exact_bytes_and_malformed_payloads() {
         assert!(Frame::decode(&bytes).is_err());
     }
 }
+
+#[test]
+fn slow_grant_and_renewal_tolerate_high_rtt_while_local_control_has_a_shorter_failsafe() {
+    let (lifetime, _, grant) = crate::proto::LEASE_SLOW_DEFAULT;
+    let slow = (lifetime, crate::proto::LEASE_FAST_DEFAULT.1, grant);
+    let mut owner = ControllerLease::new(slow).unwrap();
+    let id = [7; 16];
+    let mut now = Instant::now();
+    owner.request(now, LeasePurpose::Focus);
+    assert_eq!(owner.next_deadline(), Some(now + grant));
+    now += grant - Duration::from_millis(1);
+    assert_eq!(
+        owner.on_frame(Frame::Grant { id }, now).events,
+        [LeaseEvent::Granted { id }]
+    );
+    for seq in 0..100 {
+        let nonce = [seq; 16];
+        assert!(owner
+            .on_frame(Frame::Challenge { id, nonce }, now)
+            .events
+            .is_empty());
+        assert_eq!(
+            owner.tick(now).send,
+            [Outbound::Frame(Frame::Response { id, nonce })]
+        );
+        assert!(owner.is_active());
+        if seq < 99 {
+            now += Duration::from_millis(749);
+        }
+    }
+    let timeout = now + Duration::from_millis(1100);
+    assert_eq!(owner.next_deadline(), Some(timeout));
+    assert!(owner
+        .tick(timeout - Duration::from_millis(1))
+        .events
+        .is_empty());
+    assert_eq!(
+        owner.tick(timeout).events,
+        [LeaseEvent::Expired(ExpireCause::Challenge)]
+    );
+    assert!(!owner.is_active());
+    assert!(owner
+        .on_frame(Frame::Challenge { id, nonce: id }, timeout)
+        .send
+        .is_empty());
+}
+
+#[test]
+fn slow_suspension_before_a_scheduled_response_cannot_extend_capture_for_an_extra_heartbeat() {
+    let slow = crate::proto::LEASE_SLOW_DEFAULT;
+    let mut owner = ControllerLease::new(slow).unwrap();
+    let id = [5; 16];
+    let now = Instant::now();
+    owner.request(now, LeasePurpose::Focus);
+    owner.on_frame(Frame::Grant { id }, now);
+    owner.on_frame(Frame::Challenge { id, nonce: [1; 16] }, now);
+    owner.tick(now);
+    let stopped = now + Duration::from_millis(1);
+    owner.on_frame(Frame::Challenge { id, nonce: [2; 16] }, stopped);
+    assert_eq!(owner.next_deadline(), Some(now + slow.1));
+    owner.tick(now + slow.1);
+    let deadline = owner.next_deadline().unwrap();
+    assert!(deadline.duration_since(stopped) + slow.1 <= Duration::from_secs(2));
+    assert_eq!(
+        owner.tick(deadline).events,
+        [LeaseEvent::Expired(ExpireCause::Challenge)]
+    );
+}

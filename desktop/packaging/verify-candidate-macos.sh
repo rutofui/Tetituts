@@ -24,6 +24,7 @@ for expected in (os.environ["PUBLIC_KEY"].strip(), f"https://github.com/{os.envi
     if expected.encode() not in binary:
         raise SystemExit("Missing production updater configuration in shipped executable")
 PYTHON
+  python3 -B desktop/packaging/verify_ui_assets.py --universal "$exe"
   bash desktop/packaging/tests/test-dist.sh "$exe"
 }
 archive=(release/*.app.tar.gz)

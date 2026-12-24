@@ -3,23 +3,15 @@
 //! is required on the receiver. No remote message can start a local drag.
 
 use crate::app_rt::Rt;
+use crate::cmd_sharing::{current_item, published};
 use crate::hex_arg::{OfferArg, PeerArg};
 use crate::ipc::invalid;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
-use tetituts::engine::api::{
-    AppState, DesktopSession, EngineError, EntryOutcomeView, EntryResult, TransferState,
-};
-
-fn published(entry: &EntryResult) -> Option<&str> {
-    match &entry.outcome {
-        EntryOutcomeView::Published { renamed } => Some(renamed.as_deref().unwrap_or(&entry.entry)),
-        _ => None,
-    }
-}
+use tetituts::engine::api::{AppState, DesktopSession, EngineError, TransferState};
 
 pub(crate) fn mark_results(state: &mut AppState) {
-    let enabled = state.settings.experimental.drag_native
+    let enabled = state.settings.integrations.drag_native
         && state
             .backends
             .as_ref()
@@ -41,7 +33,7 @@ fn receipt_path(
     name: &str,
 ) -> Result<PathBuf, EngineError> {
     let unavailable = || invalid("This received item is no longer available for dragging.");
-    if !state.settings.experimental.drag_native
+    if !state.settings.integrations.drag_native
         || tetituts::transfer_storage::validate_publish_name(name).is_err()
     {
         return Err(unavailable());
@@ -75,32 +67,33 @@ fn item(
 ) -> Result<PathBuf, EngineError> {
     let path = receipt_path(state, offer, peer, name)?;
     let unavailable = || invalid("This received item is no longer available for dragging.");
-    let dir = path.parent().ok_or_else(unavailable)?;
-    // Both the save directory and the entry can change after publication.
-    // Refuse links, junctions, missing items and special files. Never fall
-    // back to offering the entire receive directory.
-    if !dir.is_absolute()
-        || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-        || !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() || m.is_dir())
-        || dir.canonicalize().as_deref().ok() != Some(dir)
-        || path.canonicalize().as_deref().ok() != Some(path.as_path())
-    {
-        return Err(unavailable());
-    }
-    // Removing the verbatim prefix for the Shell may change Windows path
-    // semantics. Only offer an item if the Shell spelling names the same file.
-    #[cfg(windows)]
-    if platform_windows::drag::shell_path(&path)
-        .and_then(std::fs::canonicalize)
-        .as_deref()
-        .ok()
-        != Some(path.as_path())
-    {
+    if !current_item(&path) {
         return Err(unavailable());
     }
     Ok(path)
+}
+
+// A copy belongs in a file manager. Releasing it over the source WebView
+// must not replace a draft with the very file that the user just received.
+// Reject this GTK drag before WebKit requests its URI list. Other widgets,
+// including the WebView's own text selections, retain their default behavior.
+#[cfg(target_os = "linux")]
+pub(crate) fn exclude_own_copies(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use gtk::prelude::*;
+
+    window.with_webview(|view| {
+        view.inner()
+            .connect_drag_motion(|widget, context, _, _, time| {
+                let Some(source) = context.drag_get_source_widget() else {
+                    return false;
+                };
+                if widget.toplevel().as_ref() != Some(&source) {
+                    return false;
+                }
+                context.drag_status(gtk::gdk::DragAction::empty(), time);
+                true
+            });
+    })
 }
 
 fn start<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, path: &Path) -> std::io::Result<()> {
@@ -136,7 +129,12 @@ pub async fn transfer_drag<R: tauri::Runtime>(
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     let source = window.clone();
     let requested = std::time::Instant::now();
-    let stopped = || invalid("Drag the saved item again while holding the mouse button.");
+    let stopped = || {
+        invalid(
+            "Focus Tetituts and hold the mouse button as you drag. \
+             You can also choose Show files and copy the item in your file manager.",
+        )
+    };
     // A receive folder can be on removable media or a network mount. Don't
     // block the WebView (including cancellation) on filesystem probes.
     let snapshot = {
@@ -174,13 +172,14 @@ mod tests {
     use super::*;
     use crate::hex_arg::HexId;
     use tetituts::engine::api::{BackendView, DesktopBackend, TransferDirection};
+    use tetituts::engine::api::{EntryOutcomeView, EntryResult};
 
     const OFFER: OfferArg = HexId([0x22; 16]);
     const PEER: PeerArg = HexId([0x44; 32]);
 
     fn receipt(dir: &Path) -> AppState {
         let mut s: AppState = crate::testkit::fixture_state();
-        s.settings.experimental.drag_native = true;
+        s.settings.integrations.drag_native = true;
         s.backends = Some(BackendView {
             named_profile: false,
             desktop: DesktopBackend {
@@ -263,7 +262,7 @@ mod tests {
         for change in 0..6 {
             let mut s = original.clone();
             match change {
-                0 => s.settings.experimental.drag_native = false,
+                0 => s.settings.integrations.drag_native = false,
                 1 => s.backends.as_mut().unwrap().desktop.session = DesktopSession::Headless,
                 2 => s.transfers[0].direction = TransferDirection::Send,
                 3 => s.transfers[0].relay = true,

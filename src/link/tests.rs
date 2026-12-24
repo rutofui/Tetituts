@@ -702,6 +702,80 @@ fn idle_tidak_berputar() {
 }
 
 #[test]
+fn outbound_input_gets_a_turn_during_a_continuously_readable_stream() {
+    struct Fragmented {
+        inner: Box<dyn DuplexIo>,
+        reads: usize,
+        started: SyncSender<()>,
+        resume: Receiver<()>,
+        first_write: Option<SyncSender<usize>>,
+    }
+    impl DuplexIo for Fragmented {
+        fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(32);
+            let n = self.inner.try_read(&mut buf[..len])?;
+            self.reads += 1;
+            if self.reads == 1 {
+                // Enqueue a real key while a burst is already being read.
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(T).unwrap();
+            }
+            Ok(n)
+        }
+
+        fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.try_write(buf)?;
+            if self.reads > 0 {
+                if let Some(tx) = self.first_write.take() {
+                    tx.send(self.reads).unwrap();
+                }
+            }
+            Ok(n)
+        }
+
+        fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+            self.inner.set_waker(wake);
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    let p = nb_connection_pair(DuplexOpts::default()).unwrap();
+    let mut raw = RawPeer::new(p.client);
+    for n in 0..48 {
+        raw.send_msg(&result_msg(n));
+    }
+    let mut conn = p.server;
+    let NbIo::Generic(inner) = conn.io else {
+        unreachable!()
+    };
+    let (started, first_read) = mpsc::sync_channel(1);
+    let (resume, gate) = mpsc::channel();
+    let (write, reads) = mpsc::sync_channel(1);
+    conn.io = NbIo::Generic(Box::new(Fragmented {
+        inner,
+        reads: 0,
+        started,
+        resume: gate,
+        first_write: Some(write),
+    }));
+    let s = side(conn, MuxConfig::default());
+    first_read.recv_timeout(T).unwrap();
+    let key = Input::Down(Control::Key(4));
+    s.h.send_input(lease_id(), key).unwrap();
+    resume.send(()).unwrap();
+    let count = reads.recv_timeout(T).unwrap();
+    assert!(count <= 8, "input waited for {count} reads");
+    assert!(raw.pump_while(T, |r| !inputs(r).is_empty()));
+    assert_eq!(inputs(&raw)[0].1, key);
+    for n in 0..48 {
+        assert_eq!(next_msg(&s), result_msg(n));
+    }
+}
+
+#[test]
 fn sisa_plaintext_dan_tls_tersangga_dilayani_sebelum_poll_pertama() {
     let p = nb_connection_pair(DuplexOpts::default()).unwrap();
     let mut raw = RawPeer::new(p.client);
@@ -1281,6 +1355,56 @@ fn spawn_installs_send_buffer_of_the_route_class_on_the_socket() {
     assert_eq!(slow, SLOW_SEND_BUFFER_BYTES);
 }
 
+// Enqueue and dequeue run under the same queue lock. Count encrypted bytes
+// through the end of each high-priority batch, including every partial write.
+// A sleeping receiver cannot add later, unrelated writes to these samples.
+#[derive(Default)]
+pub(super) struct WriteProbe {
+    written: u64,
+    enqueued: Vec<u64>,
+    batched: usize,
+    completed: Vec<u64>,
+}
+
+impl WriteProbe {
+    pub(super) fn enqueue(&mut self) {
+        self.enqueued.push(self.written);
+    }
+
+    pub(super) fn batch(&mut self) {
+        self.batched += 1;
+    }
+
+    pub(super) fn accept(&mut self, bytes: usize, drained: bool) {
+        self.written += bytes as u64;
+        if drained {
+            self.completed.resize(self.batched, self.written);
+        }
+    }
+}
+
+#[test]
+fn priority_samples_stop_at_their_own_batch_even_after_partial_writes() {
+    let mut probe = WriteProbe::default();
+    probe.accept(100, false);
+    probe.enqueue();
+    probe.accept(20, true);
+    assert!(probe.completed.is_empty());
+    probe.enqueue();
+    probe.batch();
+    probe.batch();
+    probe.accept(5, false);
+    probe.enqueue();
+    assert!(probe.completed.is_empty());
+    probe.accept(15, true);
+    assert_eq!(probe.completed, [140, 140]);
+    probe.batch();
+    probe.accept(10, true);
+    probe.accept(4096, true);
+    assert_eq!(probe.enqueued, [100, 120, 125]);
+    assert_eq!(probe.completed, [140, 140, 150]);
+}
+
 #[test]
 fn tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir() {
     const RATE: u64 = 1024 * 1024; // relay membatasi klien -> server
@@ -1294,15 +1418,9 @@ fn tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir() {
         sndbuf <= MAX_SEND_BUFFER_BYTES + 4096,
         "SO_SNDBUF aktual {sndbuf}"
     );
-    // Both counters cover the same encrypted stream after the handshake.
-    // Include both sockets and the bytes in transit between them. Reading
-    // FIONREAD on the relay alone undercounts the outstanding writes.
-    let queued = |forwarded| {
-        a.h.shared()
-            .written
-            .load(Ordering::SeqCst)
-            .saturating_sub(forwarded)
-    };
+    // The socket and relay counters cover the same encrypted stream.
+    let writes = a.h.shared().write_probe.get_or_init(Default::default);
+    let queued = |forwarded| lock(writes).written.saturating_sub(forwarded);
     let bigs = vec![clip(1, 1024 * 1024), clip(2, 1024 * 1024)];
     let p = probe_counted(
         &a,
@@ -1313,22 +1431,20 @@ fn tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir() {
         Some(Arc::new(move || relayed.load(Ordering::SeqCst))),
         &queued,
     );
-    // Anggaran DIUKUR DALAM BYTE, bukan waktu (K-WS12-4): relay berpacing menyusul
-    // bergelombang, jadi waktu tiba tidak mencerminkan byte di depan frame.
-    // Selisih penghitung relay antara kirim dan tiba = byte di depan frame + frame
-    // itu sendiri. Kurangi byte yang diterima soket dan belum diteruskan
-    // relay. Sisa mux dan rustls dibatasi satu Part, dua potongan relay
-    // dan 8 KiB toleransi penjadwalan pengukuran. Tidak ada lagi tambahan
-    // SO_SNDBUF karena pengukuran sudah mencakup antrean kirim.
+    // K-WS12-4 bounds outstanding mux and TLS bytes. Relay counts and arrival
+    // times still describe the full path, including kernel and receiver queues.
     let part_frame = MAX_PART_BYTES + 17 + 2 * 22;
     let mux_bound = (part_frame + 2 * 2048 + 8 * 1024) as u64;
-    let mux_ahead: Vec<u64> = p
-        .ahead
+    let samples = lock(writes);
+    assert_eq!(samples.enqueued.len(), p.sent.len());
+    assert_eq!(samples.completed.len(), p.arrivals.len());
+    let worst_mux = samples
+        .completed
         .iter()
-        .zip(&p.queued_at_send)
-        .map(|(a, q)| a.saturating_sub(*q))
-        .collect();
-    let worst_mux = mux_ahead.iter().max().copied().unwrap();
+        .zip(&samples.enqueued)
+        .map(|(end, start)| end - start)
+        .max()
+        .unwrap();
     let worst_ahead = p.ahead.iter().max().copied().unwrap();
     let worst_queued = p.queued_at_send.iter().max().copied().unwrap();
     let worst = p.delays.iter().max().copied().unwrap();
@@ -1352,4 +1468,52 @@ fn tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir() {
         worst < Duration::from_millis(1000),
         "jeda terburuk {worst:?}"
     );
+}
+
+#[test]
+fn clip_part_meter_is_bound_to_the_version_and_session() {
+    let slow = MuxConfig::for_route(RouteClass::Slow);
+    let (a, b) = pair(DuplexOpts::default(), slow.clone(), slow);
+    let msg = clip(u64::MAX, 64 * 1024);
+    assert_eq!(b.h.last_clip_part(u64::MAX), None);
+    let start = Instant::now();
+    a.h.send_msg(msg.clone()).unwrap();
+    assert_eq!(next_msg(&b), msg);
+    let at = b.h.last_clip_part(u64::MAX).unwrap();
+    assert!(at >= start && at <= Instant::now());
+    assert_eq!(a.h.last_clip_part(u64::MAX), None);
+    assert_eq!(b.h.last_clip_part(0), None);
+    a.h.send_msg(ping(1)).unwrap();
+    assert_eq!(next_msg(&b), ping(1));
+    assert_eq!(b.h.last_clip_part(u64::MAX), Some(at));
+}
+
+#[test]
+fn only_complete_clip_headers_with_consistent_lengths_report_progress() {
+    for version in [0, 127, 128, u64::MAX] {
+        let msg = Message::ClipData {
+            version,
+            text: "日".repeat(700),
+        };
+        let data = crate::proto::encode(&msg);
+        let start = data.len() - 2100;
+        for i in 0..start {
+            assert!(partial_clip_version(&data[..i], data.len()).is_none());
+        }
+        assert_eq!(
+            partial_clip_version(&data[..start + 1], data.len()),
+            Some(version)
+        );
+        assert!(partial_clip_version(&data[..start + 1], data.len() + 1).is_none());
+        let mut other = data.clone();
+        other[0] += 1;
+        assert!(partial_clip_version(&other, other.len()).is_none());
+    }
+    let oversized =
+        postcard::to_allocvec(&(13u32, 2u64, crate::proto::MAX_CLIP_TEXT_BYTES + 1)).unwrap();
+    assert!(partial_clip_version(
+        &oversized,
+        oversized.len() + crate::proto::MAX_CLIP_TEXT_BYTES + 1
+    )
+    .is_none());
 }

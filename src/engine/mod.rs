@@ -42,7 +42,7 @@
 pub mod api;
 pub mod control;
 pub mod diagnostics;
-use diagnostics::Event as Diagnostic;
+use diagnostics::{ConnectionEvent, Event as Diagnostic};
 pub mod net;
 pub mod sharing;
 
@@ -138,6 +138,7 @@ pub(crate) mod notice {
     pub const EDGE_FAILED: &str = "edge_failed";
     /// Lease tujuan ditolak/diakhiri (untuk UI tujuan).
     pub const LEASE_ENDED: &str = "lease_berakhir";
+    pub const REMOTE_BUTTON_INTERRUPTED: &str = "remote_button_interrupted";
     /// Sumber capture mati (`Stopped`) atau gagal start.
     pub const SOURCE_STOPPED: &str = "capture_berhenti";
     pub const SOURCE_RECOVERY: &str = "capture_pemulihan";
@@ -168,10 +169,18 @@ fn invalid(message: impl Into<String>) -> EngineError {
 }
 
 fn storage_err(e: &io::Error) -> EngineError {
-    // Hanya jenis galat: pesan OS dapat memuat path pribadi (aturan 7).
+    // OS error messages can include private paths. Only expose recovery steps.
+    use io::ErrorKind;
+    let action = match e.kind() {
+        ErrorKind::PermissionDenied => "Check that Tetituts has permission to save its settings.",
+        ErrorKind::ReadOnlyFilesystem => "The storage location is read-only.",
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Free up space and try again.",
+        ErrorKind::WouldBlock | ErrorKind::ResourceBusy => "The file is busy. Try again shortly.",
+        _ => "Check available storage and write permissions, then try again.",
+    };
     EngineError::new(
         api::codes::STORAGE,
-        format!("Could not save: {:?}", e.kind()),
+        format!("Could not save changes. {action}"),
     )
 }
 
@@ -237,6 +246,10 @@ pub struct EngineEnv {
     pub takeover_pause: Duration,
     /// OS yang diumumkan di `Hello` (tes memasangkan OS berbeda); `None` = OS build ini.
     pub os: Option<Os>,
+    /// Test synchronisation only. Count complete peer confirmations received
+    /// during a local dialog without exposing their contents or altering I/O.
+    #[cfg(any(test, feature = "testkit"))]
+    pub buffered_pair_confirms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for EngineEnv {
@@ -247,6 +260,8 @@ impl Default for EngineEnv {
             hooks: None,
             takeover_pause: control::TAKEOVER_PAUSE,
             os: None,
+            #[cfg(any(test, feature = "testkit"))]
+            buffered_pair_confirms: Default::default(),
         }
     }
 }
@@ -332,6 +347,8 @@ pub(crate) enum Ev {
 /// Pengirim ke aktor. Murah di-klon; dipegang semua thread pembantu.
 #[derive(Clone)]
 pub(crate) struct EvTx {
+    #[cfg(any(test, feature = "testkit"))]
+    buffered_pair_confirms: Arc<std::sync::atomic::AtomicU64>,
     diagnostics: diagnostics::Diagnostics,
     tx: SyncSender<Ev>,
 }
@@ -342,6 +359,8 @@ impl EvTx {
         (
             EvTx {
                 tx,
+                #[cfg(any(test, feature = "testkit"))]
+                buffered_pair_confirms: Default::default(),
                 diagnostics: Default::default(),
             },
             rx,
@@ -417,12 +436,26 @@ impl SessionHost for Wiring {
 /// Keadaan dial sesi satu peer tepercaya.
 pub(crate) struct DialState {
     pub backoff: Backoff,
-    /// Ada pekerja dial berjalan.
-    pub inflight: bool,
+    /// Only the matching worker may complete or clear this attempt.
+    pub inflight: Option<net::DialAttempt>,
     /// `Connect` eksplisit menunggu giliran (melewati backoff sekali).
     pub forced: bool,
     /// `Disconnect` eksplisit: tahan sesi sampai pengguna menyambungkannya kembali.
     pub hold: bool,
+}
+
+impl DialState {
+    fn stop_retries(&self) {
+        if let Some(attempt) = &self.inflight {
+            attempt.stop_retries();
+        }
+    }
+}
+
+impl Drop for DialState {
+    fn drop(&mut self) {
+        self.stop_retries();
+    }
 }
 
 /// Satu sesi kendali hidup ke peer.
@@ -517,12 +550,6 @@ pub(crate) struct Core {
     pub env_takeover_pause: Duration,
     /// OS perangkat ini seperti diumumkan di `Hello`.
     pub os: Os,
-    /// Peer yang BARU dipasangkan dan `swap_ctrl_cmd`-nya belum diberi bawaan:
-    /// diisi pada `Hello` pertama (OS lawan baru diketahui di sana), dibatalkan
-    /// oleh pilihan pengguna.
-    // ponytail: hanya di memori; restart sebelum `Hello` pertama = bawaan mati.
-    // Simpan penanda di `peers.json` bila itu ternyata sering terjadi.
-    pub swap_default: BTreeSet<DeviceId>,
     /// Pemegang pointer bersama menurut thread pengendali (`CtlEvent::Holder`).
     pub holder: Option<DeviceId>,
     pub id: DeviceId,
@@ -546,7 +573,6 @@ pub(crate) struct Core {
     /// Penjaga aktivitas OS: dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
     pub power_guard: Option<Box<dyn Send>>,
     pub local_monitors: Vec<crate::proto::MonitorInfo>,
-    pub local_addresses: Vec<String>,
     pub focus: FocusView,
     pending_focus_request: Option<u64>,
     focus_request_finished: Option<u64>,
@@ -585,8 +611,8 @@ pub(crate) struct Core {
     pub backoff_cfg: BackoffCfg,
     /// Status izin OS terakhir (dipoll tiap [`OS_PERM_POLL`]).
     pub os_status: PermStatus,
-    /// Sumber capture berhenti karena izin hilang; mulai ulang saat izin pulih.
-    pub source_perm_lost: bool,
+    /// The source can report static capabilities after its worker stops.
+    capture: Option<api::CaptureStatus>,
     source_recovering: bool,
     /// Active leases by peer, session generation and request id.
     pub outgoing: BTreeMap<DeviceId, (u64, u64)>,
@@ -616,17 +642,6 @@ fn clamp_monitor_ids(list: &mut [MonitorInfo]) {
     for m in list {
         m.id = clamp_bytes(&m.id, MAX_MONITOR_ID_BYTES);
     }
-}
-
-/// Nama iklan mDNS: nama perangkat, ditambah profil bila bukan bawaan, dipotong ke batas
-/// 63 byte nama instans DNS-SD (lebih panjang = iklan ditolak tanpa suara).
-fn advert_name(name: &str, profile: &str) -> String {
-    let full = if profile.is_empty() || profile == "default" {
-        name.to_owned()
-    } else {
-        format!("{name} ({profile})")
-    };
-    clamp_bytes(&full, 63)
 }
 
 /// Potong ke paling banyak `max` byte pada batas karakter.
@@ -823,18 +838,7 @@ impl Engine {
                 d = min_opt(d, Some(s));
             }
             any_live |= e.live.is_some();
-            if self.dial_candidate(e) {
-                let at = if e.dial.forced {
-                    now
-                } else {
-                    e.dial
-                        .backoff
-                        .next_at()
-                        .unwrap_or(now)
-                        .max(self.lan_ready_at(e.id, now))
-                };
-                d = min_opt(d, Some(at));
-            }
+            d = min_opt(d, self.next_dial_at(e, now));
         }
         if self.lifecycle.waiting() {
             d = min_opt(d, Some(now + Duration::from_millis(10)));
@@ -847,7 +851,7 @@ impl Engine {
 
     /// Peer yang boleh di-dial (terlepas dari backoff).
     fn dial_candidate(&self, e: &PeerEntry) -> bool {
-        if self.lifecycle.fenced() || e.dial.hold || e.live.is_some() || e.dial.inflight {
+        if self.lifecycle.fenced() || e.dial.hold || e.live.is_some() || e.dial.inflight.is_some() {
             return false;
         }
         e.dial.forced
@@ -859,11 +863,21 @@ impl Engine {
                     .is_some_and(|p| p.options.auto_connect)
     }
 
-    fn lan_ready_at(&self, peer: DeviceId, now: Instant) -> Instant {
-        self.core
-            .lan_startup_until
-            .filter(|until| now < *until && self.core.net.tailnet_only(peer))
-            .unwrap_or(now)
+    // The wake-up and the actual dial must respect the same deadline. In
+    // particular, a forced reconnect waiting for discovery must not busy-loop.
+    fn next_dial_at(&self, e: &PeerEntry, now: Instant) -> Option<Instant> {
+        if !self.dial_candidate(e) {
+            return None;
+        }
+        let (retry, startup) = if e.dial.forced {
+            (now, None)
+        } else {
+            (
+                e.dial.backoff.next_at().unwrap_or(now),
+                self.core.lan_startup_until,
+            )
+        };
+        Some(retry.max(self.core.net.lan_ready_at(e.id, now, startup)))
     }
 
     fn handle_ev(&mut self, ev: Ev) {

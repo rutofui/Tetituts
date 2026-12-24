@@ -15,7 +15,13 @@
 //! - Semua panggilan koordinat memakai DPI awareness Per-Monitor-V2 untuk utas pemanggil
 //!   (`SetThreadDpiAwarenessContext`, dikembalikan sesudahnya) sehingga koordinat = piksel fisik.
 
+mod recovery;
+mod watch;
+pub use watch::desktop_process;
+pub(crate) use watch::ExitWatch;
+
 use crate::monitor_layout;
+use recovery::Reservation;
 use std::io;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const OCR_HELP: u32 = 32651;
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Kursor sistem yang diganti kosong oleh `hide`.
 const HIDDEN: [u32; 14] = [
@@ -119,7 +126,7 @@ pub(crate) fn warp_logical(x: i32, y: i32) -> io::Result<()> {
 }
 
 pub struct CursorGuard {
-    hidden: bool,
+    reservation: Option<Reservation>,
     origin: (i32, i32),
 }
 
@@ -127,7 +134,7 @@ impl CursorGuard {
     /// Mencatat posisi awal; pembekuan sebenarnya dilakukan hook capture (lihat dokumentasi modul).
     pub fn freeze() -> io::Result<CursorGuard> {
         Ok(CursorGuard {
-            hidden: false,
+            reservation: None,
             origin: position_physical()?,
         })
     }
@@ -139,7 +146,7 @@ impl CursorGuard {
 
     /// Menyembunyikan kursor sistem (idempoten). Kegagalan sebagian tetap dipulihkan `Drop`.
     pub fn hide(&mut self) -> io::Result<()> {
-        if self.hidden {
+        if self.reservation.is_some() {
             return Ok(());
         }
         // Kursor transparan ukuran sistem: AND = 1 (pertahankan latar), XOR = 0.
@@ -149,7 +156,10 @@ impl CursorGuard {
         let and = vec![0xff_u8; stride * ch];
         let xor = vec![0_u8; stride * ch];
         let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-        self.hidden = true; // `Drop` memulihkan walau hanya sebagian kursor yang berhasil diganti
+        // A visible cursor is preferable to a hidden cursor we cannot recover.
+        let reservation = Reservation::acquire()?;
+        reservation.mark()?;
+        self.reservation = Some(reservation);
         CURSOR_HIDDEN.store(true, Ordering::Release);
         let mut first_err = None;
         for id in HIDDEN {
@@ -186,24 +196,37 @@ impl CursorGuard {
 
 impl Drop for CursorGuard {
     fn drop(&mut self) {
-        if self.hidden {
-            restore_system_cursors();
+        if let Some(reservation) = &self.reservation {
+            let restored = reservation.restore(true, reload);
+            CURSOR_HIDDEN.store(false, Ordering::Release);
+            RESTORE_PENDING.store(!restored, Ordering::Release);
         }
     }
 }
 
-/// Satu-satunya jalur pemulihan kursor sistem (`SPI_SETCURSORS`: muat ulang dari pengaturan
-/// pengguna). Idempoten dan aman dipanggil kapan saja. Dipanggil dari `Drop` penjaga, `adapters()`
-/// (saat dirakit dan dari kait panik bila tersembunyi),
-/// `capture::Source::start` (pulih dari sesi sebelumnya yang mati saat `Suppress`: `SetSystemCursor`
-/// berlaku global dan tidak ikut hilang bersama proses) dan `capture::Control::shutdown`.
-/// Tidak dikerjakan: penangan Ctrl/console/`WM_ENDSESSION` (butuh `Win32_System_Console` yang tidak
-/// dideklarasikan; utas capture tanpa jendela) dan berkas penanda; sisa kasus (proses dibunuh)
-/// dipulihkan pada `start` berikutnya.
-pub(crate) fn restore_system_cursors() {
-    CURSOR_HIDDEN.store(false, Ordering::Release);
-    // SAFETY: tanpa penunjuk; kegagalan diabaikan (tak ada yang bisa dilakukan).
-    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) };
+fn reload() -> bool {
+    // SAFETY: SPI_SETCURSORS reloads the configured scheme and takes no pointer.
+    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) != 0 }
+}
+
+/// During panic the owner may still be running. Leave its recovery marker
+/// intact in case the panic aborts the process before the guard is dropped.
+pub(crate) fn emergency_restore() {
+    if is_hidden() {
+        reload();
+    }
+}
+
+pub(crate) fn recover_interrupted() {
+    if let Ok(reservation) = Reservation::acquire() {
+        RESTORE_PENDING.store(!reservation.restore(false, reload), Ordering::Release);
+    }
+}
+
+pub(crate) fn retry_restore() {
+    if RESTORE_PENDING.load(Ordering::Acquire) {
+        recover_interrupted();
+    }
 }
 
 /// Posisi kursor di ruang logis `MonitorInfo`.

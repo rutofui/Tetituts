@@ -188,7 +188,7 @@
 .dev-details .dev-actions { margin-top: 8px; }
 .dev-details .dev-perms, .dev-dialog fieldset { padding: 0; margin: 10px 0; border: 0; }
 .dev-details legend, .dev-dialog legend { font-weight: 600; max-width: 100%; }
-.dev-details h4, .dev-dialog h4 { font-size: .91em; font-weight: 600; margin: .85em 0 .3em; }
+.dev-details h3, .dev-dialog h4 { font-size: .91em; font-weight: 600; margin: .85em 0 .3em; }
 .dev-check { display: flex; gap: 8px; align-items: baseline; padding-block: 3px; min-height: 24px; }
 .dev-check input { flex: none; }
 .dev-details .dev-hint, .dev-dialog .dev-hint { font-size: .9em; }
@@ -199,7 +199,7 @@
   margin-block: 12px;
 }
 .dev-permission-groups > div { min-width: 0; padding-top: 9px; border-top: 1px solid var(--line); }
-.dev-permission-groups h4 { margin: 0 0 5px; }
+.dev-permission-groups h3 { margin: 0 0 5px; font-family: var(--text); letter-spacing: normal; }
 .dev-permission-groups .dev-check { align-items: flex-start; cursor: pointer; }
 .dev-permission-groups input { margin: .25em 0 0; }
 .dev-grants {
@@ -228,6 +228,7 @@
 .dev-file-options [data-action="edge-layout"] { margin-bottom: 8px; }
 .dev-options { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .dev-options .dev-check { align-items: center; cursor: pointer; }
+.dev-options .dev-hint { flex-basis: 100%; margin: 0; }
 .dev-details .dev-options { padding-block: 8px; border-block: 1px solid var(--line); }
 .dev-peer .dev-details [data-action="forget"] { margin-left: auto; color: var(--danger); }
 .dev-status:not(:empty), .dev-controller, .dev-perm-banner { margin: 6px 0; }
@@ -279,6 +280,8 @@
 /* The dialog itself is only a focus parking spot, so Enter cannot accept the code by accident. */
 .dev-dialog:focus-visible { outline: none; }
 .dev-dialog h3 { margin: 0; }
+.dev-review-title { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.dev-review-title [role="timer"] { font-variant-numeric: tabular-nums; }
 .dev-dialog code { overflow-wrap: anywhere; }
 .dev-dialog .dev-code {
   font-size: min(2.1em, 9vw);

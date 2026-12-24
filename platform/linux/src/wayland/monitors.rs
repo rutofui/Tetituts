@@ -20,13 +20,15 @@
 //!   scale: wl_output.scale hanya bilangan bulat, mis. 2 untuk 1.5); selain itu `scale`x1000.
 //!   Batas: ukuran logis dibulatkan compositor, jadi rasio bisa meleset beberapa milli.
 //! - Keluaran yang dicerminkan (mirror) tumpang tindih di ruang logis; D-11 tidak ditegakkan di sini.
-//! - Utas tidak dihentikan saat `Provider` di-drop (hidup selama proses; berhenti bila koneksi putus).
+//! - Dropping the provider wakes the event listener and stops its dispatch loop.
 
 use std::io;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use tetituts::ports::MonitorProvider;
-use tetituts::proto::{MonitorInfo, MAX_MONITOR_ID_BYTES};
+use tetituts::proto::MonitorInfo;
+#[cfg(test)]
+use tetituts::proto::MAX_MONITOR_ID_BYTES;
 
 #[cfg(target_os = "linux")]
 mod live;
@@ -47,7 +49,9 @@ pub(crate) struct OutputState {
     pub scale: i32,
     pub logical_pos: Option<(i32, i32)>,
     pub logical_size: Option<(i32, i32)>,
-    /// Sudah menerima `done` sekali; sebelumnya keadaan belum utuh.
+    /// Version 1 has no done event. Wait for both geometry and a current mode.
+    pub geometry_received: bool,
+    /// Sudah menerima `done` atau data lengkap dari wl_output v1.
     pub ready: bool,
 }
 
@@ -63,36 +67,38 @@ impl Default for OutputState {
             scale: 1,
             logical_pos: None,
             logical_size: None,
+            geometry_received: false,
             ready: false,
         }
     }
 }
 
-fn truncate_to(mut s: String, max: usize) -> String {
-    if s.len() > max {
-        let mut n = max;
-        while !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl OutputState {
+    fn legacy_ready(&self, version: u32) -> bool {
+        version == 1 && self.geometry_received && self.mode.is_some()
     }
-    s
-}
 
-fn truncate_id(s: String) -> String {
-    truncate_to(s, MAX_MONITOR_ID_BYTES)
+    fn set_name(&mut self, name: String, preferred: bool) {
+        if !name.trim().is_empty() && (preferred || self.name.is_none()) {
+            self.name = Some(name);
+        }
+    }
 }
 
 /// `(id, dari_fallback)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn output_id(o: &OutputState, pos: (i32, i32)) -> (String, bool) {
     match o.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => (truncate_id(n.to_string()), false),
+        Some(n) => (crate::monitor_ids::bounded(n), false),
         None => {
             let mm = format!("{} {}", o.make.trim(), o.model.trim());
             let mm = mm.trim();
             let mm = if mm.is_empty() { "output" } else { mm };
-            (truncate_id(format!("{mm}@{},{}", pos.0, pos.1)), true)
+            (
+                crate::monitor_ids::bounded(&format!("{mm}@{},{}", pos.0, pos.1)),
+                true,
+            )
         }
     }
 }
@@ -140,17 +146,8 @@ fn info(o: &OutputState) -> Option<MonitorInfo> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn assemble(outs: &[OutputState]) -> Vec<MonitorInfo> {
     let mut v: Vec<MonitorInfo> = outs.iter().filter(|o| o.ready).filter_map(info).collect();
+    crate::monitor_ids::distinguish(&mut v);
     v.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut seen = std::collections::HashSet::new();
-    for m in &mut v {
-        let base = m.id.clone();
-        let mut n = 1;
-        while !seen.insert(m.id.clone()) {
-            n += 1;
-            let suffix = format!("#{n}");
-            m.id = truncate_to(base.clone(), MAX_MONITOR_ID_BYTES - suffix.len()) + &suffix;
-        }
-    }
     let p = v.iter().position(|m| m.x == 0 && m.y == 0).unwrap_or(0);
     if let Some(m) = v.get_mut(p) {
         m.primary = true;
@@ -339,6 +336,24 @@ mod tests {
     }
 
     #[test]
+    fn version_one_does_not_wait_for_done_and_blank_names_do_not_hide_connectors() {
+        let mut s = OutputState::default();
+        assert!(!s.legacy_ready(1));
+        s.mode = Some((1920, 1080));
+        assert!(!s.legacy_ready(1));
+        s.geometry_received = true;
+        assert!(s.legacy_ready(1));
+        assert!(!s.legacy_ready(2));
+        s.set_name(" ".into(), true);
+        s.set_name("DP-1".into(), false);
+        s.set_name(String::new(), true);
+        assert_eq!(output_id(&s, (0, 0)), ("DP-1".into(), false));
+        s.set_name("DP-2".into(), true);
+        s.set_name("DP-3".into(), false);
+        assert_eq!(output_id(&s, (0, 0)), ("DP-2".into(), false));
+    }
+
+    #[test]
     fn fallback_id_make_model_pos() {
         let mut o = out(None, (10, 20), (100, 100), (100, 100), 1);
         o.make = "ACME".into();
@@ -349,6 +364,42 @@ mod tests {
         assert_eq!(output_id(&o, (1, 2)).0, "output@1,2");
         o.name = Some("  ".into());
         assert!(output_id(&o, (1, 2)).1);
+    }
+
+    #[test]
+    fn display_ids_survive_reordering_and_detaching_a_similar_output() {
+        let prefix = "机上ディスプレイ".repeat(6);
+        for named in [true, false] {
+            let mut a = out(None, (-10, 0), (10, 10), (10, 10), 1);
+            let mut b = out(None, (0, 0), (10, 10), (10, 10), 1);
+            if named {
+                a.name = Some(format!("{prefix}-1"));
+                b.name = Some(format!("{prefix}-2"));
+            } else {
+                a.model = prefix.clone();
+                b.model = prefix.clone();
+            }
+            let both = assemble(&[a.clone(), b.clone()]);
+            assert_eq!(both, assemble(&[b.clone(), a.clone()]));
+            assert_ne!(both[0].id, both[1].id);
+            for output in [a, b] {
+                let single = assemble(&[output]);
+                let m = both.iter().find(|m| m.x == single[0].x).unwrap();
+                assert_eq!(m.id, single[0].id);
+                assert!(m.id.len() <= MAX_MONITOR_ID_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn numbering_duplicates_does_not_take_another_displays_name() {
+        let a = out(Some("screen"), (-10, 0), (10, 10), (10, 10), 1);
+        let b = out(Some("screen"), (0, 0), (10, 10), (10, 10), 1);
+        let c = out(Some("screen#2"), (10, 0), (10, 10), (10, 10), 1);
+        let all = assemble(&[a.clone(), b.clone(), c.clone()]);
+        assert_eq!(all, assemble(&[c, b, a]));
+        assert_eq!(all.iter().find(|m| m.id == "screen#2").unwrap().x, 10);
+        assert_eq!(all.iter().find(|m| m.id == "screen#3").unwrap().x, 0);
     }
 
     #[test]

@@ -39,6 +39,13 @@ use windows_sys::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Release,
+    Contact,
+    CrossScreen,
+}
+
 /// The caller owns the binding (device, session and layout). Keep it intact
 /// from registration to the touch, even if the current routing table changes.
 pub struct Edge<T> {
@@ -47,7 +54,7 @@ pub struct Edge<T> {
     pub start: u32,
     pub end: u32,
     pub binding: T,
-    pub continuous: bool,
+    pub trigger: Trigger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +226,24 @@ pub(crate) fn raw_delta(dx: i32, dy: i32) {
 type Touch = Box<dyn Fn(Vec<PathBuf>, &POINTL) -> bool>;
 type Tracking = Rc<RefCell<Option<Arc<Gesture>>>>;
 
+// A normal edge send stages the selection locally until Explorer confirms
+// a copy over this exact strip. Leaving it or pressing Esc discards the list.
+struct PendingDrop {
+    strip: Strip,
+    paths: RefCell<Option<Vec<PathBuf>>>,
+}
+
+impl PendingDrop {
+    fn contains(&self, point: &POINTL) -> bool {
+        (0..self.strip.w).contains(&point.x.saturating_sub(self.strip.x))
+            && (0..self.strip.h).contains(&point.y.saturating_sub(self.strip.y))
+    }
+
+    fn clear(&self) {
+        self.paths.borrow_mut().take();
+    }
+}
+
 // All windows and the shared gesture state belong to the same STA.
 #[implement(IDropTarget, Agile = false)]
 struct Target {
@@ -227,6 +252,7 @@ struct Target {
     window: HWND,
     button_down: fn() -> bool,
     tracking: Tracking,
+    pending: Option<Rc<PendingDrop>>,
 }
 
 impl IDropTarget_Impl for Target_Impl {
@@ -240,6 +266,13 @@ impl IDropTarget_Impl for Target_Impl {
         let Some(effect) = (unsafe { effect.as_mut() }) else {
             return Ok(());
         };
+        if let Some(pending) = &self.pending {
+            pending.clear();
+            if !pending.contains(point) {
+                *effect = DROPEFFECT_NONE;
+                return Ok(());
+            }
+        }
         let copy = effect.contains(DROPEFFECT_COPY);
         *effect = DROPEFFECT_NONE;
         if !copy || !keys.contains(MK_LBUTTON) || !(self.button_down)() || self.consumed.get() {
@@ -249,9 +282,15 @@ impl IDropTarget_Impl for Target_Impl {
             return Ok(());
         };
         // GetData can pump messages and re-enter the target.
-        if !(self.button_down)() || self.consumed.replace(true) {
+        if !(self.button_down)() || self.consumed.get() {
             return Ok(());
         }
+        if let Some(pending) = &self.pending {
+            *pending.paths.borrow_mut() = Some(paths);
+            *effect = DROPEFFECT_COPY;
+            return Ok(());
+        }
+        self.consumed.set(true);
         if !(self.send)(paths, point) {
             self.consumed.set(false);
             return Ok(());
@@ -278,11 +317,17 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(
         &self,
         _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
         if let Some(out) = unsafe { effect.as_mut() } {
-            *out = if self.consumed.get() && out.contains(DROPEFFECT_COPY) {
+            let active = match &self.pending {
+                Some(drop) => {
+                    !self.consumed.get() && drop.contains(pt) && drop.paths.borrow().is_some()
+                }
+                None => self.consumed.get(),
+            };
+            *out = if active && out.contains(DROPEFFECT_COPY) {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
@@ -292,6 +337,10 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> windows_core::Result<()> {
+        if let Some(pending) = &self.pending {
+            pending.clear();
+            return Ok(());
+        }
         if let Some(g) = self.tracking.borrow_mut().take() {
             g.end(false);
         }
@@ -306,6 +355,18 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
         self.DragOver(keys, pt, effect)?;
+        if let Some(pending) = &self.pending {
+            let paths = pending.paths.borrow_mut().take();
+            if let (Some(paths), Some(out)) = (paths, unsafe { effect.as_mut() }) {
+                if out.contains(DROPEFFECT_COPY) {
+                    self.consumed.set(true);
+                    if !(self.send)(paths, pt) {
+                        *out = DROPEFFECT_NONE;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if let Some(g) = self.tracking.borrow_mut().take() {
             g.end(unsafe { effect.as_ref() }.is_some_and(|e| e.contains(DROPEFFECT_COPY)));
         }
@@ -316,6 +377,7 @@ impl IDropTarget_Impl for Target_Impl {
 struct Window {
     hwnd: HWND,
     strip: Strip,
+    pending: Option<Rc<PendingDrop>>,
 }
 
 impl Window {
@@ -323,6 +385,7 @@ impl Window {
         strip: Strip,
         consumed: Rc<Cell<bool>>,
         tracking: Tracking,
+        trigger: Trigger,
         send: Touch,
     ) -> io::Result<Self> {
         // Built-in static class, hidden between gestures. No focus or taskbar entry.
@@ -344,7 +407,14 @@ impl Window {
             if hwnd.0.is_null() {
                 return Err(io::Error::last_os_error());
             }
+            let pending = (trigger == Trigger::Release).then(|| {
+                Rc::new(PendingDrop {
+                    strip,
+                    paths: RefCell::default(),
+                })
+            });
             let target: IDropTarget = Target {
+                pending: pending.clone(),
                 consumed,
                 send,
                 window: hwnd,
@@ -356,7 +426,11 @@ impl Window {
                 DestroyWindow(hwnd.0);
                 return Err(io::Error::other(e));
             }
-            Ok(Self { hwnd, strip })
+            Ok(Self {
+                hwnd,
+                strip,
+                pending,
+            })
         }
     }
 
@@ -387,6 +461,9 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
+            if let Some(pending) = &self.pending {
+                pending.clear();
+            }
             let _ = RevokeDragDrop(self.hwnd);
             DestroyWindow(self.hwnd.0);
         }
@@ -434,6 +511,7 @@ pub fn run<T: Clone + 'static>(
             }
             raw.borrow_mut().take();
             windows.clear();
+            released_at = None;
             down = held();
             consumed.set(down);
             if edges.is_empty() {
@@ -451,11 +529,12 @@ pub fn run<T: Clone + 'static>(
                 let Some(strip) = edge.strip(&physical[i]) else {
                     continue;
                 };
+                let trigger = edge.trigger;
                 let cb = touch.clone();
                 let active = tracking.clone();
                 let sink = raw.clone();
                 let send = Box::new(move |paths, point: &POINTL| {
-                    if !edge.continuous {
+                    if trigger != Trigger::CrossScreen {
                         return cb(edge.binding.clone(), paths, None);
                     }
                     let (start, n, pos) = if matches!(edge.side, SideName::Left | SideName::Right) {
@@ -484,6 +563,7 @@ pub fn run<T: Clone + 'static>(
                     strip,
                     consumed.clone(),
                     tracking.clone(),
+                    trigger,
                     send,
                 )?);
             }
@@ -492,9 +572,14 @@ pub fn run<T: Clone + 'static>(
         // Button-up may precede Explorer's COM Drop by one or more pump turns.
         // A missing Drop cancels, it can never grant a destination.
         let waiting = !pressed
-            && tracking.borrow().is_some()
+            && (tracking.borrow().is_some()
+                || windows.iter().any(|w| {
+                    w.pending
+                        .as_ref()
+                        .is_some_and(|d| d.paths.borrow().is_some())
+                }))
             && released_at.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(400);
-        if !pressed && down && !waiting {
+        if (!pressed && down && !waiting) || (pressed && released_at.is_some()) {
             if let Some(g) = tracking.borrow_mut().take() {
                 g.end(false);
             }
@@ -502,6 +587,9 @@ pub fn run<T: Clone + 'static>(
             released_at = None;
             consumed.set(false);
             for window in &windows {
+                if let Some(pending) = &window.pending {
+                    pending.clear();
+                }
                 unsafe {
                     ShowWindow(window.hwnd.0, SW_HIDE);
                 }
@@ -560,7 +648,7 @@ mod tests {
             start: 0,
             end: 500,
             binding: (),
-            continuous: true,
+            trigger: Trigger::CrossScreen,
         };
         assert_eq!(
             edge.strip(&p),
@@ -617,6 +705,7 @@ mod tests {
             },
             consumed.clone(),
             Rc::default(),
+            Trigger::Contact,
             Box::new(|_, _| false),
         )
         .unwrap();
@@ -624,6 +713,7 @@ mod tests {
         // displaying the window, injecting mouse events or using the network.
         let tracking: Tracking = Rc::default();
         let target: IDropTarget = Target {
+            pending: None,
             consumed,
             window: window.hwnd,
             button_down: || true,
@@ -675,6 +765,79 @@ mod tests {
         assert_eq!(received.borrow().len(), 1);
         assert_eq!(
             received.borrow()[0][0].canonicalize().unwrap(),
+            folder.canonicalize().unwrap()
+        );
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn shell_edge_drop_requires_one_copy_release_on_the_same_strip() {
+        use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+        let ole = crate::drag::Drag::new().unwrap();
+        let folder = std::env::temp_dir().join(format!("tetituts-drop-{}-é", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let data = ole.data_object(&folder).unwrap();
+        let copies = Rc::new(RefCell::new(Vec::new()));
+        let sent = copies.clone();
+        let consumed = Rc::new(Cell::new(false));
+        let pending = Rc::new(PendingDrop {
+            strip: Strip {
+                x: -4,
+                y: -20,
+                w: 4,
+                h: 100,
+            },
+            paths: RefCell::default(),
+        });
+        // This target never shows a window, generates input or sends data.
+        let target: IDropTarget = Target {
+            pending: Some(pending.clone()),
+            consumed: consumed.clone(),
+            window: HWND::default(),
+            button_down: || true,
+            tracking: Rc::default(),
+            send: Box::new(move |paths, _| {
+                sent.borrow_mut().push(paths);
+                true
+            }),
+        }
+        .into();
+        let here = POINTL { x: -1, y: 30 };
+        let past = POINTL { x: 0, y: 30 };
+        let enter = || unsafe {
+            let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target
+                .DragEnter(&data, MK_LBUTTON, here, &mut effect)
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+        };
+        let release = |point, mut effect| unsafe {
+            target
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), point, &mut effect)
+                .unwrap();
+            effect
+        };
+        enter();
+        assert!(copies.borrow().is_empty());
+        unsafe { target.DragLeave().unwrap() };
+        assert_eq!(release(here, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        enter();
+        assert_eq!(release(past, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        enter();
+        assert_eq!(release(here, DROPEFFECT_MOVE), DROPEFFECT_NONE);
+        enter();
+        pending.clear(); // timeout or a new layout
+        assert_eq!(release(here, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        enter();
+        assert!(copies.borrow().is_empty());
+        assert_eq!(
+            release(here, DROPEFFECT_COPY | DROPEFFECT_MOVE),
+            DROPEFFECT_COPY
+        );
+        assert_eq!(release(here, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        assert_eq!(copies.borrow().len(), 1);
+        assert_eq!(
+            copies.borrow()[0][0].canonicalize().unwrap(),
             folder.canonicalize().unwrap()
         );
         std::fs::remove_dir(folder).unwrap();

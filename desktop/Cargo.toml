@@ -12,9 +12,13 @@ serde_json = "1"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2.13", features = ["tray-icon"] }
+# GTK hosts the WebView on X11 and Wayland. Keep Tauri's other defaults, but
+# leave raw X11 input to platform-linux. Tao's extra XNextEvent thread can
+# still be reading keys while the process tears down libXi on exit.
+tauri = { version = "2.13", default-features = false, features = [
+    "wry", "compression", "common-controls-v6", "dynamic-acl", "dbus", "tray-icon",
+] }
 sha2 = "0.10"
-tauri-plugin-autostart = "2.7"
 tauri-plugin-dialog = { version = "2.8.4", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-global-shortcut = "2.4"
 tempfile = "3"
@@ -24,7 +28,8 @@ zeroize = "1"
 tauri-plugin-notification = "2"
 
 [dev-dependencies]
-tauri = { version = "2.13", features = ["test", "tray-icon"] }
+plist = "1"
+tauri = { version = "2.13", default-features = false, features = ["test"] }
 tetituts = { path = "..", features = ["testkit"] }
 
 [profile.release]
@@ -40,7 +45,7 @@ default = ["ble", "wayland"]
 # Test hooks are off by default. Target-specific platform features are ignored on other systems.
 dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
 # Only the Linux target depends on platform-linux.
-wayland = ["platform-linux/wayland"]
+wayland = ["platform-linux/wayland", "dep:gdkwayland"]
 ble = ["dep:platform-ble"]
 # Reserved for qualified current-user NSIS builds. Ordinary Windows builds stay manual.
 windows-update = []
@@ -50,13 +55,24 @@ windows-update-qa = ["windows-update"]
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
 keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-registry = "0.6"
 keyring = { version = "3.6.3", features = ["windows-native"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+dbus = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Match the Secret Service error type used by the synchronous keyring backend.
+dbus-secret-service = "4.2"
+# Use Tauri's GTK event loop for native file choosers and startup errors.
+gtk = "0.19"
+# Attach consent prompts to the GTK 3 workspace on native Wayland.
+gdkwayland = { version = "0.19", optional = true }
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
 # Same loader as libappindicator-sys. Probe before tray-icon's infallible load.
 libloading = "0.9.1"

@@ -204,7 +204,7 @@ test("unmount bersih: aksi async selesai setelah unmount tidak melempar", async 
 
 test("aria: status polite dan aria-label tombol menyebut izin", async () => {
   const m = await mounted();
-  const st = m.root.querySelector('[role="status"]');
+  const st = m.root.querySelector('[data-role="message"]');
   assert.equal(st.getAttribute("aria-live"), "polite");
   assert.equal(m.root.querySelector('[data-role="summary"]').getAttribute("aria-live"), "polite");
   assert.equal(btn(m, "accessibility").getAttribute("aria-label"), "Allow Accessibility");
@@ -363,4 +363,147 @@ test("Mac without BLE never prompts for Bluetooth, including after rechecking pe
   m.panel.update(raw.state);
   assert.ok(row(m, "bluetooth"));
   m.panel.unmount();
+});
+
+test("a slow permission recheck cannot roll back a newer system change", async t => {
+  const raw = readRawFixtures();
+  const m = await mounted(raw);
+  t.after(() => m.panel.unmount());
+  let resolve;
+  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_status: () => new Promise(r => { resolve = r; }) } });
+  const recheck = m.root.querySelector('[data-action="recheck"]');
+  recheck.click();
+  recheck.click();
+  assert.equal(m.ipc.calls().length, 1);
+  assert.equal(recheck.getAttribute("aria-busy"), "true");
+  const newer = structuredClone(raw.state);
+  newer.os_permissions.accessibility = "granted";
+  m.panel.update(newer);
+  resolve(raw.state.os_permissions);
+  await tick();
+  assert.equal(stateText(m, "accessibility"), "Granted");
+  assert.ok(!recheck.hasAttribute("aria-busy"));
+});
+
+test("a timed-out status read can be retried and a system request only opens once", async t => {
+  const m = await mounted();
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let finish;
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    os_permissions_status: () => new Promise(() => {}),
+    os_permissions_request: () => new Promise(r => { finish = r; }),
+  } });
+  const check = m.root.querySelector('[data-action="recheck"]');
+  check.click();
+  t.mock.timers.tick(8000);
+  await tick();
+  assert.match(message(m), /too long/i);
+  check.click();
+  assert.equal(m.ipc.calls().length, 2);
+  const action = btn(m, "accessibility");
+  action.click();
+  action.click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "os_permissions_request").length, 1);
+  finish();
+  await tick();
+  assert.ok(!action.hasAttribute("aria-busy"));
+});
+
+test("Wayland shows live session access and opens recovery without prompting", async t => {
+  const raw = readRawFixtures();
+  const shown = [];
+  const m = await mountAny("onboarding", { raw, ctx: { os: "linux", show: (...args) => shown.push(args) } });
+  t.after(() => m.panel.unmount());
+  const state = {
+    ...raw.state,
+    backends: { session: "wayland", wayland: true, caps: [] },
+    os_permissions: { post_events: "not_determined", listen_events: "not_determined" },
+    remote_input: "permission_denied", capture: "failed",
+  };
+  m.panel.update(state);
+  const recovery = k => row(m, k).querySelector('[data-action="input-settings"]');
+  assert.match(stateText(m, "post_events"), /permission/i);
+  assert.match(stateText(m, "listen_events"), /stopped/i);
+  recovery("post_events").click();
+  recovery("listen_events").click();
+  assert.deepEqual(shown, [["settings", { wayland: true, remoteInput: true }], ["settings", { capture: true }]]);
+  assert.equal(m.ipc.calls().length, 0);
+  m.panel.update({ ...state, remote_input: "ready", capture: "running" });
+  for (const key of ["post_events","listen_events"]) {
+    assert.ok(!recovery(key));
+    assert.equal(stateText(m, key), "Granted for this session");
+  }
+  assert.doesNotMatch(summary(m), /when a control session/i);
+  m.panel.update({ ...state, remote_input: "unsupported", capture: "running" });
+  assert.equal(stateText(m, "post_events"), "Unavailable on this desktop");
+  assert.match(summary(m), /RemoteDesktop.*EIS/);
+  assert.ok(!recovery("post_events"));
+  assert.ok(!row(m, "post_events").querySelector("button"));
+  m.panel.update({ ...state, session_blocked: true });
+  assert.match(stateText(m, "post_events"), /paused/i);
+  assert.ok(!recovery("post_events"));
+  assert.match(summary(m), /logind.*retry automatically/);
+  const x11 = { ...state, backends: { session: "x11", wayland: false } };
+  m.panel.update({ ...x11, session_blocked: true });
+  assert.match(stateText(m, "listen_events"), /paused/i);
+  assert.match(summary(m), /logind/);
+  m.panel.update({ ...x11, session_blocked: false });
+  assert.doesNotMatch(summary(m), /logind/);
+  assert.doesNotMatch(stateText(m, "listen_events"), /paused/i);
+});
+
+test("macOS opens one Local Network settings window per request and allows retry", async t => {
+  const raw = readRawFixtures();
+  raw.state.os_permissions.local_network = "denied";
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  t.after(() => m.panel.unmount());
+  m.panel.update(raw.state);
+  let finish;
+  m.ipc.useFake({ state: raw.state, handlers: {
+    os_permissions_request: () => new Promise((resolve, reject) => { finish = { resolve, reject }; }),
+  } });
+  const open = m.root.querySelector('[data-action="network-settings"]');
+  const message = m.root.querySelector('[data-role="network-message"]');
+  const count = () => m.ipc.calls().filter(c => c.cmd === "os_permissions_request").length;
+  open.click();
+  open.click();
+  assert.equal(count(), 1);
+  assert.equal(open.getAttribute("aria-busy"), "true");
+  finish.reject(Error("settings unavailable"));
+  await tick();
+  assert.match(message.textContent, /Local Network/);
+  assert.ok(!open.hasAttribute("aria-disabled"));
+  open.click();
+  assert.equal(count(), 2);
+  assert.equal(message.textContent, "");
+  finish.resolve();
+  await tick();
+  assert.ok(!open.hasAttribute("aria-busy"));
+  const devices = m.root.querySelector('[data-action="network-devices"]');
+  devices.focus = () => { m.root.ownerDocument.activeElement = devices; };
+  m.root.ownerDocument.activeElement = open;
+  m.panel.update({ ...raw.state, os_permissions: { ...raw.state.os_permissions, local_network: "granted" } });
+  assert.ok(open.hidden);
+  assert.ok(m.root.ownerDocument.activeElement === devices);
+  open.click();
+  assert.equal(count(), 2);
+});
+
+test("Held Enter does not reopen a permission prompt, Finder or Restart after a fast reply", async t => {
+  const raw = readRawFixtures();
+  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied", local_network: "denied" });
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  t.after(() => m.panel.unmount());
+  m.panel.update(raw.state);
+  m.panel.setInputRoles({ source: true, target: true });
+  for (const action of ["guide-accessibility", "guide-listen", "network-settings", "recheck", "reveal-app", "relaunch-app"]) {
+    const btn = m.root.querySelector('[data-action="' + action + '"]');
+    assert.ok(btn, action);
+    for (const repeat of [false, true]) {
+      let prevented = false;
+      btn.dispatch("keydown", { key: "Enter", repeat, preventDefault() { prevented = true; } });
+      assert.equal(prevented, repeat, action);
+    }
+  }
 });

@@ -94,6 +94,44 @@ bitflags::bitflags! {
         const PEER_METADATA    = 1 << 14;
         /// Application-rendered file cursor over an open destination folder.
         const FOLDER_DRAG      = 1 << 15;
+        /// Both peers may report OS input/clipboard availability during this session.
+        const LIVE_AVAILABILITY = 1 << 16;
+        /// TransferCancel can distinguish a changed source from a full destination.
+        const TRANSFER_ERRORS = 1 << 17;
+        /// Bound the number of completed files in flight on a data connection.
+        const TRANSFER_CHECKPOINTS = 1 << 18;
+        /// Receiver can acknowledge an offer before preparing destination files.
+        const TRANSFER_PREPARATION = 1 << 19;
+    }
+}
+
+#[cfg(any(feature = "net", test))]
+impl Caps {
+    /// Complete snapshot carried by AvailabilityChanged. Protocol extensions,
+    /// file transfer support and shared pointer membership stay fixed at Hello.
+    pub(crate) const LIVE_FIELDS: Self = Self::CONTROL_TARGET
+        .union(Self::CONTROL_SOURCE)
+        .union(Self::POINTER_ABSOLUTE)
+        .union(Self::BROADCAST_TARGET)
+        .union(Self::LAYOUT_SYNC)
+        .union(Self::CLIP_TEXT)
+        .union(Self::CLIP_FILES);
+
+    /// Ignore unnegotiated or inconsistent updates. Preserve
+    /// unrelated bits, including ones introduced by newer versions.
+    pub(crate) fn with_availability(self, sent: Self, update: Self) -> Option<Self> {
+        if !(sent & self).contains(Self::LIVE_AVAILABILITY)
+            || !Self::LIVE_FIELDS.contains(update)
+            || (self.contains(Self::SHARED_POINTER)
+                && !update.contains(Self::CONTROL_SOURCE | Self::POINTER_ABSOLUTE))
+            || (update.contains(Self::POINTER_ABSOLUTE) && !update.contains(Self::CONTROL_TARGET))
+            || (update.contains(Self::BROADCAST_TARGET) && !update.contains(Self::POINTER_ABSOLUTE))
+            || (update.contains(Self::LAYOUT_SYNC)
+                && !update.intersects(Self::CONTROL_SOURCE | Self::CONTROL_TARGET))
+        {
+            return None;
+        }
+        Some(self.difference(Self::LIVE_FIELDS) | update)
     }
 }
 
@@ -270,6 +308,22 @@ pub enum CancelReason {
     Timeout,
     VerifyFailed,
     Error,
+    // Append only. Earlier readers reject unknown postcard discriminants.
+    NoSpace,
+    SourceChanged,
+}
+
+impl CancelReason {
+    /// Use the intersection of the two Hellos for this particular connection.
+    /// A retained reply can outlive the connection that originally sent it.
+    pub fn for_session(self, negotiated: Caps) -> Self {
+        match self {
+            Self::NoSpace | Self::SourceChanged if !negotiated.contains(Caps::TRANSFER_ERRORS) => {
+                Self::Error
+            }
+            _ => self,
+        }
+    }
 }
 
 /// Wire representation of `layout_doc::LayoutMonitor`.
@@ -505,6 +559,18 @@ pub enum Message {
         offer: OfferId,
         event: FolderGesture,
     },
+    /// Complete OS availability snapshot after negotiating LIVE_AVAILABILITY.
+    /// Does not grant permissions or change the controller role.
+    AvailabilityChanged {
+        caps: Caps,
+    },
+    /// The user has accepted. Only TransferAnswer can open the data phase.
+    /// Counts manifest entries, including directories and empty files.
+    TransferPreparing {
+        offer: OfferId,
+        #[serde(deserialize_with = "bounded::prepared_entries")]
+        prepared: u32,
+    },
 }
 
 impl Message {
@@ -614,6 +680,11 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::TransferPreparing { prepared, .. } => check_len(
+                "TransferPreparing.prepared",
+                *prepared as usize,
+                MAX_TRANSFER_ENTRIES,
+            ),
             Message::TransferDone { entries, .. } => {
                 check_len("TransferDone.entries", entries.len(), MAX_TRANSFER_ENTRIES)?;
                 for (_, o) in entries {
@@ -657,6 +728,7 @@ impl Message {
             // Variants without bounded fields. Explicit matching forces a decision for each new
             // variant.
             Message::PermsChanged { .. }
+            | Message::AvailabilityChanged { .. }
             | Message::Ping { .. }
             | Message::Pong { .. }
             | Message::Bye { .. }
@@ -771,6 +843,14 @@ pub mod bounded {
     use std::marker::PhantomData;
 
     use super::*;
+
+    pub fn prepared_entries<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let n = u32::deserialize(d)?;
+        if n as usize > MAX_TRANSFER_ENTRIES {
+            return Err(de::Error::custom("prepared count exceeds transfer limit"));
+        }
+        Ok(n)
+    }
 
     struct StrVisitor(usize);
 
@@ -1123,6 +1203,16 @@ impl PartReader {
     }
 
     pub fn push(&mut self, body: &[u8]) -> io::Result<Option<Message>> {
+        self.push_observed(body, |_, _| {})
+    }
+
+    /// Observe the prefix only after accepting an in-order fragment. This
+    /// never skips the full decode and validation at the end of the stream.
+    pub(crate) fn push_observed(
+        &mut self,
+        body: &[u8],
+        pending: impl FnOnce(&[u8], usize),
+    ) -> io::Result<Option<Message>> {
         let part = decode_part(body)?;
         let total = part.total_len as usize;
         if total == 0 || total > MAX_MSG_BYTES {
@@ -1161,6 +1251,7 @@ impl PartReader {
         st.buf.extend_from_slice(part.chunk);
         st.next_index += 1;
         if st.buf.len() < st.total {
+            pending(&st.buf, st.total);
             return Ok(None);
         }
         let done = self.streams.remove(&part.stream).expect("present");

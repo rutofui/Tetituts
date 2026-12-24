@@ -17,6 +17,8 @@ These scripts cover local development and testing. See [desktop releases and upd
 | `run-profile.sh <profile> <port> [VAR=value…]` | Launch the installed bundle through `open -n --env …` with `--profile` and `--port`. |
 | `selftest.sh [--expect-identity <name> \| --allow-adhoc] [--timeout <seconds>] <mode> [VAR=value…]` | Launch the installed bundle with `--self-test <mode> --report <file>`, verify its bundle identifier and signing identity, then read the report. The Authority and `certificate leaf = H"<SHA-1>"` must match the current identity with that exact name. Set `TETITUTS_KEYCHAIN=<path>` to search one keychain. Exit codes are 0 for pass, 1 for a failed action, 2 for a prerequisite failure, 3 for a missing or invalid report or timeout, and 4 for an inconclusive result with skipped actions. |
 
+The desktop uses `--port` when initializing a profile without saved settings. An existing profile keeps its saved port on relaunch and upgrade. Use **Settings → General → This computer → Change connection port** to update it.
+
 The bundle executable is always `Contents/MacOS/tetituts-desktop`, regardless of the source filename. `Info.plist` includes `NSLocalNetworkUsageDescription`, `NSBonjourServices` (`_tetituts._tcp`), `NSBluetoothAlwaysUsageDescription`, `LSMinimumSystemVersion` 11.0, and `NSHighResolutionCapable`. Development bundles omit entitlements and hardened runtime.
 
 Launch the installed bundle through `open`, `run-profile.sh`, or `selftest.sh` so macOS attributes permissions to Tetituts. Running `~/Applications/Tetituts-dev/Tetituts.app/Contents/MacOS/tetituts-desktop` directly attributes them to the terminal. `open` does not inherit shell environment variables. Pass them as `VAR=value` arguments and the scripts convert them to `open --env VAR=value`.
@@ -160,7 +162,13 @@ For manual repair of a pending transaction, use an official installer for the pe
 
 ## Desktop releases and updates
 
-A change to application or packaging code on `main` builds test packages for macOS universal, Windows x64 and Linux x64. Sign in to GitHub, open the successful run for your commit, download the ZIP under **Artifacts** and extract it. A test macOS DMG uses ad hoc signing. An extracted AppImage needs executable permission (`chmod +x Tetituts_*.AppImage`). The test packages have in-app updates disabled. [Desktop test packages](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)
+A change to application or packaging code on `main` builds test packages for macOS universal, Windows x64 and Linux x64. Sign in to GitHub, open the successful run for your commit, download the ZIP under **Artifacts** and extract it. A test macOS DMG uses ad hoc signing. An extracted AppImage needs executable permission (`chmod +x Tetituts-QA_*.AppImage`). The test packages have in-app updates disabled. [Desktop test packages](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)
+
+The test package workflow and the production build check the embedded Tauri asset names against the runtime files in `desktop/ui`. The check expects the native transport at `/lib/ipc.js` and rejects test pages and fixtures. Run `python3 -B desktop/packaging/verify_ui_assets.py PATH_TO_EXECUTABLE` to check a local build. For a universal Mac executable, add `--universal` to check each architecture with `lipo`. This check covers file names. Launch the package to verify that its pages and commands work together.
+
+The Linux package test requires GNU binutils and the matching executable next to the `bundle` directory. Before installing anything it checks the Debian executable, the AppImage code and data sections, and the embedded UI paths against the build. It accounts for Tauri's package tag and the library search paths set by linuxdeploy. The test also compares the installed executable with the extracted one. These checks cover the application payload. Verify the downloaded package hash separately.
+
+Run the QA login check on an isolated Xvfb display without a tray host. It needs `python3-pyatspi` and `python3-xlib`. After checking restart, login recovery and compact headings, it asks the QA window to close via `WM_DELETE_WINDOW` and requires a zero exit code.
 
 ### Desktop pre-release mirror
 
@@ -205,13 +213,17 @@ Before enabling production, have a reviewer calculate the fingerprint from the a
 
 Run clean install, profile-preserving upgrade and uninstall/reinstall checks for each target. For every updater-enabled target, use a controlled HTTPS pilot feed with eligible clients N and P pointing to the exact archived bytes of B. Record each client version, SHA, artifact hash, endpoint, signing key ID and outcome. For Windows, test relaunch, interruption and repair using the candidate NSIS in its standard installation directory. Attach the diagnostic binary D hash and source SHA separately when a bundled claim uses dev-hooks. Production package hashes always identify B. Keep credentials, personal identifiers and raw logs out of release assets. [Physical release gates](../../docs/gerbang/README.md)
 
-Keep the reviewed `qa.json` in the private QA records. Set the protected environment secret `QA_RECEIPT_B64` to the single-line base64 encoding of those exact file bytes. Provide short evidence references to fit within the GitHub secret size limit. Only the receipt digest enters the promotion artifact. Signed installers and archives stay in the reserved draft until publication. Its top-level fields are `sha`, `version`, `candidate_run` (string), `files` and `targets`. Under `files`, map every installer, updater archive, native receipt and `latest.json` filename to its lowercase SHA-256. Under `targets.darwin` and `targets.windows`, use each applicable gate name below. Each entry contains `"result": "pass"` and `"evidence"` with a reference to the exact passing record. The release owner reviews the referenced records and the frozen target scope.
+Keep the reviewed `qa.json` in the private QA records. Set the protected environment secret `QA_RECEIPT_B64` to the single-line base64 encoding of those exact file bytes. Provide short evidence references to fit within the GitHub secret size limit. Only the receipt digest enters the promotion artifact. Signed installers and archives stay in the reserved draft until publication. Its top-level fields are `sha`, `version`, `candidate_run` (string), `files`, `targets` and `native_drag`. The verifier rejects repeated JSON keys at any level. Under `files`, map every installer, updater archive, native receipt and `latest.json` filename to its lowercase SHA-256. Under `targets.darwin` and `targets.windows`, use each applicable gate name below. Each entry contains `"result": "pass"` and `"evidence"` with a reference to the exact passing record. The release owner reviews the referenced records and the frozen target scope.
 
 | Targets | Required QA records |
 | --- | --- |
 | Both | `clean_install`, `upgrade`, `uninstall_reinstall`, `no_hooks`, `native_signature`, `accessibility`, `bundled_claims`, `dependency_review` |
 | macOS and updater-enabled Windows | `pilot_n_to_b`, `pilot_p_to_b`, `relaunch` |
 | Updater-enabled Windows | `interruption`, `repair` |
+
+For [Q-10(b)](../../docs/gerbang/GF-DRAG.md#pass-criteria), include one reviewed physical results sheet in `native_drag`. Set `direction` to its `X-DRAG-<source>-<target>` identifier and `route` to `lan`, `tailscale` or `ble`. Use two different operating systems from `macos`, `windows` and `linux` (X11). Set `result` to `pass` only after all steps meet their criteria. Set `evidence` to the private record reference for this candidate. Verify both device builds, file hashes, consent, cancellation and recovery in the referenced sheet. A two-step copy or a probe run cannot qualify.
+
+The promotion check requires `drag_native` implementation entries for both systems on that route in the candidate's [capability matrix](../support-matrix.json). It checks the record and the code status. The reviewer verifies the underlying physical evidence. One passing direction satisfies Q-10(b) while full [matrix support](../../docs/gerbang/GF-DRAG.md#matrix-cells-covered) requires additional tests. With the gesture still unimplemented, candidate builds and private checks can proceed but promotion remains blocked.
 
 The dependency reviewer records Rust and frontend advisory triage, pinned action revisions and the integrity-locked packaging CLI against the candidate SHA. Assign any actionable advisory to a named maintainer before approval. Keep the evidence outside the frozen source commit.
 
@@ -272,17 +284,23 @@ If `TETITUTS_DEVHOOKS_BIN` is set, the same checks must reject that binary as a 
 
 ## Linux tray library dependency
 
-On Linux, `tray-icon` loads libappindicator dynamically and panics if it is missing (see the tray setup in `desktop/src/main.rs`). The `.deb` declares `depends: libayatana-appindicator3-1` in `desktop/tauri.conf.json`. The AppImage must include the library. Ubuntu CI installs it before testing. Linux packages still need testing on a clean Linux system (GF-DIST.3).
+Tetituts checks for a tray host and AppIndicator before creating the tray icon. If either is missing, the app opens without a tray and closing the last window exits. The pinned Tauri CLI adds WebKitGTK, GTK and `libayatana-appindicator3-1` to Debian packages. The Linux packaging test checks that each dependency appears once. The release workflow also includes AppIndicator and its copyright file in the AppImage. Test tray visibility and reopening on each physical desktop in GF-DIST.3.
 
 ## Preserve data during upgrades
 
-Upgrading from version N to N+1 preserves pairing when the data location and keyring account stay the same. Both derive from the **`local.tetituts.desktop` bundle identifier** in `desktop/tauri.conf.json`, `build-macos-app.sh`, and `KEYRING_SERVICE` in `desktop/src/store.rs`. Changing the identifier starts with an empty configuration and creates a new identity, so peers would need to pair again. Keep the identifier stable. Any future change requires a migration script and release notes.
+Upgrading from version N to N+1 preserves pairing when the data location and keyring account stay the same. Keep the regular bundle identifier `local.tetituts.desktop` stable in `desktop/tauri.conf.json` and `build-macos-app.sh`. The app uses the running bundle identifier as the credential service and derives each account from the profile name.
+
+The test workflow uses `local.tetituts.desktop.qa`, product name `Tetituts-QA`, and executable `tetituts-qa` (`tetituts-qa.exe` on Windows). The separate product name keeps the Windows installation directory, Debian package and macOS app bundle distinct. The Linux smoke test also checks the QA login item, retry button and error description in an isolated AT-SPI session. The main app keeps its original product and executable names. Avoid installing earlier test packages over a regular copy.
+
+Release builds embed the native IPC module directly. The test transport, fixture module and UI self-test are excluded. The desktop asset test checks the embedded module bytes before packaging.
+
+The test workflow uses a separate credential service. A test profile must never fall back to the main app’s credential, even if their profile names match. A previously paired test profile without its own credential requires [recovery or a fresh test profile](../../docs/troubleshooting.md#change-builds-or-recover-from-an-upgrade). The Linux package smoke test checks the profile directory and the presence of a matching credential on the temporary Secret Service bus without reading secret bytes.
 
 | Item | Location | Source |
 |---|---|---|
-| Default profile configuration | `app_config_dir()` resolves to `~/Library/Application Support/local.tetituts.desktop/` on macOS and the platform's Tauri equivalent on other operating systems. It contains `peers.json`, `settings.json`, and `layout.json`, plus any `*.corrupt` and `layout.v1.bak` files. | `desktop/src/store.rs` (`PEERS`, `SETTINGS`, `LAYOUT`), `runtime.rs` |
+| Default profile configuration | `app_config_dir()` resolves to `~/Library/Application Support/local.tetituts.desktop/` on macOS and the platform's Tauri equivalent on other operating systems. It contains `peers.json`, `settings.json`, and `layout.json`, plus recovery copies such as `*.corrupt`, `*.corrupt.1`, `layout.before-recovery.json` and `layout.v1.bak`. | `desktop/src/store.rs` (`PEERS`, `SETTINGS`, `LAYOUT`), `runtime.rs` |
 | Named profile | `<app_config_dir>/profiles/<profile>/` | `Profile::subdir` in `desktop/src/profile.rs` |
-| Device private key | OS keyring service `local.tetituts.desktop`, account `device-identity-v1` for the default profile or `device-identity-v1/<profile>` for a named profile. | `store.rs` (`KEYRING_SERVICE`), `profile.rs` (`KEYRING_ACCOUNT`, `keyring_account`) |
+| Device private key | OS keyring service `local.tetituts.desktop`, account `device-identity-v1` for the default profile or `device-identity-v1/<profile>` for a named profile. | `runtime.rs` (`app.config().identifier`), `store.rs` (`keyring_identity`), `profile.rs` (`KEYRING_ACCOUNT`, `keyring_account`) |
 | Receive folder | `Downloads` by default or `Downloads/Tetituts-<profile>`. Users can change the location in `settings.json`. | `Profile::dirs` |
 | Cache | `app_cache_dir()`. The cache can be removed. | `runtime.rs` |
 

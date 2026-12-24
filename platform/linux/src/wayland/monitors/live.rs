@@ -90,6 +90,7 @@ impl Dispatch<WlOutput, u32> for App {
         _: &QueueHandle<Self>,
     ) {
         let Some(o) = state.out_mut(*g) else { return };
+        let done = matches!(event, wl_output::Event::Done);
         match event {
             wl_output::Event::Geometry {
                 x,
@@ -99,6 +100,7 @@ impl Dispatch<WlOutput, u32> for App {
                 transform,
                 ..
             } => {
+                o.st.geometry_received = true;
                 o.st.geo_pos = (x, y);
                 o.st.make = make;
                 o.st.model = model;
@@ -115,20 +117,23 @@ impl Dispatch<WlOutput, u32> for App {
                 }
             }
             wl_output::Event::Scale { factor } => o.st.scale = factor,
-            wl_output::Event::Name { name } => o.st.name = Some(name),
-            wl_output::Event::Done => {
-                o.st.ready = true;
-                if o.st.name.is_none() {
-                    let pos = o.st.logical_pos.unwrap_or(o.st.geo_pos);
-                    eprintln!(
-                        "Wayland monitors: unnamed output, using fallback ID {:?} (unstable, T-11)",
-                        output_id(&o.st, pos).0
-                    );
-                }
-                state.publish();
-            }
-            _ => {}
+            wl_output::Event::Name { name } => o.st.set_name(name, true),
+            wl_output::Event::Done => {}
+            _ => return,
         }
+        // Version 1 sends geometry and mode without a done event.
+        if !done && !o.st.legacy_ready(o.wl.version()) {
+            return;
+        }
+        o.st.ready = true;
+        if o.st.name.is_none() {
+            let pos = o.st.logical_pos.unwrap_or(o.st.geo_pos);
+            eprintln!(
+                "Wayland monitors: unnamed output, using fallback ID {:?} (unstable, T-11)",
+                output_id(&o.st, pos).0
+            );
+        }
+        state.publish();
     }
 }
 
@@ -149,7 +154,7 @@ impl Dispatch<ZxdgOutputV1, u32> for App {
             }
             // wl_output v4 `name` lebih diutamakan; xdg_output hanya mengisi bila kosong.
             zxdg_output_v1::Event::Name { name } => {
-                o.st.name.get_or_insert(name);
+                o.st.set_name(name, false);
             }
             // v3+: tidak ada `done`; wl_output.done yang mengakhiri satu perubahan atomik.
             zxdg_output_v1::Event::Done if o.xdg.as_ref().is_some_and(|x| x.version() < 3) => {

@@ -64,11 +64,37 @@ impl Engine {
             self.apply_pairing(outs);
             return Err(e);
         }
+        self.core.pairing.dial_started(attempt);
         if let Some(t) = target {
             self.core.pair_targets.insert(attempt, t);
         }
         self.dirty();
         Ok(Reply::Attempt { attempt })
+    }
+
+    pub(super) fn cmd_accept_pairing(
+        &mut self,
+        attempt: u64,
+        before: Option<crate::proto::Perms>,
+        perms: crate::proto::Perms,
+        make_controller: bool,
+        request: Option<api::PairingRequest>,
+    ) -> Result<Reply, EngineError> {
+        // A dialog can open from an older snapshot even when the revocation
+        // completed before this pairing began. Compare on the actor, where
+        // the attempt selects the peer. Never take an identity from the UI.
+        if let Some(peer) = self.core.pair_peers.get(&attempt) {
+            if self.core.trust.get(peer).map(|p| p.perms) != before {
+                let now = self.now();
+                let outs = self.core.pairing.cancel_access_change(attempt, now);
+                self.apply_pairing(outs);
+                return Err(engine_err(
+                    api::codes::SETTINGS_CONFLICT,
+                    "Permissions changed. Pair again to review the current access.",
+                ));
+            }
+        }
+        self.cmd_confirm_pairing(attempt, true, perms, make_controller, request)
     }
 
     pub(super) fn cmd_confirm_pairing(
@@ -201,6 +227,7 @@ impl Engine {
                     } else {
                         (ok, why)
                     };
+                    self.core.pairing.record_result(attempt, ok, why.as_deref());
                     let _ = self.core.out.send(EngineEvent::PairingResult {
                         attempt,
                         ok,
@@ -238,6 +265,9 @@ impl Engine {
         tp.pending = p.paired.pending;
         tp.added_at = self.unix_secs();
         let old = self.core.trust.get(&id);
+        // Persist this with the pairing itself. The remote OS is known
+        // only at Hello, which can arrive after the next app startup.
+        tp.awaiting_peer_os = old.as_ref().is_none_or(|o| o.awaiting_peer_os);
         if let Some(o) = &old {
             tp.options = o.options;
             tp.addresses = o.addresses.clone();
@@ -286,9 +316,6 @@ impl Engine {
         self.core
             .net
             .refresh_lan_routes(id, &crate::discovery::id8_of(&id));
-        if old.is_none() {
-            self.core.swap_default.insert(id);
-        }
         let e = self.entry_mut(id);
         e.pending_deadline = pending.then_some(now + PENDING_TTL);
         e.last_error = None;

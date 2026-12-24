@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { UI_DIR, readRawFixtures, mountPanel, lib, Element } from "./harness.mjs";
+import { UI_DIR, readRawFixtures, mountPanel, lib, Element, createDocument, setupFake } from "./harness.mjs";
 
 const A = "3333333333333333333333333333333333333333333333333333333333333333"; // online, 2 monitor
 const B = "2222222222222222222222222222222222222222222222222222222222222222"; // offline, 0 monitor
@@ -19,6 +19,7 @@ const isOff = (b) => b.getAttribute("aria-disabled") === "true"; // Mulai/Berhen
 function idleRaw() {
   const raw = structuredClone(readRawFixtures());
   const st = raw.state;
+  st.os_permissions.accessibility = "granted";
   st.focus = { mode: "local" };
   st.controlled_by = null;
   st.peers[0].their_perms.control = true;
@@ -65,13 +66,13 @@ test("Wayland needs capture before starting Broadcast and retains the selected r
 test("Broadcast reports physical verification separately from input capture", async () => {
   const { m, raw } = await idle();
   const badge = m.root.querySelector('[data-support="broadcast"]');
-  assert.equal(badge.textContent, "Experimental");
-  assert.equal(badge.getAttribute("aria-label"), "Experimental. Unverified on physical devices.");
+  assert.equal(badge.textContent, "Hardware checks pending");
+  assert.match(badge.getAttribute("aria-label"), /Unverified on physical devices/);
   assert.equal(badge.getAttribute("tabindex"), "0");
   const cell = { os: "windows", role: "controller", route: "lan", status: "passed" };
   const state = { ...raw.state, backends: { session: "windows" } };
   m.panel.update({ ...state, support: [{ ...cell, feature: "capture" }] });
-  assert.equal(badge.textContent, "Experimental");
+  assert.equal(badge.textContent, "Hardware checks pending");
   m.panel.update({ ...state, support: [{ ...cell, feature: "broadcast" }] });
   assert.equal(badge.hidden, true);
   assert.equal(badge.getAttribute("tabindex"), null);
@@ -699,6 +700,118 @@ test("a Broadcast rejection ends the wait even when the first snapshot arrives b
   }
 });
 
+async function toolbarBroadcast(t, { panel = true, hang = false } = {}) {
+  const raw = idleRaw();
+  const local = { ...raw.state, focus: { mode: "local" }, shared_controllers: [], pointer_on: null, broadcast_finished: 7,
+    backends: { ...raw.state.backends, session: "windows", caps: ["control_source"] } };
+  const active = setActive(structuredClone(local), [{ peer: A, monitor: 0 }]);
+  const doc = createDocument(panel ? ["home", "broadcast"] : ["home"]);
+  const { ipc, fake } = await setupFake(raw);
+  let snapshot = local;
+  const replies = [];
+  const publish = state => { snapshot = state; ipc.emit(ipc.EVENTS.state, state); };
+  ipc.useFake({ ...fake, handlers: { ...fake.handlers,
+    app_state: () => structuredClone(snapshot),
+    broadcast_start: () => {},
+    broadcast_stop: () => hang ? new Promise((resolve, reject) => replies.push({ resolve, reject })) : undefined,
+    take_over: () => {},
+  } });
+  const shell = await (await import("../ui/app.js")).start(doc);
+  t.after(() => shell.stop());
+  if (panel) shell.show("broadcast", true);
+  const root = doc.querySelector('[data-panel="broadcast"]');
+  const stop = doc.querySelector("[data-session-return]");
+  const check = doc.querySelector("[data-check-session]");
+  const count = cmd => ipc.calls().filter(c => c.cmd === cmd).length;
+  const started = count("app_state");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = async ms => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  return { local, active, root, stop, check, replies, publish, advance,
+    nextRead: next => { snapshot = next; },
+    stops: () => count("broadcast_stop"), reads: () => count("app_state") - started, count };
+}
+
+for (const hang of [false, true]) {
+  test("the toolbar shares a pending Broadcast cancellation through a late active state " + hang, async t => {
+    const { root, active, stop, publish, advance, stops, reads, check } = await toolbarBroadcast(t, { hang });
+    pick({ root }, A);
+    btn(root, "start").click();
+    btn(root, "stop").click();
+    await advance(100);
+    publish(active);
+    assert.equal(stop.textContent, "Stop Broadcast");
+    assert.ok(isOff(stop));
+    stop.click();
+    await advance(4899);
+    assert.equal(stops(), 1);
+    assert.equal(reads(), 0);
+    assert.ok(check.hidden);
+    await advance(1);
+    assert.equal(reads(), 1);
+    assert.equal(stops(), 1);
+    assert.ok(!isOff(stop));
+    assert.ok(!check.hidden);
+    stop.click();
+    await new Promise(setImmediate);
+    assert.equal(stops(), 2);
+    assert.ok(isOff(stop));
+  });
+}
+
+for (const panel of [true, false]) {
+  test("the toolbar reads Broadcast status once after five seconds, mounted panel " + panel, async t => {
+    const { local, active, stop, publish, advance, stops, reads, nextRead, check } = await toolbarBroadcast(t, { panel });
+    publish(active);
+    stop.click();
+    await new Promise(setImmediate);
+    assert.ok(isOff(stop));
+    await advance(4999);
+    assert.equal(reads(), 0);
+    assert.ok(check.hidden && isOff(stop));
+    nextRead({ ...local, broadcast_finished: 8 });
+    await advance(1);
+    assert.equal(reads(), 1);
+    assert.equal(stops(), 1);
+    assert.ok(stop.hidden && check.hidden);
+    await advance(15000);
+    assert.equal(reads(), 1);
+  });
+
+  test("the toolbar releases a different Broadcast even without a local snapshot " + panel, async t => {
+    const { active, stop, publish, replies, advance, stops, reads, check } = await toolbarBroadcast(t, { panel, hang: true });
+    publish(active);
+    stop.click();
+    await new Promise(setImmediate);
+    assert.ok(isOff(stop));
+    publish({ ...active, broadcast_finished: 8 });
+    assert.ok(!isOff(stop));
+    assert.ok(check.hidden);
+    stop.click();
+    await new Promise(setImmediate);
+    assert.equal(stops(), 2);
+    replies[0].reject(new Error("old stop"));
+    await advance(200);
+    assert.ok(isOff(stop));
+    publish({ ...active, broadcast_finished: 9 });
+    await advance(6000);
+    assert.equal(reads(), 0);
+    assert.ok(!isOff(stop));
+  });
+}
+
+test("the toolbar keeps Take back control available during a pending Broadcast stop", async t => {
+  const { active, stop, publish, stops, count } = await toolbarBroadcast(t, { hang: true });
+  publish(active);
+  stop.click();
+  publish({ ...active, controlled_by: { peer: A } });
+  assert.equal(stop.textContent, "Take back control");
+  assert.ok(!isOff(stop));
+  stop.click();
+  await new Promise(setImmediate);
+  assert.equal(count("take_over"), 1);
+  assert.equal(stops(), 1);
+});
+
 test("the shell owns Stop Broadcast and receives keyboard focus after starting", async () => {
   await withFocus(async () => {
     const { m, raw } = await idle({ ok: true });
@@ -775,5 +888,574 @@ test("an ID-only Broadcast snapshot can name its recipient without claiming a mo
   const review = text(m.root.querySelector("[data-broadcast-review]"));
   assert.match(review, /Office PC/);
   assert.doesNotMatch(review, /Monitor/);
+  m.panel.unmount();
+});
+
+test("Broadcast pins the selected monitor and exact connection without trusting an old button", async t => {
+  const { m, raw } = await idle();
+  t.after(() => m.panel.unmount());
+  const p = raw.state.peers.find(p => p.id === A);
+  p.caps.push("broadcast_target");
+  p.session = "9007199254740993";
+  m.panel.update(raw.state);
+  pick(m, A);
+  const stale = btn(m.root, "start");
+  p.monitors.reverse();
+  m.panel.update(raw.state);
+  stale.click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  btn(m.root, "start").click();
+  assert.deepEqual(calls(m, "broadcast_start")[0].args.members,
+    [{ peer: A, monitor: 1, review: {session: p.session, monitor_id: "win-1"} }]);
+});
+
+test("Broadcast stays local when input access is missing or a shared controller is active", async t => {
+  const { m, raw } = await idle();
+  t.after(() => m.panel.unmount());
+  const s = raw.state;
+  const p = s.peers.find(p => p.id === A);
+  pick(m, A);
+  const check = text => {
+    m.panel.update(s);
+    const start = btn(m.root, "start");
+    assert.ok(isOff(start));
+    assert.match(m.root.querySelector('[data-role="start-why"]').textContent, text);
+    start.click();
+    assert.equal(calls(m, "broadcast_start").length, 0);
+  };
+  s.shared_controllers = [{device:C}];
+  check(/Take back control/);
+  s.shared_controllers = [];
+  s.backends = {session:"windows",caps:[]};
+  check(/cannot capture/);
+  s.backends.caps = ["control_source"];
+  p.session = "24";
+  p.caps = ["control_target", "pointer_absolute"];
+  check(/cannot receive Broadcast/);
+  p.caps.push("broadcast_target");
+  m.panel.update(s);
+  assert.ok(!isOff(btn(m.root, "start")));
+});
+
+test("a failed input source blocks Broadcast until recovery and preserves the selection", async () => {
+  const { m, raw } = await idle({ ok: true });
+  const pick = row(m.root, A).querySelector("input");
+  pick.checked = true;
+  pick.dispatch("change");
+  assert.ok(!isOff(btn(m.root, "start")));
+  for (const capture of ["failed", "permission_denied", "starting"]) {
+    m.panel.update({ ...raw.state, capture });
+    assert.ok(isOff(btn(m.root, "start")));
+    assert.equal(!!btn(m.root, "capture"), capture !== "starting");
+    btn(m.root, "start").click();
+    assert.equal(calls(m, "broadcast_start").length, 0);
+  }
+  m.panel.update({ ...raw.state, capture: "running" });
+  assert.ok(!isOff(btn(m.root, "start")));
+  assert.equal(calls(m, "retry_capture").length, 0);
+  m.panel.unmount();
+});
+
+test("a reconnected recipient needs a fresh monitor choice without losing the other recipients", async t => {
+  for (const offlineEvent of [true, false]) {
+    const { m, raw } = await idle({ ok: true });
+    t.after(() => m.panel.unmount());
+    const snapshot = structuredClone(raw.state);
+    const p = snapshot.peers.find(p => p.id === A);
+    const unaffected = snapshot.peers.find(p => p.id === C);
+    for (const [peer, session] of [[p, "41"], [unaffected, "9"]]) {
+      peer.session = session;
+      peer.caps.push("broadcast_target");
+    }
+    m.panel.update(snapshot);
+    pick(m, A);
+    pick(m, C);
+    const oldStart = btn(m.root, "start");
+    if (offlineEvent) {
+      p.online = false;
+      p.session = null;
+      m.panel.update(snapshot);
+      assert.ok(isOff(btn(m.root, "start")));
+    }
+    p.online = true;
+    p.session = "42";
+    m.panel.update(snapshot);
+    assert.ok(isOff(btn(m.root, "start")));
+    assert.match(m.root.querySelector('[data-role="start-why"]').textContent, /Office PC reconnected.*monitor/i);
+    assert.equal(row(m.root, C).querySelector("select").value, "0");
+    assert.equal(row(m.root, A).querySelector("select").value, "");
+    oldStart.click();
+    btn(m.root, "start").click();
+    assert.equal(calls(m, "broadcast_start").length, 0);
+    const review = row(m.root, A).querySelector("select");
+    review.value = "0";
+    review.dispatch("change");
+    btn(m.root, "start").click();
+    assert.deepEqual(calls(m, "broadcast_start")[0].args.members.map(p => p.review.session), ["42", "9"]);
+    m.panel.unmount();
+  }
+});
+
+test("Stop stays available when active input arrives before the start reply", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  let confirm;
+  m.ipc.useFake({ state: raw.state, handlers: {
+    broadcast_start: () => new Promise(r => { confirm = r; }),
+    broadcast_stop: () => undefined,
+  } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  m.panel.update(setActive(structuredClone(raw.state), [A]));
+  const stop = btn(m.root, "stop");
+  assert.ok(!isOff(stop));
+  stop.click();
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+  m.panel.update({ ...raw.state, broadcast_finished: 1 });
+  confirm();
+  await tick();
+  assert.equal(btn(m.root, "stop").hidden, true);
+  assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+});
+
+for (const reply of ["resolve", "reject", "lost"]) {
+  test("Broadcast can cancel a stalled start without a second start, reply " + reply, async t => {
+    await withFocus(async () => {
+      const { m, raw } = await idle({ ok: true });
+      t.after(() => m.panel.unmount());
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      let accept, refuse, done;
+      m.ipc.useFake({ state: raw.state, handlers: {
+        broadcast_start: () => new Promise((ok, fail) => { accept = ok; refuse = fail; }),
+        broadcast_stop: () => new Promise(ok => { done = ok; }),
+      } });
+      pick(m, A);
+      const start = btn(m.root, "start");
+      start.focus();
+      start.click();
+      t.mock.timers.tick(5000);
+      const cancel = btn(m.root, "stop");
+      assert.equal(cancel.hidden, false);
+      assert.equal(cancel.textContent, "Cancel Broadcast");
+      assert.ok(!isOff(cancel));
+      assert.equal(m.doc.activeElement, cancel);
+      assert.match(text(m.root), /Still waiting for confirmation/);
+      assert.doesNotMatch(text(m.root), /Broadcasting to 1 device/);
+      start.click();
+      btn(m.root, "start").click();
+      assert.equal(calls(m, "broadcast_start").length, 1);
+      assert.equal(calls(m, "broadcast_stop").length, 0);
+      cancel.click();
+      cancel.click();
+      assert.equal(calls(m, "broadcast_stop").length, 1);
+      assert.ok(isOff(btn(m.root, "stop")));
+      m.panel.update({ ...raw.state, broadcast_finished: 1 });
+      if (reply === "resolve") accept();
+      if (reply === "reject") refuse({ message: "Old start failed" });
+      done();
+      await new Promise(setImmediate);
+      t.mock.timers.tick(10000);
+      assert.equal(btn(m.root, "stop").hidden, true);
+      assert.ok(!isOff(btn(m.root, "start")));
+      assert.equal(m.doc.activeElement, btn(m.root, "start"));
+      assert.doesNotMatch(text(m.root), /Still waiting|Old start failed|Stop requested/);
+      assert.equal(calls(m, "broadcast_stop").length, 1);
+    });
+  });
+}
+
+for (const lateFocus of [false, true]) {
+  for (const stalledStart of [false, true]) {
+    test("a previous cancellation cannot release a new Broadcast " + lateFocus + " " + stalledStart, async t => {
+      await withFocus(async () => {
+        const { m, raw } = await idle({ ok: true });
+        t.after(() => m.panel.unmount());
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        let finishStart;
+        const first = { ...raw.state, broadcast_finished: 7 };
+        m.panel.update(first);
+        m.ipc.useFake({ state: first, handlers: {
+          broadcast_start: () => stalledStart ? new Promise(done => { finishStart = done; }) : undefined,
+          broadcast_stop: () => undefined,
+        } });
+        pick(m, A);
+        btn(m.root, "start").focus();
+        btn(m.root, "start").click();
+        const oldStop = btn(m.root, "stop");
+        oldStop.click();
+        await new Promise(setImmediate);
+        const premature = btn(m.root, "start");
+        premature.click();
+        assert.equal(calls(m, "broadcast_start").length, 1);
+        assert.ok(isOff(premature));
+        m.panel.update(first);
+        if (lateFocus) m.panel.update(setActive(structuredClone(first), [A]));
+        t.mock.timers.tick(5100);
+        assert.ok(!btn(m.root, "stop").hidden && !isOff(btn(m.root, "stop")));
+        assert.equal(m.doc.activeElement, btn(m.root, "stop"));
+        assert.equal(calls(m, "broadcast_stop").length, 1);
+        btn(m.root, "start").click();
+        assert.equal(calls(m, "broadcast_start").length, 1);
+        const ended = { ...first, broadcast_finished: 8 };
+        m.panel.update(ended);
+        finishStart?.();
+        await new Promise(setImmediate);
+        if (lateFocus) pick(m, A);
+        const next = btn(m.root, "start");
+        assert.ok(!next.hidden && !isOff(next));
+        next.click();
+        m.panel.update(ended);
+        t.mock.timers.tick(5200);
+        assert.equal(btn(m.root, "stop").textContent, "Cancel Broadcast");
+        assert.ok(!btn(m.root, "stop").hidden && !isOff(btn(m.root, "stop")));
+        premature.click();
+        oldStop.click();
+        btn(m.root, "start").click();
+        assert.equal(calls(m, "broadcast_start").length, 2);
+        assert.equal(calls(m, "broadcast_stop").length, 1);
+        btn(m.root, "stop").click();
+        await new Promise(setImmediate);
+        assert.equal(calls(m, "broadcast_stop").length, 2);
+        m.panel.update({ ...first, broadcast_finished: 9 });
+        assert.ok(!isOff(btn(m.root, "start")));
+      });
+    });
+  }
+}
+
+for (const order of ["early", "late"]) {
+  test("a start rejected before dispatch does not need a Broadcast terminal snapshot " + order, async t => {
+    const { m, raw } = await idle({ ok: true });
+    t.after(() => m.panel.unmount());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let refuse, stopped;
+    m.ipc.useFake({ state: raw.state, handlers: {
+      broadcast_start: () => new Promise((_, reject) => { refuse = reject; }),
+      broadcast_stop: () => new Promise(done => { stopped = done; }),
+    } });
+    pick(m, A);
+    btn(m.root, "start").click();
+    btn(m.root, "stop").click();
+    if (order === "early") refuse({ message: "old request" });
+    await new Promise(setImmediate);
+    stopped();
+    await new Promise(setImmediate);
+    if (order === "late") refuse({ message: "old request" });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(5100);
+    assert.ok(!isOff(btn(m.root, "start")) && !btn(m.root, "start").hidden);
+    assert.doesNotMatch(text(m.root), /old request|waiting for confirmation|not confirmed/);
+    assert.equal(calls(m, "broadcast_start").length, 1);
+    assert.equal(calls(m, "broadcast_stop").length, 1);
+  });
+}
+
+for (const lateReply of [true, false]) {
+  test("a later Broadcast is immediately stoppable after a missed idle snapshot " + lateReply, async t => {
+    const { m, raw } = await idle({ ok: true });
+    t.after(() => m.panel.unmount());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let complete;
+    m.ipc.useFake({ state: raw.state, handlers: {
+      broadcast_start() {},
+      broadcast_stop: () => lateReply ? new Promise(ok => { complete = ok; }) : undefined,
+    } });
+    const initial = { ...raw.state, broadcast_finished: 7 };
+    m.panel.update(initial);
+    pick(m, A);
+    btn(m.root, "start").click();
+    await new Promise(setImmediate);
+    m.panel.update(setActive(structuredClone(initial), [A]));
+    btn(m.root, "stop").click();
+    await new Promise(setImmediate);
+    m.panel.update(setActive({ ...initial, broadcast_finished: 8 }, [C]));
+    complete?.();
+    await new Promise(setImmediate);
+    t.mock.timers.tick(5500);
+    assert.doesNotMatch(text(m.root), /Stop not confirmed|Stopping Broadcast|Stop requested/);
+    assert.notEqual(row(m.root, A).getAttribute("data-status"), "removed");
+    btn(m.root, "stop").click();
+    await new Promise(setImmediate);
+    assert.equal(calls(m, "broadcast_stop").length, 2);
+    assert.equal(calls(m, "broadcast_start").length, 1);
+  });
+}
+
+test("timed Broadcast warnings leave the notification queue when the request ends", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  const messages = new Map([[1, "Unrelated"]]);
+  let id = 1;
+  m.ctx.notify = msg => { messages.set(++id, msg); return id; };
+  m.ctx.dismiss_notice = n => messages.delete(n);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  m.ipc.useFake({ state: raw.state, handlers: { broadcast_start() {}, broadcast_stop() {} } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5000);
+  assert.match(messages.get(2), /Still waiting for confirmation/);
+  btn(m.root, "stop").click();
+  await new Promise(setImmediate);
+  assert.ok(!messages.has(2));
+  t.mock.timers.tick(5000);
+  assert.match(messages.get(3), /Stop not confirmed/);
+  m.panel.update({ ...raw.state, broadcast_finished: 1 });
+  assert.deepEqual([...messages], [[1, "Unrelated"]]);
+});
+
+for (const active of [false, true]) {
+  for (const readFailed of [false, true]) {
+    test("Broadcast checks a missed stop once without issuing another command " + active + " " + readFailed, async t => {
+      const { m, raw } = await idle({ ok: true });
+      t.after(() => m.panel.unmount());
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      let reads = 0;
+      m.ctx.state = { ...m.ctx.state, refresh: async () => {
+        reads++;
+        if (readFailed) throw new Error("private read error");
+        m.panel.update({ ...raw.state, broadcast_finished: 1 });
+      } };
+      m.ipc.useFake({ state: raw.state, handlers: { broadcast_start() {}, broadcast_stop() {} } });
+      pick(m, A);
+      btn(m.root, "start").click();
+      await new Promise(setImmediate);
+      if (active) m.panel.update(setActive(structuredClone(raw.state), [A]));
+      btn(m.root, "stop").click();
+      await new Promise(setImmediate);
+      t.mock.timers.tick(4900);
+      assert.equal(reads, 0);
+      btn(m.root, "stop").click();
+      assert.equal(calls(m, "broadcast_stop").length, 1);
+      t.mock.timers.tick(100);
+      await new Promise(setImmediate);
+      t.mock.timers.tick(30000);
+      assert.equal(reads, 1);
+      assert.doesNotMatch(text(m.root), /private read error/);
+      if (readFailed) {
+        assert.match(text(m.root), /Stop not confirmed/);
+        assert.ok(!btn(m.root, "stop").hidden && !isOff(btn(m.root, "stop")));
+      } else {
+        assert.match(text(m.root), active ? /Broadcast ended/ : /Broadcast cancelled/);
+        assert.ok(btn(m.root, "stop").hidden);
+      }
+      assert.equal(calls(m, "broadcast_start").length, 1);
+      assert.equal(calls(m, "broadcast_stop").length, 1);
+    });
+  }
+}
+
+test("a missing Broadcast stop snapshot keeps an explicit retry after acknowledgement", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  m.ipc.useFake({ state: raw.state, handlers: { broadcast_start() {}, broadcast_stop() {} } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  btn(m.root, "stop").click();
+  await new Promise(setImmediate);
+  assert.ok(isOff(btn(m.root, "start")));
+  t.mock.timers.tick(5000);
+  assert.match(text(m.root), /Stop not confirmed/);
+  const retry = btn(m.root, "stop");
+  assert.ok(!retry.hidden && !isOff(retry));
+  retry.click();
+  retry.click();
+  await new Promise(setImmediate);
+  assert.equal(calls(m, "broadcast_stop").length, 2);
+  m.panel.update({ ...raw.state, broadcast_finished: 1 });
+  t.mock.timers.tick(5000);
+  assert.ok(!isOff(btn(m.root, "start")));
+  assert.doesNotMatch(text(m.root), /Stop not confirmed/);
+});
+
+test("Broadcast can cancel after a late rejection and a subsequent request", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let refuse;
+  m.ipc.useFake({ state: raw.state, handlers: {
+    broadcast_start: () => new Promise((_, fail) => { refuse = fail; }),
+    broadcast_stop: () => undefined,
+  } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  t.mock.timers.tick(5000);
+  assert.equal(btn(m.root, "stop").hidden, false);
+  refuse({ message: "Review the selected monitor" });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5000);
+  assert.match(text(m.root), /Review the selected monitor/);
+  assert.doesNotMatch(text(m.root), /Still waiting for confirmation/);
+  assert.equal(btn(m.root, "stop").hidden, true);
+  assert.ok(!isOff(btn(m.root, "start")));
+  btn(m.root, "start").click();
+  t.mock.timers.tick(5000);
+  btn(m.root, "stop").click();
+  await new Promise(setImmediate);
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+  assert.equal(calls(m, "broadcast_start").length, 2);
+  refuse({ message: "Too late" });
+  await new Promise(setImmediate);
+  assert.doesNotMatch(text(m.root), /Too late/);
+});
+
+for (const active of [false, true]) {
+  test("Broadcast allows an explicit stop retry after a missing reply, active " + active, async t => {
+    const { m, raw } = await idle({ ok: true });
+    t.after(() => m.panel.unmount());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stops = [];
+    m.ipc.useFake({ state: raw.state, handlers: {
+      broadcast_start: () => undefined,
+      broadcast_stop: () => new Promise((ok, fail) => stops.push({ ok, fail })),
+    } });
+    pick(m, A);
+    btn(m.root, "start").click();
+    await new Promise(setImmediate);
+    if (active) m.panel.update(setActive(structuredClone(raw.state), [A]));
+    const first = btn(m.root, "stop");
+    first.click();
+    first.click();
+    assert.ok(isOff(btn(m.root, "stop")));
+    t.mock.timers.tick(6000);
+    assert.equal(stops.length, 1);
+    const retry = btn(m.root, "stop");
+    assert.ok(!retry.hidden && !isOff(retry));
+    assert.match(text(m.root), /not confirmed/i);
+    assert.doesNotMatch(text(m.root), /Still waiting for confirmation/);
+    first.click();
+    assert.equal(stops.length, 1);
+    retry.click();
+    retry.click();
+    assert.equal(stops.length, 2);
+    stops[0].fail({ message: "Earlier stop failed" });
+    await new Promise(setImmediate);
+    assert.ok(isOff(btn(m.root, "stop")));
+    assert.doesNotMatch(text(m.root), /Earlier stop failed/);
+    m.panel.update({ ...raw.state, broadcast_finished: 1 });
+    stops[1].ok();
+    await new Promise(setImmediate);
+    t.mock.timers.tick(6000);
+    assert.equal(btn(m.root, "stop").hidden, true);
+    assert.doesNotMatch(text(m.root), /not confirmed|Still waiting|Earlier stop failed|Stop requested/);
+    assert.equal(calls(m, "broadcast_start").length, 1);
+    assert.equal(calls(m, "broadcast_stop").length, 2);
+  });
+}
+
+test("Broadcast keeps the active stop and ignores a rejected start after confirmation", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let refuse;
+  m.ipc.useFake({ state: raw.state, handlers: {
+    broadcast_start: () => new Promise((_, fail) => { refuse = fail; }),
+    broadcast_stop: () => undefined,
+  } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  t.mock.timers.tick(5000);
+  m.panel.update(setActive(structuredClone(raw.state), [A]));
+  refuse({ message: "Outdated rejection" });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(6000);
+  assert.match(text(m.root), /Broadcasting to 1 device/);
+  assert.doesNotMatch(text(m.root), /Outdated rejection|Still waiting/);
+  assert.equal(btn(m.root, "stop").textContent, "Stop Broadcast");
+  assert.ok(!isOff(btn(m.root, "stop")));
+  btn(m.root, "stop").click();
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+});
+
+test("a slow confirmation keeps Cancel available and cannot create a second broadcast", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  pick(m, A);
+  btn(m.root, "start").click();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5000);
+  assert.match(text(m.root), /Still waiting for confirmation/);
+  const cancel = btn(m.root, "stop");
+  assert.equal(cancel.hidden, false);
+  assert.equal(cancel.textContent, "Cancel Broadcast");
+  assert.ok(!isOff(cancel));
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 1);
+  cancel.click();
+  await new Promise(setImmediate);
+  m.panel.update({ ...raw.state, broadcast_finished: 1 });
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+  assert.ok(!isOff(btn(m.root, "start")));
+  assert.doesNotMatch(text(m.root), /Still waiting for confirmation/);
+});
+
+test("macOS permission changes gate Start without hiding Stop or losing the current selection", async t => {
+  const { m, raw } = await idle({ ok: true });
+  t.after(() => m.panel.unmount());
+  const snapshot = structuredClone(raw.state);
+  snapshot.backends = { session: "macos", caps: ["control_source"] };
+  const perms = snapshot.os_permissions;
+  perms.accessibility = "denied";
+  perms.listen_events = "not_determined";
+  m.panel.update(snapshot);
+  pick(m, A);
+  const why = () => m.root.querySelector('[data-role="start-why"]').textContent;
+  assert.match(why(), /Accessibility and Input Monitoring/);
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  perms.accessibility = "granted";
+  m.panel.update(snapshot);
+  assert.match(why(), /Allow Input Monitoring/);
+  perms.listen_events = "granted";
+  m.panel.update(snapshot);
+  assert.ok(!isOff(btn(m.root, "start")));
+  const previous = btn(m.root, "start");
+  perms.accessibility = "denied";
+  m.panel.update(snapshot);
+  previous.click();
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  assert.match(why(), /Allow Accessibility/);
+  perms.accessibility = "granted";
+  m.panel.update(snapshot);
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 1);
+  perms.listen_events = "denied";
+  m.panel.update(setActive(snapshot, [A]));
+  const stop = btn(m.root, "stop");
+  assert.ok(!isOff(stop) && !stop.hidden);
+  stop.click();
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+});
+
+test("Broadcast waits for an in-progress connection without calling it disconnected", async () => {
+  const { m, raw } = await idle();
+  const update = patch => {
+    Object.assign(raw.state.peers[0], patch);
+    m.panel.update(raw.state);
+  };
+  const description = () => text(row(m.root, A));
+  const box = () => row(m.root, A).querySelector("input");
+  update({ online: false, connecting: true });
+  assert.match(description(), /Connecting…/);
+  assert.doesNotMatch(description(), /Disconnected/);
+  assert.equal(row(m.root, A).querySelector("select"), null, "hide the previous session’s monitors");
+  assert.ok(box().hasAttribute("disabled"));
+  update({ connecting: false });
+  assert.match(description(), /Disconnected/);
+  update({ connecting: true, pending_pair: true });
+  assert.match(description(), /Finish pairing/);
+  assert.equal(row(m.root, A).querySelector("select"), null);
+  update({ online: true, pending_pair: false, connecting: false, session: "42" });
+  assert.match(description(), /cannot receive Broadcast/);
+  assert.ok(box().hasAttribute("disabled"));
+  update({ caps: [...raw.state.peers[0].caps, "broadcast_target"] });
+  assert.ok(!box().hasAttribute("disabled"));
+  assert.ok(row(m.root, A).querySelector("select"));
+  assert.equal(!!box().checked, false);
+  assert.ok(isOff(btn(m.root, "start")));
+  assert.equal(calls(m, "broadcast_start").length, 0);
   m.panel.unmount();
 });

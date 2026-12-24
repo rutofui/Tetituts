@@ -206,10 +206,11 @@ impl Ctl {
             return;
         }
         self.want_source = false;
+        // A backend can still be waiting for permission without a control.
+        self.stop_bridge();
         if let Some(cap) = self.capture.take() {
             // Sumber dianggap mati bagi router: kembali lokal tanpa memanggil `cap`.
             q.push_back(RouterIn::Captured(Captured::Stopped(StopReason::Fatal)));
-            self.stop_bridge();
             cap.stop();
         }
         if !self.starting {
@@ -251,13 +252,21 @@ impl Ctl {
             .name("tetituts-src".into())
             .spawn(move || {
                 let (tx, rx) = mpsc::sync_channel::<Captured>(CAPTURE_QUEUE);
-                let started = lock(&source).start(tx);
+                let started = lock(&source).start_cancellable(tx, stop.clone());
+                drop(source);
                 match started {
-                    Ok(cap) => {
-                        if me.send(CtlIn::SourceReady { gen, res: Ok(cap) }).is_ok() {
-                            bridge(&rx, &stop, &me, gen, &pending);
-                        }
+                    Ok(cap) if stop.load(Ordering::Acquire) => {
+                        cap.stop();
+                        let _ = me.send(CtlIn::SourceReady {
+                            gen,
+                            res: Err(io::ErrorKind::Interrupted.into()),
+                        });
                     }
+                    Ok(cap) => match me.send(CtlIn::SourceReady { gen, res: Ok(cap) }) {
+                        Ok(()) => bridge(&rx, &stop, &me, gen, &pending),
+                        Err(mpsc::SendError(CtlIn::SourceReady { res: Ok(cap), .. })) => cap.stop(),
+                        Err(_) => unreachable!("only a successful capture start was sent"),
+                    },
                     Err(e) => {
                         let _ = me.send(CtlIn::SourceReady { gen, res: Err(e) });
                     }
@@ -284,13 +293,18 @@ impl Ctl {
         }
         self.starting = false;
         self.poll_source();
-        if !self.want_source {
-            // Disabled while start was running, possibly during recovery.
+        if !self.want_source || self.bridge_stop.is_none() {
+            // A new enable may have arrived before the old dialog closed.
+            // Always discard its result and use a fresh consent attempt.
             self.stop_bridge();
             if let Ok(cap) = r {
                 cap.stop();
             }
-            self.source_off();
+            if self.want_source {
+                self.start_source();
+            } else {
+                self.source_off();
+            }
             return;
         }
         match r {

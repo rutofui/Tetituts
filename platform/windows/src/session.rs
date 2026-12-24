@@ -280,6 +280,9 @@ mod sys {
                     None => None,
                 };
                 if let Some(s) = sig {
+                    if s == Signal::Unlock {
+                        crate::cursor::retry_restore();
+                    }
                     if !(*state).feed(s) {
                         DestroyWindow(hwnd);
                     }

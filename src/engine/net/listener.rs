@@ -8,11 +8,17 @@ use std::net::{Ipv6Addr, TcpListener};
 /// Galat accept beruntun sebelum pendengar menyerah dan melapor `ListenFailed`.
 const ACCEPT_MAX_ERRORS: u32 = 50;
 
+// One interface check, service probing and a snapshot of the discovered routes.
+// A working direct address always bypasses this upper bound.
+const LAN_REDISCOVERY: Duration = Duration::from_millis(2500);
+
 pub(super) struct Listening {
     pub(super) cx: Arc<ListenCx>,
     port: u16,
     threads: Vec<JoinHandle<()>>,
     advert: Option<LanAdvertisement>,
+    addresses: Option<Vec<String>>,
+    fallback_after: Option<Instant>,
 }
 
 impl Listening {
@@ -70,7 +76,7 @@ impl Net {
             limiter: self.limiter.clone(),
             slots: self.slots.clone(),
             active_sources: Mutex::default(),
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             link_ids: self.link_ids.clone(),
             ble_timeout: self.init_tuning.ble_handshake_timeout,
         });
@@ -81,12 +87,20 @@ impl Net {
             port: bound,
             threads: Vec::new(),
             advert: None,
+            addresses: None,
+            fallback_after: None,
         };
+        let ipv6 = listeners
+            .iter()
+            .any(|s| s.local_addr().is_ok_and(|addr| addr.is_ipv6()));
         for listener in listeners {
             let cx = active.cx.clone();
             active.threads.push(spawn_named("tetituts-listen", move || {
                 accept_loop(listener, cx)
             })?);
+        }
+        if self.init_tuning.bind == BindMode::Wildcard {
+            local::watch(self.ev.clone(), active.cx.stop.clone(), bound, ipv6);
         }
         self.listening = Some(active);
         self.start_ble_advert();
@@ -118,13 +132,59 @@ impl Net {
             return;
         }
         self.advert_name = name;
-        if self
-            .listening
-            .as_ref()
-            .is_some_and(|active| active.advert.is_some())
-        {
+        // Retry a failed registration after a rename, without ever enabling
+        // advertisements for a listener whose policy disabled them.
+        if self.init_tuning.advertise {
             self.advertise();
         }
+    }
+
+    pub(in crate::engine) fn current_listener(&self, token: &Arc<AtomicBool>) -> bool {
+        self.listening
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(token, &active.cx.stop))
+    }
+
+    pub(in crate::engine) fn local_addresses(&self) -> &[String] {
+        self.listening
+            .as_ref()
+            .and_then(|l| l.addresses.as_deref())
+            .unwrap_or_default()
+    }
+
+    // A new usable address on an existing listener can end a dial backoff.
+    // Startup and port changes are not network recoveries.
+    pub(in crate::engine) fn update_addresses(
+        &mut self,
+        token: &Arc<AtomicBool>,
+        addresses: Vec<String>,
+        now: Instant,
+    ) -> bool {
+        let Some(active) = self
+            .listening
+            .as_mut()
+            .filter(|l| Arc::ptr_eq(token, &l.cx.stop))
+        else {
+            return false;
+        };
+        let added = active
+            .addresses
+            .as_ref()
+            .is_some_and(|old| addresses.iter().any(|address| !old.contains(address)));
+        // Do not extend a running window each time DHCP supplies another
+        // address. Dropping this listener also discards its deadline.
+        if addresses.is_empty() {
+            active.fallback_after = None;
+        } else if added && active.fallback_after.is_none_or(|until| now >= until) {
+            active.fallback_after = Some(now + LAN_REDISCOVERY);
+        }
+        active.addresses = Some(addresses);
+        added
+    }
+
+    pub(super) fn lan_recovery_until(&self, now: Instant) -> Option<Instant> {
+        self.browse.as_ref()?;
+        self.listening.as_ref()?.fallback_after.filter(|t| now < *t)
     }
 
     pub fn listening_port(&self) -> Option<u16> {
@@ -185,6 +245,7 @@ fn accept_loop(listener: TcpListener, cx: Arc<ListenCx>) {
                 if errors >= ACCEPT_MAX_ERRORS {
                     cx.ev.net_until_stopped(
                         NetEvent::ListenFailed {
+                            listener: cx.stop.clone(),
                             error: e.kind(),
                             detail: e.kind().to_string(),
                         },

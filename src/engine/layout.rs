@@ -198,6 +198,7 @@ impl Engine {
             );
         }
         self.core.layout_profiles = profiles;
+        self.core.cancel_previews(None);
         self.core.layout = next;
         self.push_layout();
         self.dirty();
@@ -248,6 +249,7 @@ impl Engine {
             .save_layout_state(&doc, &profiles.saved)
             .map_err(|e| storage_err(&e))?;
         self.core.layout_profiles = profiles;
+        self.core.cancel_previews(None);
         self.core.layout = doc;
         self.push_layout();
         self.broadcast_layout_sync(None);

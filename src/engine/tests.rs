@@ -478,6 +478,60 @@ fn paired(peer: &Identity, dialed: &str) -> PairedPeer {
 }
 
 #[test]
+fn a_forgotten_dial_cannot_finish_the_next_pairing_attempt() {
+    let (mut eng, _) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    let old = net::DialAttempt::default();
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), eng.now())
+        .unwrap();
+    eng.entry_mut(id).dial.inflight = Some(old.clone());
+    eng.cmd_forget(id).unwrap();
+    assert!(old.stopped());
+
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), eng.now())
+        .unwrap();
+    let current = net::DialAttempt::default();
+    eng.entry_mut(id).dial.inflight = Some(current.clone());
+    eng.handle_net(NetEvent::DialFailed {
+        peer: id,
+        attempt: old,
+        errors: vec![],
+    });
+    let entry = &eng.core.peers[&id];
+    assert!(entry.dial.inflight.as_ref().unwrap().same_as(&current));
+    assert!(entry.last_error.is_none());
+    assert!(!current.stopped());
+    assert!(eng.finish());
+}
+
+#[test]
+fn stopping_a_dial_preserves_a_new_request_while_the_worker_finishes() {
+    let (mut eng, _) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), eng.now())
+        .unwrap();
+    let current = net::DialAttempt::default();
+    eng.entry_mut(id).dial.inflight = Some(current.clone());
+    eng.cmd_disconnect(id).unwrap();
+    assert!(current.stopped());
+    eng.cmd_connect(id).unwrap();
+    assert!(!eng.dial_candidate(&eng.core.peers[&id]));
+    eng.handle_net(NetEvent::DialFailed {
+        peer: id,
+        attempt: current,
+        errors: vec![],
+    });
+    let entry = &eng.core.peers[&id];
+    assert!(entry.dial.inflight.is_none());
+    assert!(entry.dial.forced && eng.dial_candidate(entry));
+    assert!(entry.last_error.is_none());
+    assert_eq!(entry.dial.backoff.failures(), 0);
+    assert!(eng.finish());
+}
+
+#[test]
 fn startup_waits_only_for_automatic_tailnet_connections_until_lan_is_available() {
     let (mut eng, _) = pairing_engine();
     let peer = Identity::generate().unwrap();
@@ -493,7 +547,7 @@ fn startup_waits_only_for_automatic_tailnet_connections_until_lan_is_available()
     assert_eq!(eng.next_deadline(now), Some(now));
     eng.entry_mut(id).dial.forced = false;
     eng.maybe_dial(now);
-    assert!(!eng.core.peers[&id].dial.inflight);
+    assert!(eng.core.peers[&id].dial.inflight.is_none());
     assert_eq!(eng.next_deadline(now), Some(until));
     assert_eq!(eng.next_deadline(until), Some(until));
     eng.core
@@ -583,9 +637,299 @@ fn shared_focus_expiry_preserves_cleanup_and_ignores_stale_generations() {
         gen: 2,
         why: EndReason::Expired,
         shared: true,
+        interrupted_button: false,
     }));
     assert!(eng.core.shared_incoming.is_empty());
     assert_eq!(eng.core.shared_focus, Some(([2; 32], 1)));
+}
+
+#[test]
+fn portal_button_interruption_supplies_local_advice_instead_of_a_second_warning() {
+    let (mut eng, _) = pairing_engine();
+    let (tx, rx) = mpsc::channel();
+    eng.core.out = tx;
+    let peer = [3; 32];
+    for shared in [false, true] {
+        if shared {
+            eng.core.shared_incoming.insert(peer, 1);
+            eng.core.shared_focus = Some((peer, 1));
+        } else {
+            eng.core.incoming = Some((peer, 1, LeasePurpose::Focus));
+            eng.core.controlled_by = Some(ControlledBy {
+                peer,
+                broadcast: false,
+            });
+        }
+        let ended = |gen| {
+            CtlEvent::Target(TargetEvent::LeaseEnded {
+                peer,
+                gen,
+                why: EndReason::Error,
+                shared,
+                interrupted_button: true,
+            })
+        };
+        eng.handle_ctl(ended(0));
+        assert_eq!(eng.core.shared_focus.is_some(), shared);
+        assert_eq!(eng.core.controlled_by.is_some(), !shared);
+        assert!(!rx
+            .try_iter()
+            .any(|e| matches!(e, EngineEvent::Notice { .. })));
+        eng.handle_ctl(ended(1));
+        eng.handle_ctl(ended(1));
+        let notices: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Notice { code, message } => Some((code, message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, notice::REMOTE_BUTTON_INTERRUPTED);
+        assert!(notices[0].1.contains("release the mouse buttons"));
+        assert!(notices[0].1.contains("this computer"));
+        assert!(eng.core.controlled_by.is_none() && eng.core.incoming.is_none());
+        assert!(eng.core.shared_incoming.is_empty());
+        assert!(eng.core.shared_focus.is_none());
+    }
+    assert!(eng.finish());
+}
+
+#[test]
+fn storage_errors_suggest_recovery_without_exposing_paths() {
+    use io::ErrorKind::*;
+    for (kind, tip) in [
+        (PermissionDenied, "permission"),
+        (ReadOnlyFilesystem, "read-only"),
+        (StorageFull, "free up space"),
+        (QuotaExceeded, "free up space"),
+        (WouldBlock, "try again"),
+        (Other, "storage"),
+    ] {
+        let error = storage_err(&io::Error::new(kind, "/private/profile/user-name.json"));
+        assert_eq!(error.code, api::codes::STORAGE);
+        assert!(error.message.to_lowercase().contains(tip));
+        assert!(!error.message.contains("user-name"));
+        assert!(!error.message.contains(&format!("{kind:?}")));
+    }
+}
+
+#[test]
+fn listening_retry_cannot_turn_incoming_connections_back_on() {
+    let (mut eng, store) = pairing_engine();
+    let reviewed = eng.core.settings.port;
+    eng.cmd_set_listening(false).unwrap();
+    let revision = eng.settings_rev();
+    let writes = store.save_settings_calls();
+    for result in [eng.cmd_retry_listening(reviewed), eng.cmd_retry_bluetooth()] {
+        assert_eq!(result.unwrap_err().code, api::codes::SETTINGS_CONFLICT);
+    }
+    assert!(!eng.core.settings.listening);
+    assert!(eng.core.net.listening_port().is_none());
+    assert_eq!(eng.settings_rev(), revision);
+    assert!(!store.settings().unwrap().listening);
+    assert_eq!(store.save_settings_calls(), writes);
+}
+
+#[test]
+fn listening_retry_checks_the_reviewed_port_and_never_saves() {
+    let (mut eng, store) = pairing_engine();
+    eng.cmd_set_listening(true).unwrap();
+    let reviewed = eng.core.settings.port;
+    let bound = eng.core.net.listening_port().unwrap();
+    let writes = store.save_settings_calls();
+    let revision = eng.settings_rev();
+    store.fail_all_saves();
+    assert_eq!(
+        eng.cmd_retry_listening(reviewed.wrapping_add(1))
+            .unwrap_err()
+            .code,
+        api::codes::SETTINGS_CONFLICT
+    );
+    assert_eq!(eng.cmd_retry_listening(reviewed), Ok(Reply::Done));
+    assert_eq!(
+        eng.cmd_retry_bluetooth().unwrap_err().code,
+        api::codes::SETTINGS_CONFLICT
+    );
+    assert_eq!(eng.core.net.listening_port(), Some(bound));
+    assert_eq!(eng.settings_rev(), revision);
+    assert_eq!(store.save_settings_calls(), writes);
+}
+
+#[test]
+fn listening_retry_for_bluetooth_preserves_the_active_port_and_scan() {
+    let (mut eng, store) = pairing_engine();
+    eng.cmd_set_listening(true).unwrap();
+    let bound = eng.core.net.listening_port().unwrap();
+    let mut settings = eng.core.settings.clone();
+    settings.integrations.ble = true;
+    eng.apply_settings(settings).unwrap();
+    let fake = crate::testkit::FakeBle::new();
+    eng.core.net.attach_ble(fake.transport("listener"));
+    eng.core.net.browse_ble(true).unwrap();
+    let scan = eng.core.net.ble_view().unwrap().scan_id;
+
+    // A failed change preserves the previous TCP listener. Trying Bluetooth
+    // again must not bind a new port, even once the requested port is free.
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut changed = eng.core.settings.clone();
+    changed.port = busy.local_addr().unwrap().port();
+    assert_eq!(eng.apply_settings(changed).unwrap_err().code, err::LISTEN);
+    drop(busy);
+    let writes = store.save_settings_calls();
+    let revision = eng.settings_rev();
+    let (handle, calls) = api::EngineHandle::channel();
+    let caller = std::thread::spawn(move || handle.call(Cmd::RetryBluetooth));
+    eng.handle_call(calls.recv().unwrap());
+    assert_eq!(caller.join().unwrap(), Ok(Reply::Done));
+    assert_eq!(eng.core.net.listening_port(), Some(bound));
+    assert_eq!(eng.core.net.ble_view().unwrap().scan_id, scan);
+    assert_eq!(eng.settings_rev(), revision);
+    assert_eq!(store.save_settings_calls(), writes);
+}
+
+#[test]
+fn clipboard_receipt_identifies_the_policy_change_after_an_unrelated_settings_save() {
+    let (mut eng, _) = pairing_engine();
+    let mut renamed = eng.core.settings.clone();
+    renamed.name = "Studio East".into();
+    let paused = renamed.clipboard_paused;
+    eng.cmd_update_settings(renamed).unwrap();
+    let previous = eng.settings_rev();
+
+    for (on, expected) in [
+        (!paused, previous + 1),
+        (!paused, previous + 1),
+        (paused, previous + 2),
+    ] {
+        let reply = eng.cmd_sharing(Cmd::ClipboardPause(on)).unwrap();
+        let Reply::SettingsPatched {
+            settings_rev,
+            settings,
+        } = reply
+        else {
+            panic!("clipboard changes must identify the saved revision");
+        };
+        assert_eq!(settings_rev, expected);
+        assert_eq!(settings_rev, eng.settings_rev());
+        assert_eq!(settings.clipboard_paused, on);
+        assert_eq!(settings.name, "Studio East");
+    }
+}
+
+#[test]
+fn reviewed_peer_edits_cannot_restore_control_even_after_failed_removal() {
+    use api::{PeerEdit, SettingEdit};
+
+    let (mut eng, store) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), Instant::now())
+        .unwrap();
+    let mut initial = eng.require_peer(&id).unwrap().perms;
+    initial.control = true;
+    initial.clip_read = false;
+    eng.cmd_set_perms(id, initial).unwrap();
+
+    let edit = |before, after| PeerEdit::Permissions(SettingEdit { before, after });
+    let mut revoked = initial;
+    revoked.control = false;
+    eng.cmd_edit_peer(id, edit(initial, revoked)).unwrap();
+    store.fail_all_saves();
+    assert!(eng.cmd_forget(id).is_err());
+    store.clear_failure();
+
+    let mut stale = initial;
+    stale.clip_read = true;
+    let err = eng.cmd_edit_peer(id, edit(initial, stale)).unwrap_err();
+    assert_eq!(err.code, api::codes::SETTINGS_CONFLICT);
+    assert_eq!(eng.require_peer(&id).unwrap().perms, revoked);
+    assert_eq!(store.peers()[0].perms, revoked);
+
+    let mut reviewed = revoked;
+    reviewed.clip_read = true;
+    eng.cmd_edit_peer(id, edit(revoked, reviewed)).unwrap();
+    assert_eq!(store.peers()[0].perms, reviewed);
+    eng.cmd_forget(id).unwrap();
+    let err = eng.cmd_edit_peer(id, edit(reviewed, initial)).unwrap_err();
+    assert_eq!(err.code, api::codes::UNKNOWN_PEER);
+    assert!(store.peers().is_empty());
+}
+
+#[test]
+fn reviewed_peer_edits_are_independent_and_compare_the_entire_group() {
+    use api::{PeerEdit, SettingEdit};
+
+    let (mut eng, store) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), Instant::now())
+        .unwrap();
+    let mut perms = eng.require_peer(&id).unwrap().perms;
+    perms.files_receive = true;
+    eng.cmd_set_perms(id, perms).unwrap();
+    let initial = eng.require_peer(&id).unwrap().options;
+    let connection = |auto_connect, swap_ctrl_cmd| PeerEdit::Connection {
+        auto_connect: SettingEdit {
+            before: initial.auto_connect,
+            after: auto_connect,
+        },
+        swap_ctrl_cmd: SettingEdit {
+            before: initial.swap_ctrl_cmd,
+            after: swap_ctrl_cmd,
+        },
+    };
+    let files = |after| {
+        PeerEdit::Files(SettingEdit {
+            before: initial.files,
+            after,
+        })
+    };
+    let mut approved = initial.files;
+    approved.allow_drop = true;
+    eng.cmd_edit_peer(id, files(approved)).unwrap();
+    eng.cmd_edit_peer(id, connection(!initial.auto_connect, initial.swap_ctrl_cmd))
+        .unwrap();
+
+    let mut stale = initial.files;
+    stale.accept_direct = true;
+    for edit in [
+        files(stale),
+        connection(initial.auto_connect, !initial.swap_ctrl_cmd),
+    ] {
+        let err = eng.cmd_edit_peer(id, edit).unwrap_err();
+        assert_eq!(err.code, api::codes::SETTINGS_CONFLICT);
+    }
+    let current = eng.require_peer(&id).unwrap();
+    assert_eq!(current.options.files, approved);
+    assert_eq!(current.options.auto_connect, !initial.auto_connect);
+    assert_eq!(current.options.swap_ctrl_cmd, initial.swap_ctrl_cmd);
+    assert_eq!(store.peers(), vec![current.to_record()]);
+}
+
+#[test]
+fn failed_forget_preserves_the_saved_grant_until_a_new_decision() {
+    let (mut eng, store) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    eng.store_paired(paired(&peer, "127.0.0.1:24832"), Instant::now())
+        .unwrap();
+    let mut perms = eng.require_peer(&id).unwrap().perms;
+    perms.control = true;
+    eng.cmd_set_perms(id, perms).unwrap();
+
+    store.fail_all_saves();
+    let Err(error) = eng.cmd_forget(id) else {
+        panic!("forget must not claim success when storage rejects the change");
+    };
+    assert_eq!(error.code, api::codes::STORAGE);
+    assert!(eng.require_peer(&id).unwrap().perms.control);
+    assert!(store.peers()[0].perms.control);
+
+    store.clear_failure();
+    eng.cmd_forget(id).unwrap();
+    assert!(eng.require_peer(&id).is_err());
+    assert!(store.peers().is_empty());
 }
 
 #[test]
@@ -596,7 +940,7 @@ fn failed_peer_edits_preserve_first_hello_default_and_permissions() {
     eng.store_paired(paired(&peer, "127.0.0.1:24832"), Instant::now())
         .unwrap();
     let before = eng.require_peer(&id).unwrap();
-    assert!(eng.core.swap_default.contains(&id));
+    assert!(eng.require_peer(&id).unwrap().awaiting_peer_os);
     store.fail_all_saves();
     assert!(eng.cmd_set_peer_options(id, false, false).is_err());
     let mut perms = before.perms;
@@ -604,12 +948,13 @@ fn failed_peer_edits_preserve_first_hello_default_and_permissions() {
     assert!(eng.cmd_set_perms(id, perms).is_err());
     assert_eq!(eng.require_peer(&id).unwrap(), before);
     assert_eq!(store.peers(), vec![before.to_record()]);
-    assert!(eng.core.swap_default.contains(&id));
+    assert!(eng.require_peer(&id).unwrap().awaiting_peer_os);
 
     store.clear_failure();
     eng.cmd_set_peer_options(id, false, false).unwrap();
-    assert!(!eng.core.swap_default.contains(&id));
+    assert!(!eng.require_peer(&id).unwrap().awaiting_peer_os);
     assert!(!store.peers()[0].auto_connect);
+    assert!(!store.peers()[0].awaiting_peer_os);
 }
 
 /// simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
@@ -670,6 +1015,29 @@ fn identify_numbers_monitors_globally() {
 }
 
 #[test]
+fn device_name_for_discovery_survives_recovery_and_rejects_controls() {
+    let cfg = EngineConfig::new("Desk (blue)", 24832, "blue", "/r".into(), "/cache".into());
+    let fresh = effective_settings(None, &cfg);
+    assert_eq!(fresh.name, "Desk (blue)");
+    let mut saved = fresh;
+    saved.name = "Ruang 👩‍💻".into();
+    assert!(validate_settings(&saved).is_ok());
+    assert_eq!(
+        effective_settings(Some(saved.clone()), &cfg).name,
+        saved.name
+    );
+    for c in [
+        '\n', '\t', '\0', '\u{85}', '\u{061c}', '\u{202e}', '\u{2066}', '\u{200b}',
+    ] {
+        saved.name = format!("Desk{c} A");
+        assert!(validate_settings(&saved).is_err(), "U+{:04X}", c as u32);
+        assert_eq!(effective_settings(Some(saved.clone()), &cfg).name, "Desk A");
+    }
+    saved.name = "家".repeat(24);
+    assert_eq!(effective_settings(Some(saved), &cfg).name, "家".repeat(21));
+}
+
+#[test]
 fn settings_validation_rejects_bad_input() {
     let ok = Settings::secure_defaults("Mac", 0, std::path::PathBuf::from("/r"));
     assert!(validate_settings(&ok).is_ok());
@@ -712,6 +1080,7 @@ fn listener_can_stop_while_the_actor_queue_is_full() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (ev, rx) = EvTx::channel();
     let failure = || NetEvent::ListenFailed {
+        listener: Arc::new(AtomicBool::new(false)),
         error: io::ErrorKind::Other,
         detail: "test".into(),
     };
@@ -1181,12 +1550,11 @@ fn desktop_settings_guard_capture_keys_and_default_profile_login() {
     let (mut eng, _) = pairing_engine();
     let mut old = eng.core.settings.clone();
     old.autostart = true;
-    for (session, key) in [
-        (Windows, "Pause"),
-        (Macos, "F24"),
-        (Macos, "CapsLock"),
-        (X11, "F13"),
-    ] {
+    for (session, key) in [(Windows, "Pause"), (X11, "F13"), (X11, "F24")] {
+        old.chord.key = key.into();
+        assert!(session.supports_return_chord(&old.chord));
+    }
+    for (session, key) in [(Macos, "F24"), (Macos, "CapsLock")] {
         eng.core.cfg.desktop = Some(DesktopBackend {
             session,
             wayland: false,

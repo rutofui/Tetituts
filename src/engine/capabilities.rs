@@ -64,23 +64,24 @@ impl Engine {
         let c = &self.core;
         let (sink, source) = (c.ctl.sink_caps(), c.ctl.source_caps());
         let mut caps = Caps::PEER_METADATA
+            | Caps::LIVE_AVAILABILITY
+            | Caps::TRANSFER_ERRORS
+            | Caps::TRANSFER_CHECKPOINTS
+            | Caps::TRANSFER_PREPARATION
             | compute_caps(
                 sink,
                 source,
                 c.clipboard.caps(),
                 c.sharing && !c.settings.receive_dir.as_os_str().is_empty(),
             );
-        // Tanpa izin capture host ini tidak bisa mengikuti, dan pointer yang
-        // diserahkan ke sini tidak bisa didorong keluar lagi (tepi dinilai router
-        // pemegang, yang butuh sumber berjalan): jangan mengaku peer bersama.
-        // Izin kembali -> cap berubah -> sesi tersambung ulang (`poll_os`).
-        // ponytail: hanya kegagalan izin; sumber yang mati karena sebab lain
-        // tetap mengiklankan cap (kembali lewat chord/baki). Lacak "sumber
-        // berjalan" bila itu ternyata terjadi di lapangan.
         if c.cfg.folder_drag.is_some() && c.sharing {
             caps |= Caps::FOLDER_DRAG;
         }
-        if shared_pointer_cap(c.settings.shared_pointer, sink, source) && !c.source_perm_lost {
+        // A holder must be able to see real motion to return the pointer.
+        // Never suppress input on a follower for a stopped or starting source.
+        if c.capture == Some(api::CaptureStatus::Running)
+            && shared_pointer_cap(c.settings.shared_pointer, sink, source)
+        {
             caps |= Caps::SHARED_POINTER;
         }
         caps
@@ -135,11 +136,17 @@ impl Engine {
                 self.core.session_blocks.update(event);
                 let blocked = self.core.session_blocks.blocked();
                 if blocked {
+                    self.core.cancel_previews(None);
                     self.core.drags = Default::default();
                 }
                 if before != blocked {
                     self.dirty();
                     self.ctl_cmd(CtlCmd::SetLocked(blocked));
+                    // The temporary pause belongs to this desktop session.
+                    // Never persist it or undo the user's pause on wake.
+                    self.forward_to_hooks(&Cmd::ClipboardPause(
+                        blocked || self.core.settings.clipboard_paused,
+                    ));
                     if blocked {
                         let why = if event == SessionEvent::Locked {
                             EndReason::Locked
@@ -160,6 +167,7 @@ impl Engine {
                 if list == self.core.local_monitors {
                     return;
                 }
+                self.core.cancel_previews(None);
                 self.core.local_monitors = list.clone();
                 self.tgt_cmd(TgtCmd::MonitorsChanged(list.clone()));
                 for e in self.core.peers.values() {
@@ -201,8 +209,14 @@ impl Engine {
             }
         }
         self.core.ctl.poll_caps();
-        if self.core.net.background_lan() && self.core.net.browse_lan(true).is_ok() && first_poll {
-            self.core.lan_startup_until = Some(now + Duration::from_millis(1500));
+        if self.core.net.background_lan() {
+            let was_interrupted = self.core.net.discovery_view().lan_interrupted;
+            if self.core.net.browse_lan(true).is_ok() && first_poll {
+                self.core.lan_startup_until = Some(now + Duration::from_millis(1500));
+            }
+            if was_interrupted != self.core.net.discovery_view().lan_interrupted {
+                self.dirty();
+            }
         }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
@@ -210,12 +224,16 @@ impl Engine {
                 .cfg
                 .diagnostics
                 .record(Diagnostic::Permissions(st));
+            let previous = self.core.os_status;
             self.core.os_status = st;
             self.dirty();
-            let granted = |s: PermState| matches!(s, PermState::Granted | PermState::NotApplicable);
-            if self.core.source_perm_lost && granted(st.listen_events) {
-                self.core.source_perm_lost = false;
-                self.ctl_cmd(CtlCmd::RestartSource);
+            // Reopening a dismissed consent prompt requires a user action.
+            // Only a new, explicit OS grant can resume capture by itself.
+            if self.core.capture == Some(api::CaptureStatus::PermissionDenied)
+                && previous.listen_events != PermState::Granted
+                && st.listen_events == PermState::Granted
+            {
+                let _ = self.retry_capture();
             }
         }
         self.refresh_advertised_caps();
@@ -258,24 +276,41 @@ impl Engine {
         if self.core.last_local_caps.replace(caps) != Some(caps) {
             self.dirty();
         }
-        let stale: Vec<DeviceId> = self
-            .core
-            .peers
-            .iter()
-            .filter_map(|(&id, e)| {
-                let live = e.live.as_ref().filter(|l| l.exposed)?;
-                if live.sent_controller != self.core.settings.controller {
-                    return Some(id);
-                }
-                // Disabling shared pointer releases followers immediately. Defer
-                // this one Hello refresh until the classic controller lets go,
-                // so reconnecting does not drop its lease or release held keys.
-                let keep_control = !self.core.settings.shared_pointer
-                    && live.sent_caps == (caps | Caps::SHARED_POINTER)
-                    && self.core.incoming == Some((id, live.gen, LeasePurpose::Focus));
-                (live.sent_caps != caps && !keep_control).then_some(id)
-            })
-            .collect();
+        let stale: Vec<DeviceId> =
+            self.core
+                .peers
+                .iter_mut()
+                .filter_map(|(&id, e)| {
+                    let live = e.live.as_mut().filter(|l| l.exposed)?;
+                    if live.sent_controller != self.core.settings.controller {
+                        return Some(id);
+                    }
+                    if live.sent_caps == caps {
+                        return None;
+                    }
+                    // Keep transfers and unrelated leases alive when an OS grant
+                    // changes. Legacy peers, role changes and a full queue still
+                    // need a fresh Hello, so a stale snapshot cannot persist.
+                    let update = caps & Caps::LIVE_FIELDS;
+                    if e.last_hello.as_ref().is_some_and(|h| {
+                        live.sent_caps.with_availability(h.caps, update) == Some(caps)
+                    }) && live
+                        .mux
+                        .send_msg(Message::AvailabilityChanged { caps: update })
+                        .is_ok()
+                    {
+                        live.sent_caps = caps;
+                        return None;
+                    }
+                    // Disabling shared pointer releases followers immediately. Defer
+                    // this one Hello refresh until the classic controller lets go,
+                    // so reconnecting does not drop its lease or release held keys.
+                    let keep_control = !self.core.settings.shared_pointer
+                        && live.sent_caps == (caps | Caps::SHARED_POINTER)
+                        && self.core.incoming == Some((id, live.gen, LeasePurpose::Focus));
+                    (!keep_control).then_some(id)
+                })
+                .collect();
         for id in stale {
             self.end_session(id, None, CloseWhy::Local);
             if let Some(e) = self.core.peers.get_mut(&id) {

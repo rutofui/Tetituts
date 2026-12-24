@@ -84,6 +84,11 @@ pub fn keycode(key: u16) -> Option<u16> {
         0x7f => 74,
         0x80 => 72,
         0x81 => 73,
+        0x85 => 95,  // JIS keypad comma
+        0x87 => 94,  // JIS underscore (Ro)
+        0x89 => 93,  // JIS yen
+        0x90 => 104, // JIS Kana
+        0x91 => 102, // JIS Eisu
         0xe0..=0xe7 => [59, 56, 58, 55, 62, 60, 61, 54][(key - 0xe0) as usize],
         _ => return None,
     })
@@ -99,6 +104,12 @@ pub fn usage_for(code: i64) -> Option<u16> {
 /// `true` untuk HID usage modifier (0xe0..=0xe7).
 pub fn is_modifier(usage: u16) -> bool {
     (0xe0..=0xe7).contains(&usage)
+}
+
+/// Locks, mute and input-mode selectors must fire once per physical press.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn repeats(usage: u16) -> bool {
+    !is_modifier(usage) && !matches!(usage, 0x39 | 0x53 | 0x7f | 0x90 | 0x91)
 }
 
 /// Bit modifier `CGEventFlags` untuk himpunan tuts modifier yang tertahan.
@@ -146,6 +157,16 @@ mod input_tests {
     }
 
     #[test]
+    fn repeat_excludes_input_mode_selectors_and_toggles() {
+        for usage in [0x39, 0x53, 0x7f, 0x90, 0x91, 0xe3] {
+            assert!(!repeats(usage));
+        }
+        for usage in [0x04, 0x2a, 0x80, 0x81, 0x85, 0x87, 0x89] {
+            assert!(repeats(usage));
+        }
+    }
+
+    #[test]
     fn inverse_map_is_consistent_for_all_entries() {
         let mut seen = BTreeSet::new();
         let mut n = 0;
@@ -156,12 +177,12 @@ mod input_tests {
                 assert_eq!(usage_for(i64::from(code)), Some(usage), "usage {usage:#x}");
             }
         }
-        assert_eq!(n, 113);
+        assert_eq!(n, 118);
     }
 
     /// Tabel independen: pasangan (usage HID halaman 0x07, kVK) ditulis tangan dari Events.h
     /// dan HID Usage Tables; sengaja TIDAK dihasilkan dari `keycode`.
-    const EXPECTED: [(u16, u16); 113] = [
+    const EXPECTED: [(u16, u16); 118] = [
         (0x04, 0),   // A kVK_ANSI_A
         (0x05, 11),  // B kVK_ANSI_B
         (0x06, 8),   // C kVK_ANSI_C
@@ -267,6 +288,11 @@ mod input_tests {
         (0x7f, 74),  // Mute kVK_Mute
         (0x80, 72),  // Volume Up kVK_VolumeUp
         (0x81, 73),  // Volume Down kVK_VolumeDown
+        (0x85, 95),  // kVK_JIS_KeypadComma
+        (0x87, 94),  // kVK_JIS_Underscore
+        (0x89, 93),  // kVK_JIS_Yen
+        (0x90, 104), // kVK_JIS_Kana
+        (0x91, 102), // kVK_JIS_Eisu
         (0xe0, 59),  // Left Control kVK_Control
         (0xe1, 56),  // Left Shift kVK_Shift
         (0xe2, 58),  // Left Alt kVK_Option

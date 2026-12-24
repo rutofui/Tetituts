@@ -13,29 +13,53 @@ use tauri::{Emitter, Manager};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use tauri_plugin_updater::{Updater, UpdaterExt};
 
+mod downloads;
+
 #[derive(Serialize)]
 pub struct UpdateInfo {
     profile: String,
     version: String,
     enabled: bool,
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    download_page: Option<&'static str>,
 }
 
 #[tauri::command]
-pub fn app_update_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> UpdateInfo {
+pub fn app_update_info<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    profile: tauri::State<'_, crate::profile::Profile>,
+) -> UpdateInfo {
     let reason = unavailable_reason(&app);
     UpdateInfo {
-        profile: app
-            .try_state::<crate::profile::Profile>()
-            .and_then(|v| v.name.clone())
-            .unwrap_or_else(|| "default".into()),
+        profile: profile.name.clone().unwrap_or_else(|| "default".into()),
         version: app.package_info().version.to_string(),
         enabled: reason.is_none(),
         reason,
+        download_page: downloads::page(&app.config().identifier, reason.is_some()),
     }
 }
 
-const UNAVAILABLE: &str = "Updates are unavailable in this build.";
+/// No caller-supplied URL, filename or shell command. QA packages stay separate.
+#[tauri::command]
+pub async fn app_open_downloads<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<(), EngineError> {
+    if downloads::page(&app.config().identifier, unavailable_reason(&app).is_some()).is_none() {
+        return Err(unavailable("Downloads are unavailable for this build."));
+    }
+    if tauri::async_runtime::spawn_blocking(downloads::open)
+        .await
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(unavailable("Could not open your default browser."))
+    }
+}
+
+const UNAVAILABLE: &str =
+    "Download the package for your system. Quit Tetituts in every profile before installing.";
 
 fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'static str> {
     let configured = app.config().plugins.0.get("updater").is_some_and(|config| {
@@ -51,7 +75,11 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
             target_os = "linux"
         ))
     {
-        return Some(UNAVAILABLE);
+        return Some(if app.config().identifier == crate::QA_ID {
+            "To update Tetituts QA, quit all QA profiles and install a newer Tetituts QA package."
+        } else {
+            UNAVAILABLE
+        });
     }
     #[cfg(target_os = "windows")]
     if !crate::windows_update::available() {
@@ -327,7 +355,8 @@ mod tests {
             }),
         );
         let app = mock_builder().build(context).unwrap();
-        let info = app_update_info(app.handle().clone());
+        app.manage(crate::profile::Profile::default());
+        let info = app_update_info(app.handle().clone(), app.state());
         assert!(!info.enabled);
         assert!(info.reason.unwrap().contains(".deb"));
     }

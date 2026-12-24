@@ -8,6 +8,10 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
+// Check the adapter's cached session state while it owns input. Waiting
+// for the general OS poll can leave a silent controller captured for 2s.
+const PORTAL_CHECK: Duration = Duration::from_millis(100);
+
 /// Lease satu pengikut pointer bersama (aturan 10).
 pub(super) struct Slot {
     gen: u64,
@@ -26,6 +30,9 @@ enum Owner {
 #[derive(Default)]
 struct HeldControls {
     by_owner: BTreeMap<Owner, BTreeSet<InputControl>>,
+    // A disappearing portal can release a button without the pointer frame
+    // some clients need. Remember this only for the affected lease.
+    interrupted_buttons: BTreeSet<Owner>,
 }
 
 impl HeldControls {
@@ -46,7 +53,24 @@ impl HeldControls {
                     .iter()
                     .any(|(&other, held)| other != owner && held.contains(&c))
                 {
-                    sink.dispatch(input)?;
+                    let released = sink.dispatch(input);
+                    if matches!(c, InputControl::Button(_))
+                        && self
+                            .by_owner
+                            .get(&owner)
+                            .is_some_and(|held| held.contains(&c))
+                        && matches!(
+                            sink.remote_input_status(),
+                            Some(
+                                RemoteInputStatus::Failed
+                                    | RemoteInputStatus::PermissionDenied
+                                    | RemoteInputStatus::Unsupported
+                            )
+                        )
+                    {
+                        self.interrupted_buttons.insert(owner);
+                    }
+                    released?;
                 }
                 if let Entry::Occupied(mut e) = self.by_owner.entry(owner) {
                     e.get_mut().remove(&c);
@@ -95,7 +119,9 @@ pub(super) struct Tgt {
     /// `seq` frame input terakhir (hanya untuk log latensi).
     seq: u64,
     next_retry: Option<Instant>,
+    portal_check: Option<Instant>,
     release_failed: bool,
+    reset_due: bool,
 }
 
 impl Tgt {
@@ -125,16 +151,22 @@ impl Tgt {
             timings,
             seq: 0,
             next_retry: None,
+            portal_check: None,
             release_failed: false,
+            reset_due: false,
         }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        [self.lease.next_deadline(), self.next_retry]
-            .into_iter()
-            .flatten()
-            .chain(self.shared.values().filter_map(|s| s.lease.next_deadline()))
-            .min()
+        [
+            self.lease.next_deadline(),
+            self.next_retry,
+            self.portal_check,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.shared.values().filter_map(|s| s.lease.next_deadline()))
+        .min()
     }
 
     fn emit(&self, e: TargetEvent) {
@@ -192,6 +224,8 @@ impl Tgt {
                     if let Some((peer, gen)) = dest {
                         let purpose = self.requested_purpose.unwrap_or(LeasePurpose::Focus);
                         self.owner = Some((peer, gen));
+                        // A late cleanup retry belongs to the previous lease.
+                        self.held.interrupted_buttons.remove(&Owner::Classic);
                         self.chosen = match purpose {
                             LeasePurpose::Broadcast { monitor } => Some(monitor),
                             LeasePurpose::Focus | LeasePurpose::Follow => None,
@@ -206,13 +240,17 @@ impl Tgt {
                     }
                 }
                 LE::Ended { id, why } => {
+                    self.reset_after_last_lease();
                     if let Some((peer, gen)) = self.owner {
                         lat(&self.latency, Some(id), LatencyEvent::Ended, gen);
+                        let interrupted_button =
+                            self.held.interrupted_buttons.remove(&Owner::Classic);
                         self.emit(TargetEvent::LeaseEnded {
                             peer,
                             gen,
                             why,
                             shared: false,
+                            interrupted_button,
                         });
                     }
                     self.chosen = None;
@@ -304,6 +342,7 @@ impl Tgt {
                     });
                 }
                 LE::Ended { id, why } => {
+                    self.reset_after_last_lease();
                     lat(&self.latency, Some(id), LatencyEvent::Ended, gen);
                     // Clipboard access ends immediately. Keep the slot and the
                     // wire acknowledgement pending until the OS releases all keys.
@@ -327,6 +366,7 @@ impl Tgt {
             .is_some_and(|s| s.lease.active_conn().is_none() && !s.lease.has_pending_releases())
         {
             self.shared.remove(&peer);
+            let interrupted_button = self.held.interrupted_buttons.remove(&Owner::Shared(peer));
             // LE::Ended menghentikan input segera. TargetLease baru membuat
             // LeaseEnded setelah semua tuts terlepas (mungkin lewat retry).
             // Laporkan pada saat yang sama, juga bila koneksi sudah putus.
@@ -337,6 +377,7 @@ impl Tgt {
                         gen,
                         why: *why,
                         shared: true,
+                        interrupted_button,
                     });
                 }
             }
@@ -366,13 +407,43 @@ impl Tgt {
     /// yang ditahan lease AKTIF (klasik maupun bersama) bukan sisa: tanpa
     /// syarat menganggur, tiap tuts/tombol dilepas paksa `RELEASE_RETRY`
     /// setelah ditekan.
-    fn sink_stale(&self) -> bool {
+    fn sink_idle(&self) -> bool {
         self.lease.active_conn().is_none()
             && self
                 .shared
                 .values()
                 .all(|s| s.lease.active_conn().is_none())
-            && self.sink.cleanup_pending()
+    }
+
+    fn sink_stale(&self) -> bool {
+        self.sink_idle() && (self.reset_due || self.sink.cleanup_pending())
+    }
+
+    // Even a clean key-up can leave a partial wheel step, a click count or
+    // a cached pointer position. Those belong to the previous controller.
+    // Never sweep another follower's held keys during a shared session.
+    fn reset_after_last_lease(&mut self) {
+        if self.sink_idle() {
+            self.reset_due = true;
+            self.finish_idle_sink();
+        }
+    }
+
+    fn finish_idle_sink(&mut self) {
+        // A lease still owns any failed key-ups. Let its retry path release
+        // them before clearing the adapter's remaining per-session state.
+        if self.lease.has_pending_releases()
+            || self.shared.values().any(|s| s.lease.has_pending_releases())
+        {
+            return;
+        }
+        match self.sink.finish_cleanup() {
+            Ok(()) => self.reset_due = false,
+            Err(e) => {
+                self.reset_due = true;
+                self.report_release_failed(e.kind());
+            }
+        }
     }
 
     /// A handoff or restart must wait for the last OS key-up, including
@@ -381,6 +452,7 @@ impl Tgt {
         self.lease.active_conn().is_none()
             && !self.lease.has_pending_releases()
             && self.shared.is_empty()
+            && !self.reset_due
             && !self.sink.cleanup_pending()
     }
 
@@ -419,20 +491,40 @@ impl Tgt {
 
     fn on_cmd(&mut self, cmd: TgtCmd, now: Instant) {
         match cmd {
-            TgtCmd::PollSink(previous) => {
+            TgtCmd::RetryRemoteInput => {
+                // Recheck on the owning thread. A resumed compositor or
+                // a lease that is still releasing must never be replaced.
+                if self.fence.is_none()
+                    && self.input_released()
+                    && self
+                        .sink
+                        .remote_input_status()
+                        .is_some_and(RemoteInputStatus::can_retry)
+                {
+                    let _ = self.sink.retry_remote_input();
+                }
+                self.ev
+                    .ctl(CtlEvent::RemoteInput(self.sink.remote_input_status()));
+            }
+            TgtCmd::PollSink(previous, status) => {
                 let caps = self.sink.caps();
+                let current = self.sink.remote_input_status();
+                // A compositor can revoke the keyboard, pointer, or the
+                // entire EIS session. Retire leases before readvertising.
+                if (previous.keyboard && !caps.keyboard)
+                    || (previous.buttons && !caps.buttons)
+                    || (previous.scroll && !caps.scroll)
+                    || (previous.pointer_absolute && !caps.pointer_absolute)
+                    || (self.portal_check.is_some() && current != Some(RemoteInputStatus::Ready))
+                {
+                    self.end_active(EndReason::Error);
+                    self.end_shared(EndReason::Error);
+                }
                 if caps != previous {
-                    // A compositor can revoke the keyboard, pointer, or the
-                    // entire EIS session. Retire leases before readvertising.
-                    if (previous.keyboard && !caps.keyboard)
-                        || (previous.buttons && !caps.buttons)
-                        || (previous.scroll && !caps.scroll)
-                        || (previous.pointer_absolute && !caps.pointer_absolute)
-                    {
-                        self.end_active(EndReason::Error);
-                        self.end_shared(EndReason::Error);
-                    }
                     self.ev.ctl(CtlEvent::SinkCaps(caps));
+                }
+                if status != current {
+                    self.ev.ctl(CtlEvent::RemoteInput(current));
                 }
             }
             TgtCmd::Fence { epoch, until, ack } => {
@@ -480,7 +572,11 @@ impl Tgt {
                 purpose,
                 shared,
             } => {
-                if !crate::engine::sink_usable(self.sink.caps()) {
+                let caps = self.sink.caps();
+                let session = self.sink.remote_input_status();
+                if !crate::engine::sink_usable(caps)
+                    || session.is_some_and(|s| s != RemoteInputStatus::Ready)
+                {
                     if self.peers.get(&peer).is_some_and(|(g, _)| *g == gen) {
                         self.deny(peer, DenyReason::Unsupported);
                     }
@@ -488,10 +584,15 @@ impl Tgt {
                     if self.peers.get(&peer).is_some_and(|(g, _)| *g == gen) {
                         self.deny(peer, DenyReason::Busy);
                     }
-                } else if shared {
-                    self.grant_shared(peer, gen, purpose, now);
                 } else {
-                    self.grant(peer, gen, purpose, now);
+                    if shared {
+                        self.grant_shared(peer, gen, purpose, now);
+                    } else {
+                        self.grant(peer, gen, purpose, now);
+                    }
+                    if session.is_some() && !self.sink_idle() {
+                        self.portal_check.get_or_insert(now + PORTAL_CHECK);
+                    }
                 }
             }
             TgtCmd::End { why } => {
@@ -686,6 +787,18 @@ impl Tgt {
     }
 
     pub(super) fn tick(&mut self, now: Instant) {
+        if self.portal_check.is_some_and(|due| now >= due) {
+            let current = self.sink.remote_input_status();
+            if current == Some(RemoteInputStatus::Ready) {
+                self.portal_check = Some(now + PORTAL_CHECK);
+            } else {
+                // Never request access or replay old input during recovery.
+                self.end_active(EndReason::Error);
+                self.end_shared(EndReason::Error);
+                self.ev.ctl(CtlEvent::SinkCaps(self.sink.caps()));
+                self.ev.ctl(CtlEvent::RemoteInput(current));
+            }
+        }
         if self.lease.next_deadline().is_some_and(|d| now >= d) {
             let out = self.with_apply(|l, a| l.tick(now, a));
             let owner = self.owner;
@@ -731,14 +844,15 @@ impl Tgt {
             }
         }
         if self.sink_stale() {
-            if let Err(e) = self.sink.finish_cleanup() {
-                self.report_release_failed(e.kind());
-            }
+            self.finish_idle_sink();
         }
         self.next_retry = None;
     }
 
     fn reschedule(&mut self, now: Instant) {
+        if self.portal_check.is_some() && self.sink_idle() {
+            self.portal_check = None;
+        }
         let pending = self.lease.has_pending_releases()
             || self.sink_stale()
             || self.shared.values().any(|s| s.lease.has_pending_releases());

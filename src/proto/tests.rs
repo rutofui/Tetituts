@@ -190,6 +190,13 @@ pub(crate) fn samples() -> Vec<Message> {
                 y: 32768,
             },
         },
+        Message::AvailabilityChanged {
+            caps: Caps::CONTROL_TARGET | Caps::CLIP_TEXT,
+        },
+        Message::TransferPreparing {
+            offer: [4; 16],
+            prepared: MAX_TRANSFER_ENTRIES as u32,
+        },
     ]
 }
 
@@ -272,6 +279,35 @@ fn ws4_k2_wire_legacy_and_progress() {
 }
 
 #[test]
+fn transfer_error_codes_are_negotiated_without_renumbering_existing_cancellations() {
+    let offer = [0x7a; 16];
+    let legacy = Caps::FILE_SEND | Caps::FILE_RECEIVE;
+    let current = legacy | Caps::TRANSFER_ERRORS;
+    for (id, why) in [
+        CancelReason::User,
+        CancelReason::PeerGone,
+        CancelReason::Revoked,
+        CancelReason::Timeout,
+        CancelReason::VerifyFailed,
+        CancelReason::Error,
+        CancelReason::NoSpace,
+        CancelReason::SourceChanged,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let msg = Message::TransferCancel { offer, why };
+        let bytes = [vec![19], offer.to_vec(), vec![id as u8]].concat();
+        assert_eq!(encode(&msg), bytes);
+        assert_eq!(decode(&bytes).unwrap(), msg);
+        assert_eq!(why.for_session(current), why);
+        let fallback = if id <= 5 { why } else { CancelReason::Error };
+        assert_eq!(why.for_session(current & legacy), fallback);
+        assert_eq!(why.for_session(Caps::empty()), fallback);
+    }
+}
+
+#[test]
 fn metadata_obeys_the_same_limits_as_hello() {
     for (name, receive_label) in [
         ("a".repeat(MAX_NAME_BYTES + 1), String::new()),
@@ -290,7 +326,29 @@ fn metadata_obeys_the_same_limits_as_hello() {
 fn samples_cover_all_variants() {
     // The first byte is the postcard variant index below 128.
     let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-    assert_eq!(idx, (0..29).collect::<Vec<u8>>());
+    assert_eq!(idx, (0..31).collect::<Vec<u8>>());
+}
+
+#[test]
+fn destination_setup_is_bounded_on_both_sides_of_the_wire() {
+    assert_eq!(Caps::TRANSFER_PREPARATION.bits(), 1 << 19);
+    for prepared in [
+        0,
+        MAX_TRANSFER_ENTRIES as u32,
+        MAX_TRANSFER_ENTRIES as u32 + 1,
+        u32::MAX,
+    ] {
+        let msg = Message::TransferPreparing {
+            offer: [5; 16],
+            prepared,
+        };
+        let encoded = encode(&msg);
+        assert_eq!(encoded[0], 30);
+        assert!(!msg.allowed_in_part());
+        let valid = prepared as usize <= MAX_TRANSFER_ENTRIES;
+        assert_eq!(encode_msg_frame(&msg).is_ok(), valid);
+        assert_eq!(decode(&encoded).is_ok(), valid);
+    }
 }
 
 #[test]
@@ -547,6 +605,48 @@ fn caps_unknown_bits_behavior() {
 }
 
 #[test]
+fn live_availability_is_opt_in_and_never_changes_protocol_features() {
+    let live = Caps::LIVE_AVAILABILITY;
+    let fixed = Caps::PEER_METADATA
+        | Caps::FILE_RECEIVE
+        | Caps::TRANSFER_ERRORS
+        | Caps::TRANSFER_CHECKPOINTS
+        | Caps::TRANSFER_PREPARATION
+        | Caps::from_bits_retain(1 << 31);
+    let original = fixed | live | Caps::CONTROL_TARGET | Caps::POINTER_ABSOLUTE;
+    let update = Caps::CLIP_TEXT | Caps::CONTROL_SOURCE | Caps::LAYOUT_SYNC;
+    assert_eq!(
+        original.with_availability(live, update),
+        Some(fixed | live | update)
+    );
+    assert_eq!(
+        original.with_availability(live, Caps::empty()),
+        Some(fixed | live)
+    );
+    assert_eq!(original.with_availability(fixed, update), None);
+    assert_eq!(fixed.with_availability(live, update), None);
+    assert_eq!(
+        (original | Caps::SHARED_POINTER).with_availability(live, update),
+        None
+    );
+    for bad in [
+        Caps::FILE_SEND,
+        Caps::TRANSFER_ERRORS,
+        Caps::TRANSFER_CHECKPOINTS,
+        Caps::TRANSFER_PREPARATION,
+        Caps::SHARED_POINTER,
+        live,
+        Caps::FOLDER_DRAG,
+        Caps::from_bits_retain(1 << 30),
+        Caps::POINTER_ABSOLUTE,
+        Caps::CONTROL_TARGET | Caps::BROADCAST_TARGET,
+        Caps::LAYOUT_SYNC,
+    ] {
+        assert_eq!(original.with_availability(live, bad), None);
+    }
+}
+
+#[test]
 fn bounded_works_with_json_too() {
     // JSON lacks size_hint. Accept counts within the limit and reject larger counts.
     let ok = Message::Identify {
@@ -587,6 +687,8 @@ fn priority_per_variant() {
         High,   // Holder
         Normal, // PeerMetadata
         Normal, // FolderDrag
+        Normal, // AvailabilityChanged
+        Normal, // TransferPreparing
     ];
     let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
     assert_eq!(got, expect);

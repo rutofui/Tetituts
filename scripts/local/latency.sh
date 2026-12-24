@@ -17,7 +17,9 @@ Pemakaian: latency.sh [--report [BERKAS]] [--events N] [--interval-us US | --bur
                     (pertumbuhan cache+received B) harus TUMPANG TINDIH dengan jendela event; ambang p95
                     dihitung dari event yang tiba di dalam jendela transfer. Berkas dihapus saat keluar.
   --logs DIR        salin a.lat/b.lat/b.rec mentah ke DIR (untuk investigasi)
-  --soak            rendam 1 jam: TIDAK dijalankan oleh skrip ini (keluar 3).
+  --soak            run for one hour at 100 events/s. Cannot be combined with
+                    --burst, --events or --interval-us. Optional --under-load verifies
+                    a single transfer. Every run checks the press and release sequence.
   --release         bangun headless_peer --release bila HEADLESS_PEER kosong.
 A pengendali: TETITUTS_SOURCE=script, diputar begitu fokus pindah (terpacu `wait-us`, kecuali --burst).
 B perekam. TETITUTS_LATENCY_LOG di kedua sisi (berkas dibuat baru). Korelasi: setelah granted di A, input_in
@@ -34,7 +36,7 @@ if [ "${1:-}" = --cross-host ]; then
   [ "$#" = 5 ] || [ "$#" = 7 ] || die 2 "cross-host membutuhkan A B PLAYBACK N EPSILON_NS [START_UTC_NS END_UTC_NS]"
   exec python3 -I "$(dirname "$0")/_lat.py" cross-host "$@"
 fi
-REPORT=""; REL=""; N=""; LOAD=0; SOAK=0; LOGS=""; IVL=1000; BURST=0
+REPORT=""; REL=""; N=""; LOAD=0; SOAK=0; LOGS=""; IVL=""; BURST=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
@@ -50,13 +52,19 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# 10000 event (10 s) habis sebelum transfer 1 GiB mulai mengalir (events_during_transfer=0).
+if [ "$SOAK" = 1 ]; then
+  [ "$BURST" = 0 ] && [ -z "$N" ] && [ -z "$IVL" ] || die 2 "--soak requires its own event count and pace"
+  # A small margin ensures the observed first-to-last interval covers the full hour.
+  N=360102
+  IVL=10000
+fi
+[ -n "$IVL" ] || IVL=1000
+# A loaded run must overlap the transfer even on a slow disk.
 [ -n "$N" ] || { [ $LOAD = 1 ] && N=60000 || N=10000; }
 case $N in ''|*[!0-9]*) die 2 "--events bukan angka" ;; esac
 [ $((N % 2)) = 0 ] && [ "$N" -ge 2 ] || die 2 "--events harus genap >= 2"
 case $IVL in ''|*[!0-9]*) die 2 "--interval-us bukan angka" ;; esac
 [ "$IVL" -ge 1 ] || die 2 "--interval-us harus >= 1"
-[ $SOAK = 0 ] || blocked "--soak (1 jam) tidak dijalankan di sini; jalankan manual sekali di luar gerbang"
 lib_init
 report_init
 resolve_peer "$REL"
@@ -88,7 +96,7 @@ B_ENV="TETITUTS_SINK=record TETITUTS_RECORD_PATH=$WORK/b.rec TETITUTS_LATENCY_LO
 A_KEYS="TETITUTS_SOURCE TETITUTS_SCRIPT_PATH TETITUTS_LATENCY_LOG"
 B_KEYS="TETITUTS_SINK TETITUTS_RECORD_PATH TETITUTS_LATENCY_LOG"
 rm -f "$WORK/a.lat" "$WORK/b.lat"
-XW=""
+COPY_OK=0
 if [ $LOAD = 1 ]; then
   python3 -I "$LOCAL_DIR/_lat.py" xfer-watch "$WORK/b/cache:$WORK/b/received" "$WORK/xfer.log" 50 &
   CHILD_PIDS="$CHILD_PIDS $!"
@@ -96,7 +104,7 @@ fi
 pair_peers
 WAIT_S=$((60 + N * IVL / 1000000 * 2))
 [ $BURST = 0 ] || WAIT_S=120
-$PY wait-stable "$WORK/b.lat" dispatched "$WAIT_S" 1 "$N" > "$WORK/wait.res" || true
+$PY wait-stable "$WORK/b.lat" dispatched "$WAIT_S" 1 "$((N+1))" > "$WORK/wait.res" || true
 sleep 0.5
 XARGS=""
 if [ $LOAD = 1 ]; then
@@ -106,31 +114,36 @@ if [ $LOAD = 1 ]; then
     [ "$(field xfer_complete "$WORK/xfer.res")" = 1 ] && break
     sleep 1; _i=$((_i+1))
   done
+  if [ "$(field xfer_complete "$WORK/xfer.res")" = 1 ]; then
+    # Publication and validation can continue after the last byte is written.
+    _i=0
+    while [ "$_i" -lt 30 ]; do
+      status=0
+      $PY verify-copy "$WORK/load/big.bin" "$WORK/b/cache" "$WORK/b/received" > "$WORK/copy.res" || status=$?
+      if [ "$status" = 0 ]; then COPY_OK=1; break; fi
+      [ "$status" = 2 ] || break
+      sleep 1; _i=$((_i+1))
+    done
+  fi
   X0=$(field xfer_start_ns "$WORK/xfer.res"); X1=$(field xfer_end_ns "$WORK/xfer.res")
   case $X0 in ''|none) ;; *) [ -n "$X1" ] && XARGS="$X0 $X1" ;; esac
 fi
-# Baris panas terakhir (input_in di A, dispatched di B) tertahan di BufWriter sampai ada catatan dingin.
-# Picu catatan dingin di kedua sisi: SIGSTOP B -> A kembali lokal (cold, flush A); SIGCONT B -> lease
-# B berakhir (cold, flush B). Lalu hentikan keduanya.
-T0=$(now_ns)
-kill -STOP "$B_PID"
-$PY wait-first "$WORK/a.lat" "$T0" 10 focus_local,ended,expired >/dev/null || kv warn_a_cold_not_seen 1
-T1=$(now_ns)
-kill -CONT "$B_PID"
-$PY wait-first "$WORK/b.lat" "$T1" 10 ended,expired >/dev/null || kv warn_b_cold_not_seen 1
-sleep 0.3
+# Both peers flush each row. Stop after the recorder has settled. Process
+# suspension has its own test in freeze.sh and would distort this measurement.
 NOW=$(now_ns)
 for p in "$A_PID" "$B_PID"; do kill -TERM "$p" 2>/dev/null || true; done
 _i=0; while [ $_i -lt 100 ] && { kill -0 "$A_PID" 2>/dev/null || kill -0 "$B_PID" 2>/dev/null; }; do sleep 0.1; _i=$((_i+1)); done
 if [ -n "$LOGS" ]; then mkdir -p "$LOGS" && cp "$WORK/a.lat" "$WORK/b.lat" "$WORK/b.rec" "$WORK/a.err" "$WORK/b.err" "$LOGS/" 2>/dev/null || true; fi
 RC=0
-$PY latency "$WORK/a.lat" "$WORK/b.lat" "$WORK/b.rec" "$N" $XARGS > "$WORK/res.txt" || RC=1
+$PY keyboard "$WORK/a.lat" "$WORK/b.lat" "$WORK/b.rec" "$N" $XARGS > "$WORK/res.txt" || RC=1
 
 kv profile_build "$(peer_profile)"
 kv events "$N"
 if [ $BURST = 1 ]; then kv source_playback "burst (seluruh skrip sekaligus; latensi termasuk antrean)"
 else kv source_playback "paced wait-us $IVL (satu event per jeda; latensi per event)"; fi
 kv under_load "$LOAD"
+kv soak "$SOAK"
+[ "$LOAD" = 0 ] || kv published_sha256_match "$COPY_OK"
 [ $LOAD = 0 ] || sed 's/^/ /;s/^ //' "$WORK/xfer.res" | while IFS= read -r l; do kv "${l%%=*}" "${l#*=}"; done
 sed 's/^/ /;s/^ //' "$WORK/res.txt" | while IFS= read -r l; do kv "${l%%=*}" "${l#*=}"; done
 if [ -n "$(field last_dispatched_ns "$WORK/res.txt")" ]; then
@@ -143,10 +156,15 @@ if [ $LOAD = 1 ]; then
   # "saat transfer": p95 dari event di dalam jendela transfer; tanpa tumpang tindih = bukan bukti.
   P95=$(field latency_during_transfer_p95_ns "$WORK/res.txt")
   [ "$(field xfer_complete "$WORK/xfer.res")" = 1 ] || { kv note "transfer 1 GiB tidak selesai"; P95=""; }
+  [ "$COPY_OK" = 1 ] || { kv note "No identical published 1 GiB copy"; P95=""; }
   EVT=$(field events_during_transfer "$WORK/res.txt")
   [ "${EVT:-0}" -ge 100 ] || { kv note "event di dalam jendela transfer < 100: bukan bukti saat transfer"; P95=""; }
 fi
 OK=1
+if [ "$SOAK" = 1 ]; then
+  SPAN=$(field input_in_span_ns "$WORK/res.txt")
+  [ "${SPAN:-0}" -ge 3600000000000 ] || { kv note "Observed input stream shorter than one hour"; OK=0; }
+fi
 [ "$RC" = 0 ] && [ -n "$P95" ] || OK=0
 [ "$(field seq_gaps "$WORK/res.txt")" = 0 ] && [ "$(field seq_duplicates "$WORK/res.txt")" = 0 ] \
   && [ "$(field count_missing "$WORK/res.txt")" = 0 ] && [ "$(field count_extra "$WORK/res.txt")" = 0 ] || OK=0

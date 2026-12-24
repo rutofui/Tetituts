@@ -83,6 +83,7 @@ impl TransferMgr {
                 attempt: x.flags.attempt + 1,
             };
             x.claimed = [false; 2];
+            x.setup = None;
         }
     }
 
@@ -141,7 +142,11 @@ impl TransferMgr {
                 ),
                 (
                     Role::Out,
-                    Phase::Offered | Phase::Accepted | Phase::Running | Phase::Verified,
+                    Phase::Offered
+                    | Phase::Preparing
+                    | Phase::Accepted
+                    | Phase::Running
+                    | Phase::Verified,
                 ) => self.suspend(now, offer, out),
                 (Role::In, Phase::Accepted | Phase::Running) => self.suspend(now, offer, out),
                 (Role::In, Phase::AwaitUser | Phase::Preparing) => self.end(

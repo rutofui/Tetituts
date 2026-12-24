@@ -1,11 +1,11 @@
 const STALL_MS = 3000; // tanpa kemajuan selama ini: laju tidak ditampilkan
 const SAMPLE_MS = 500; // average multiple engine ticks, not bursts of duplicate IPC events
-const TERMINAL = new Set(["done", "failed", "cancelled"]);
+const TERMINAL = new Set(["done", "failed", "declined", "cancelled"]);
 const ACTIVE = new Set(["queued", "preparing", "offered", "accepted", "running", "suspended", "verified", "conflict"]);
 
 export const isTerminal = (t) => TERMINAL.has(t.state?.type);
 export const isActive = (t) => ACTIVE.has(t.state?.type);
-export const transferSignature = (t) => JSON.stringify([t.direction, t.peer, t.label, t.total, t.state, t.review?.token]);
+export const transferSignature = (t) => JSON.stringify([t.direction, t.peer, t.counterparty, t.origin?.device, t.relay, t.label, t.total, t.state, t.review?.token]);
 export const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
 export const needsAction = (t) => needsAnswer(t) || t.state?.type === "conflict";
 
@@ -116,6 +116,8 @@ export function createTransferTracker() {
       if (changed) {
         patch.can_drag = false;
         if (!Object.hasOwn(patch, "can_reveal")) patch.can_reveal = false;
+        // A later retry may use the same ID with a fresh accepted state.
+        if (!Object.hasOwn(patch, "destination_progress")) patch.destination_progress = null;
       }
       next = { ...current, ...patch };
     }

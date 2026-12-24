@@ -5,7 +5,7 @@
 //! (keymap, mesin keadaan capture, penerjemah inject, uri-list, perakitan monitor) dites di host.
 //! Di luar Linux tiap komponen berperilaku seperti kerangka (caps kosong / `Unsupported`).
 //! Catatan: merakit adaptor di Linux memulai sesi portal RemoteDesktop di latar (dialog izin),
-//! jadi pemilih backend (`lib.rs`, WS-71) memanggil `adapters` hanya bila `experimental.wayland`.
+//! jadi pemilih backend (`lib.rs`, WS-71) memanggil `adapters` hanya bila `integrations.wayland`.
 //!
 //! KONSTRUKTOR BEKU: `wayland::available() -> bool`,
 //! `wayland::adapters(opts: &AdapterOpts) -> io::Result<Adapters>`.
@@ -20,10 +20,19 @@ pub mod inject;
 pub mod keymap;
 pub mod monitors;
 pub mod permissions;
+#[cfg(target_os = "linux")]
+mod portal_wait;
+#[cfg(all(test, target_os = "linux"))]
+mod test_bus;
+#[cfg(target_os = "linux")]
+pub use portal_wait::{defer_input_dialogs, set_input_dialog_parent};
 
 use crate::AdapterOpts;
 use std::io;
 use tetituts::ports::Adapters;
+
+/// ConnectToEIS was added in version 2 of the RemoteDesktop portal.
+const REMOTE_DESKTOP_MIN_VERSION: u32 = 2;
 
 /// Sesi Wayland terdeteksi (jenis sesi Wayland, `WAYLAND_DISPLAY` terisi bila `XDG_SESSION_TYPE` kosong).
 pub fn available() -> bool {

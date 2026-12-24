@@ -15,7 +15,9 @@
 use std::io;
 use std::sync::mpsc::Sender;
 use tetituts::ports::MonitorProvider;
-use tetituts::proto::{MonitorInfo, MAX_MONITOR_ID_BYTES};
+use tetituts::proto::MonitorInfo;
+#[cfg(test)]
+use tetituts::proto::MAX_MONITOR_ID_BYTES;
 
 /// Monitor mentah dari RandR sebelum disusun.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,29 +30,23 @@ pub struct RawMonitor {
     pub primary: bool,
 }
 
-fn clip_id(name: &str) -> String {
-    let mut end = name.len().min(MAX_MONITOR_ID_BYTES);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    name[..end].to_string()
-}
-
-/// Urutan resmi: buang yang kosong, gabung klon dan id ganda (yang utama menang, lalu nama
-/// terkecil), pastikan tepat satu utama (tanpa utama: yang paling kiri-atas), lalu utama dulu dan
-/// `(x, y, id)`. Murni dan deterministik.
+/// Merge mirrored rectangles, preferring the primary and then the first
+/// name. Distinct rectangles must survive even if RandR supplies a blank
+/// name or two names that share their first 64 bytes.
 pub fn arrange(raw: Vec<RawMonitor>) -> Vec<MonitorInfo> {
     let mut raw: Vec<RawMonitor> = raw.into_iter().filter(|m| m.w > 0 && m.h > 0).collect();
     raw.sort_by(|a, b| b.primary.cmp(&a.primary).then_with(|| a.name.cmp(&b.name)));
-    let mut out: Vec<MonitorInfo> = Vec::new();
+    let mut out = Vec::new();
+    let mut rectangles = std::collections::HashSet::new();
     for m in raw {
-        let id = clip_id(&m.name);
-        let dup = out
-            .iter()
-            .any(|o| o.id == id || (o.x, o.y, o.w, o.h) == (m.x, m.y, m.w, m.h));
-        if dup {
+        if !rectangles.insert((m.x, m.y, m.w, m.h)) {
             continue;
         }
+        let id = if m.name.trim().is_empty() {
+            format!("X11@{},{}", m.x, m.y)
+        } else {
+            crate::monitor_ids::bounded(&m.name)
+        };
         out.push(MonitorInfo {
             id,
             x: m.x,
@@ -61,6 +57,7 @@ pub fn arrange(raw: Vec<RawMonitor>) -> Vec<MonitorInfo> {
             primary: m.primary,
         });
     }
+    crate::monitor_ids::distinguish(&mut out);
     let key = |m: &MonitorInfo| (m.x, m.y, m.id.clone());
     match out.iter().position(|m| m.primary) {
         // `out` sudah menaruh yang utama lebih dulu; jadikan satu-satunya.
@@ -309,6 +306,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_long_prefix_does_not_merge_two_displays() {
+        let prefix = "画面".repeat(12);
+        let a = raw(&format!("{prefix}-A"), 0, 0, 10, 10, false);
+        let b = raw(&format!("{prefix}-B"), 10, 0, 10, 10, true);
+        let both = arrange(vec![a.clone(), b.clone()]);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both, arrange(vec![b.clone(), a.clone()]));
+        assert_ne!(both[0].id, both[1].id);
+        for (monitor, source) in both.iter().zip([b, a]) {
+            assert_eq!(monitor.id, arrange(vec![source])[0].id);
+            assert!(monitor.id.len() <= MAX_MONITOR_ID_BYTES);
+        }
+    }
+
+    #[test]
+    fn unnamed_outputs_get_distinct_nonempty_ids() {
+        let a = raw("  ", -10, 0, 10, 10, false);
+        let b = raw("", 0, 0, 10, 10, true);
+        let both = arrange(vec![a.clone(), b.clone()]);
+        assert_eq!(both, arrange(vec![b, a]));
+        assert_eq!(both[0].id, "X11@0,0");
+        assert_eq!(both[1].id, "X11@-10,0");
+    }
+
+    #[test]
     fn order_is_input_independent() {
         let a = vec![
             raw("B", 0, 0, 10, 10, false),
@@ -349,12 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_zero_sized_dropped_and_long_ids_clipped() {
+    fn empty_and_zero_sized_dropped_and_long_ids_stay_bounded() {
         assert!(arrange(vec![]).is_empty());
         assert!(arrange(vec![raw("A", 0, 0, 0, 10, true)]).is_empty());
         let long = "é".repeat(MAX_MONITOR_ID_BYTES); // 2 byte per huruf: harus dipotong di batas huruf
         let out = arrange(vec![raw(&long, 0, 0, 10, 10, true)]);
-        assert!(out[0].id.len() <= MAX_MONITOR_ID_BYTES && out[0].id.chars().all(|c| c == 'é'));
+        let (prefix, suffix) = out[0].id.rsplit_once('~').unwrap();
+        assert!(!prefix.is_empty() && prefix.chars().all(|c| c == 'é'));
+        assert_eq!(suffix.len(), 16);
+        assert!(out[0].id.len() <= MAX_MONITOR_ID_BYTES);
     }
 
     #[cfg(not(target_os = "linux"))]

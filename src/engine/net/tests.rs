@@ -30,6 +30,74 @@ fn backoff_doubles_up_to_max_and_resets() {
 }
 
 #[test]
+fn lan_timeout_gets_one_early_attempt_after_hello_and_keeps_normal_failure_budget() {
+    let cfg = BackoffCfg::default();
+    let mut b = Backoff::new(cfg);
+    let now = Instant::now();
+    let lived = Duration::from_secs(6);
+    b.after_session(now, lived, true);
+    let retry = now + Duration::from_millis(750);
+    assert!(!b.due(now));
+    assert_eq!(b.next_at(), Some(retry));
+    assert_eq!(b.on_failure(retry), retry + cfg.min);
+    assert_eq!(b.on_failure(retry), retry + cfg.min * 2);
+    b.reset();
+    b.after_session(now, lived, false);
+    assert_eq!(b.next_at(), Some(now + cfg.min));
+    b.after_session(now, Duration::from_millis(60), true);
+    assert_eq!(b.next_at(), Some(now + cfg.min * 2));
+    b.after_session(now, Duration::from_secs(20), false);
+    assert!(b.due(now));
+    let mut fast = Backoff::new(BackoffCfg {
+        min: Duration::from_millis(60),
+        ..cfg
+    });
+    fast.after_session(now, lived, true);
+    assert_eq!(fast.next_at(), Some(now + Duration::from_millis(60)));
+}
+
+#[test]
+fn restored_lan_retries_a_transient_failure_only_once_and_only_for_that_link() {
+    use std::io::ErrorKind as K;
+    let cfg = BackoffCfg::default();
+    let start = Instant::now();
+    let now = start + Duration::from_millis(600);
+    let mut b = Backoff::new(cfg);
+    let fail = |ip: &str, kind: K| {
+        (
+            RouteTarget::Ip(ip.parse().unwrap()),
+            dial_error_io(&kind.into()),
+        )
+    };
+    let lan = "10.2.1.3:24832";
+    let outage = [fail(lan, K::HostUnreachable)];
+    b.on_failure(start);
+    b.lan_restored(start);
+    assert!(b.due(start));
+    b.after_dial_failure(now, &outage);
+    assert_eq!(b.next_at(), Some(now + Duration::from_millis(750)));
+    b.after_dial_failure(now, &outage);
+    assert_eq!(b.next_at(), Some(now + cfg.min));
+    let mut auth = fail(lan, K::TimedOut);
+    auth.1.unknown_ca = true;
+    for errors in [
+        vec![],
+        vec![auth],
+        vec![fail(lan, K::ConnectionRefused)],
+        vec![fail("100.81.4.2:24832", K::TimedOut)],
+        vec![fail(lan, K::TimedOut), fail(lan, K::InvalidData)],
+    ] {
+        b.lan_restored(start);
+        b.after_dial_failure(now, &errors);
+        assert_eq!(b.next_at(), Some(now + cfg.min));
+    }
+    b.lan_restored(start);
+    let late = now + Duration::from_secs(5);
+    b.after_dial_failure(late, &outage);
+    assert_eq!(b.next_at(), Some(late + cfg.min));
+}
+
+#[test]
 fn backoff_does_not_overflow_after_many_failures() {
     let mut b = Backoff::new(BackoffCfg::default());
     let t0 = Instant::now();
@@ -227,6 +295,94 @@ fn bind_on_shares_one_port_and_marks_v6_only() {
 }
 
 #[test]
+fn address_changes_and_errors_belong_to_one_listener_even_on_the_same_port() {
+    let mut side = Side::new(loopback());
+    let port = side.listen().port();
+    let net = &mut side.net;
+    let first = net.listening.as_ref().unwrap().cx.stop.clone();
+    let now = Instant::now();
+    let ips = vec![format!("10.4.2.1:{port}")];
+    assert!(net.current_listener(&first));
+    assert!(!net.update_addresses(&first, ips.clone(), now));
+    assert_eq!(net.local_addresses(), ips);
+    assert!(!net.update_addresses(&first, ips.clone(), now));
+    assert!(!net.update_addresses(&first, vec![], now));
+    assert!(net.update_addresses(&first, ips.clone(), now));
+    net.set_listening(false, port).unwrap();
+    assert!(first.load(Ordering::Acquire));
+    assert!(!net.current_listener(&first));
+    assert!(net.local_addresses().is_empty());
+    net.set_listening(true, port).unwrap();
+    assert!(!net.current_listener(&first));
+    assert!(!net.update_addresses(&first, ips, now));
+    assert!(net.local_addresses().is_empty());
+}
+
+#[test]
+fn a_returning_lan_waits_for_discovery_only_before_a_fallback() {
+    let mut side = Side::new(loopback());
+    let port = side.listen().port();
+    let net = &mut side.net;
+    let token = net.listening.as_ref().unwrap().cx.stop.clone();
+    net.browse = Some(Arc::new(AtomicBool::new(false)));
+    let bluetooth = [1; 32];
+    let overlay = [2; 32];
+    let local = [3; 32];
+    let saved = [4; 32];
+    net.add_manual(bluetooth, RouteTarget::Ble("ble-1".into()));
+    net.add_manual(overlay, "100.70.1.2:24832".parse().unwrap());
+    net.add_manual(local, "127.0.0.1:24832".parse().unwrap());
+    net.add_manual(saved, "192.168.1.9:24832".parse().unwrap());
+    let now = Instant::now();
+    let addresses = vec![format!("10.4.2.1:{port}")];
+    assert!(!net.update_addresses(&token, vec![], now));
+    assert_eq!(net.lan_ready_at(bluetooth, now, None), now);
+    assert!(net.update_addresses(&token, addresses.clone(), now));
+    let until = now + Duration::from_millis(2500);
+    assert_eq!(net.lan_ready_at(bluetooth, now, None), until);
+    assert_eq!(net.lan_ready_at(overlay, now, None), until);
+    assert_eq!(net.lan_ready_at(saved, now, None), now);
+    assert_eq!(net.lan_ready_at(local, now, None), now);
+    // Staggered interface notifications must not keep extending the wait.
+    let later = now + Duration::from_secs(1);
+    assert!(net.update_addresses(&token, vec![format!("10.4.2.2:{port}")], later));
+    assert_eq!(net.lan_ready_at(bluetooth, later, None), until);
+    let trusted = [("aabbccdd".to_owned(), bluetooth)].into();
+    let change = DiscoveryChange::Upsert(found("a._t.", "10.4.2.8:24832", Some("aabbccdd")));
+    assert!(net.apply_lan_change(change, &trusted));
+    assert_eq!(net.lan_ready_at(bluetooth, later, None), later);
+    assert_eq!(net.lan_ready_at(overlay, until, None), until);
+    net.browse_lan(false).unwrap();
+    assert_eq!(net.lan_ready_at(overlay, later, None), later);
+}
+
+#[test]
+fn a_lan_wait_ends_on_link_loss_or_listener_replacement() {
+    let mut side = Side::new(loopback());
+    let port = side.listen().port();
+    let net = &mut side.net;
+    let token = net.listening.as_ref().unwrap().cx.stop.clone();
+    net.browse = Some(Arc::new(AtomicBool::new(false)));
+    let peer = [1; 32];
+    net.add_manual(peer, RouteTarget::Ble("ble-1".into()));
+    let now = Instant::now();
+    let addresses = vec![format!("10.4.2.1:{port}")];
+    // The initial list is not a network change, including on a port rebind.
+    assert!(!net.update_addresses(&token, addresses.clone(), now));
+    assert_eq!(net.lan_ready_at(peer, now, None), now);
+    for _ in 0..2 {
+        assert!(!net.update_addresses(&token, vec![], now));
+        assert_eq!(net.lan_ready_at(peer, now, None), now);
+        assert!(net.update_addresses(&token, addresses.clone(), now));
+        assert!(net.lan_ready_at(peer, now, None) > now);
+    }
+    net.set_listening(false, port).unwrap();
+    net.set_listening(true, port).unwrap();
+    assert!(!net.update_addresses(&token, addresses, now));
+    assert_eq!(net.lan_ready_at(peer, now, None), now);
+}
+
+#[test]
 fn failed_rebind_keeps_old_listener_and_drop_releases_the_port() {
     let mut side = Side::new(loopback());
     let old = side.listen();
@@ -382,7 +538,7 @@ fn control_dial_returns_first_message_and_remote() {
     b.trusts(&a);
     let addr = a.listen();
     b.net.restore_addresses(a.device(), &[addr.to_string()]);
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     let Some(NetEvent::Incoming { mut conn, peer, .. }) = next_net(&a.rx, WAIT) else {
         panic!("harus Incoming");
     };
@@ -399,7 +555,7 @@ fn control_dial_returns_first_message_and_remote() {
             assert_eq!(peer, a.device());
             assert_eq!(target, RouteTarget::Ip(addr));
             assert_eq!(remote, Some(addr));
-            assert_eq!(first, Message::Ping { n: 7 });
+            assert_eq!(*first, Message::Ping { n: 7 });
         }
         _ => panic!("harus Dialed"),
     }
@@ -412,9 +568,9 @@ fn rejected_certificate_surfaces_unknown_ca() {
     b.trusts(&a); // a TIDAK mempercayai b
     let addr = a.listen();
     b.net.restore_addresses(a.device(), &[addr.to_string()]);
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     match next_net(&b.rx, WAIT) {
-        Some(NetEvent::DialFailed { peer, errors }) => {
+        Some(NetEvent::DialFailed { peer, errors, .. }) => {
             assert_eq!(peer, a.device());
             assert_eq!(errors.len(), 1);
             assert!(errors[0].1.unknown_ca, "{:?}", errors[0].1);
@@ -423,7 +579,7 @@ fn rejected_certificate_surfaces_unknown_ca() {
         _ => panic!("harus DialFailed"),
     }
     // Tanpa alamat sama sekali: gagal tanpa galat per alamat.
-    b.net.dial_control([9; 32]);
+    b.net.dial_control([9; 32]).unwrap();
     match next_net(&b.rx, WAIT) {
         Some(NetEvent::DialFailed { errors, .. }) => assert!(errors.is_empty()),
         _ => panic!("harus DialFailed"),
@@ -449,9 +605,9 @@ fn plaintext_unknown_ca_before_server_auth_is_not_trusted() {
         thread::sleep(Duration::from_millis(200));
     });
     b.net.restore_addresses(a.device(), &[addr.to_string()]);
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     match next_net(&b.rx, WAIT) {
-        Some(NetEvent::DialFailed { peer, errors }) => {
+        Some(NetEvent::DialFailed { peer, errors, .. }) => {
             assert_eq!(peer, a.device());
             assert_eq!(errors.len(), 1);
             assert!(!errors[0].1.unknown_ca, "{:?}", errors[0].1);
@@ -510,7 +666,7 @@ fn reconnect_tries_rediscovered_lan_before_remembered_tailnet() {
             .net
             .routes
             .replace_source(peer, RouteSource::Lan, vec![RouteTarget::Ip(lan)]);
-        assert!(guest.net.dial_control(peer));
+        guest.net.dial_control(peer).unwrap();
         let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&host.rx, WAIT) else {
             panic!("incoming")
         };
@@ -618,7 +774,7 @@ fn reconnect_after_refusal(refresh: bool) {
         if !first && refresh {
             guest.net.apply_lan_change(advert(), &trusted);
         }
-        assert!(guest.net.dial_control(peer));
+        guest.net.dial_control(peer).unwrap();
         let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&host.rx, WAIT) else {
             panic!("incoming")
         };
@@ -636,6 +792,79 @@ fn reconnect_after_refusal(refresh: bool) {
     }
     assert_eq!(tail.accepted(), if refresh { 1 } else { 2 });
     assert_eq!(lan.accepted(), u64::from(refresh));
+}
+
+#[test]
+fn data_uses_the_current_socket_even_for_a_short_name_and_a_cached_probe() {
+    let mut side = Side::new(loopback());
+    let other = Side::new(loopback());
+    let peer = other.device();
+    side.trusts(&other);
+    let addr = "100.70.1.2:24832".parse().unwrap();
+    let dns = RouteTarget::Host {
+        host: "office".into(),
+        port: DEFAULT_PORT,
+    };
+    let mut status = ts_status(&[("office", "100.70.1.2", true)]);
+    status.peers[0].direct = Some(true);
+    side.net.apply_tailscale(status.clone());
+    side.net.add_manual(peer, dns.clone());
+    let paired_hint = |net: &Net| {
+        net.candidates(&BTreeMap::new())
+            .into_iter()
+            .find(|c| c.name == "office")
+            .unwrap()
+            .paired_hint
+    };
+    assert!(
+        !paired_hint(&side.net),
+        "the name alone cannot confirm pairing"
+    );
+    side.net.note_connected(peer, Some(&dns), Some(addr));
+    assert!(
+        paired_hint(&side.net),
+        "the active address identifies the correct candidate"
+    );
+    assert_eq!(side.net.routes.last_ok(peer), Some(&dns));
+    assert_eq!(
+        lock(&side.net.dial_targets).get(&peer),
+        Some(&RouteTarget::Ip(addr))
+    );
+    for (direct, class) in [
+        (Some(true), RouteClass::Fast),
+        (Some(false), RouteClass::Slow),
+        (None, RouteClass::Slow),
+    ] {
+        let route = side.net.socket_route(peer, Some(addr)).unwrap();
+        assert_eq!(
+            (route.kind, route.direct, route.class),
+            (RouteKind::Tailscale, direct, class)
+        );
+        status.peers[0].direct = if direct == Some(true) {
+            Some(false)
+        } else {
+            None
+        };
+        side.net.apply_tailscale(status.clone());
+    }
+    side.net.note_disconnected(peer, None);
+    assert!(side.net.socket_route(peer, Some(addr)).is_none());
+    assert!(!lock(&side.net.dial_targets).contains_key(&peer));
+    let local = "10.88.1.2:24832".parse().unwrap();
+    side.net.note_connected(peer, Some(&dns), Some(local));
+    assert!(
+        !paired_hint(&side.net),
+        "a changed DNS address must not inherit the hint"
+    );
+    let route = side.net.socket_route(peer, Some(local)).unwrap();
+    assert_eq!(
+        (route.kind, route.class),
+        (RouteKind::Lan, RouteClass::Fast)
+    );
+    assert_eq!(
+        lock(&side.net.dial_targets).get(&peer),
+        Some(&RouteTarget::Ip(local))
+    );
 }
 
 #[test]
@@ -694,7 +923,7 @@ fn lan_fails_then_dial_succeeds_via_tailnet_and_binds_the_node() {
         ],
         "hanya node online; urutan setelah manual"
     );
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     let Some(NetEvent::Incoming { mut conn, peer, .. }) = next_net(&a.rx, WAIT) else {
         panic!("harus Incoming");
     };
@@ -789,11 +1018,32 @@ fn magicdns_bound_peer_updates_tailscale_direct_and_paired_hint() {
         }],
         detail: None,
     };
-    b.net.apply_tailscale(status);
+    b.net.apply_tailscale(status.clone());
     assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Fast));
     let cands = b.net.candidates(&BTreeMap::new());
     assert_eq!(cands.len(), 1);
     assert!(cands[0].paired_hint);
+    let mut ambiguous = status.clone();
+    ambiguous.peers[0].direct = None;
+    b.net.apply_tailscale(ambiguous);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Slow));
+    b.net.apply_tailscale(status.clone());
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Fast));
+    let mut offline = status.clone();
+    offline.peers[0].online = false;
+    b.net.apply_tailscale(offline);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Slow));
+    b.net.apply_tailscale(status);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Fast));
+    let mut stopped = ts_status(&[]);
+    stopped.state = TailscaleState::Stopped;
+    b.net.apply_tailscale(stopped);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Slow));
+    assert!(ts_targets(&b.net, a.device()).is_empty());
+    assert_eq!(
+        b.net.routes.attempt_order(a.device()),
+        [(magic, RouteSource::Manual)]
+    );
 }
 
 #[test]
@@ -804,7 +1054,7 @@ fn reject_incoming_delivers_bye_as_first_message() {
     b.trusts(&a);
     let addr = a.listen();
     b.net.restore_addresses(a.device(), &[addr.to_string()]);
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     let Some(NetEvent::Incoming { conn, .. }) = next_net(&a.rx, WAIT) else {
         panic!("harus Incoming");
     };
@@ -812,7 +1062,7 @@ fn reject_incoming_delivers_bye_as_first_message() {
     match next_net(&b.rx, WAIT) {
         Some(NetEvent::Dialed { first, .. }) => {
             assert_eq!(
-                first,
+                *first,
                 Message::Bye {
                     why: ByeReason::Duplicate
                 }
@@ -830,7 +1080,7 @@ fn data_dialer_picks_route_at_open_and_binds_to_the_control_session() {
     b.trusts(&a);
     let addr = a.listen();
     b.net.restore_addresses(a.device(), &[addr.to_string()]);
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&a.rx, WAIT) else {
         panic!("harus Incoming");
     };
@@ -1017,6 +1267,89 @@ fn lan_changes_skip_own_advert_and_unify_addresses_per_device() {
 }
 
 #[test]
+fn replacement_lan_search_ignores_a_late_stop_from_an_old_subscription() {
+    let mut side = Side::new(loopback());
+    let old = Arc::new(AtomicBool::new(false));
+    let new = Arc::new(AtomicBool::new(false));
+    side.net.browse = Some(new.clone());
+    assert!(!side.net.current_lan(&old));
+    assert!(!side.net.lan_stopped(&old));
+    assert!(side.net.current_lan(&new));
+    assert!(!side.net.discovery_view().lan_interrupted);
+    assert!(side.net.lan_stopped(&new));
+    assert!(!side.net.current_lan(&new));
+    assert!(side.net.discovery_view().lan_interrupted);
+    side.net.browse_lan(false).unwrap();
+    assert!(!side.net.discovery_view().lan_interrupted);
+}
+
+#[test]
+fn repeated_tailscale_checks_share_one_worker_and_publish_each_completed_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tuning = loopback();
+    tuning.tailscale_cli = Some(dir.path().join("absent"));
+    let mut side = Side::new(tuning);
+    for revision in 1..=2 {
+        for _ in 0..20 {
+            side.net.probe_tailscale().unwrap();
+        }
+        assert!(side.net.discovery_view().tailscale_checking);
+        let Some(NetEvent::Tailscale(status)) = next_net(&side.rx, WAIT) else {
+            panic!("expected Tailscale result");
+        };
+        side.net.apply_tailscale(status);
+        let view = side.net.discovery_view();
+        assert!(!view.tailscale_checking);
+        assert_eq!(view.tailscale_revision, revision);
+        assert!(next_net(&side.rx, Duration::from_millis(50)).is_none());
+    }
+}
+
+#[test]
+fn withdrawn_lan_addresses_leave_manual_and_other_services_intact() {
+    let mut side = Side::new(loopback());
+    side.net.browse = Some(Arc::new(AtomicBool::new(false)));
+    let peer = [4; 32];
+    let trusted = [("aabbccdd".to_owned(), peer)].into();
+    let service = |name, address| DiscoveryChange::Upsert(found(name, address, Some("aabbccdd")));
+    let ip = |addr: &str| RouteTarget::Ip(addr.parse().unwrap());
+    let manual = ip("192.168.1.4:24832");
+    let keep = ip("192.168.1.7:24832");
+    side.net.add_manual(peer, manual.clone());
+    assert!(side
+        .net
+        .apply_lan_change(service("a", "192.168.1.4:24832"), &trusted));
+    assert!(side
+        .net
+        .apply_lan_change(service("b", "192.168.1.7:24832"), &trusted));
+    assert!(side
+        .net
+        .apply_lan_change(service("c", "192.168.1.8:24832"), &trusted));
+    assert!(side
+        .net
+        .apply_lan_change(DiscoveryChange::Removed("a".into()), &trusted));
+    assert!(side
+        .net
+        .apply_lan_change(DiscoveryChange::Removed("c".into()), &trusted));
+    assert_eq!(
+        side.net.routes.attempt_order(peer),
+        [
+            (keep, RouteSource::Lan),
+            (manual.clone(), RouteSource::Manual)
+        ]
+    );
+    // The service name now belongs to a different device.
+    assert!(side.net.apply_lan_change(
+        DiscoveryChange::Upsert(found("b", "192.168.1.9:24832", Some("00001111"))),
+        &trusted
+    ));
+    assert_eq!(
+        side.net.routes.attempt_order(peer),
+        [(manual, RouteSource::Manual)]
+    );
+}
+
+#[test]
 fn ninth_manual_address_is_refused_without_evicting() {
     let mut s = Side::new(loopback());
     let peer = [3; 32];
@@ -1128,7 +1461,7 @@ fn dial_control_tries_ip_before_a_remembered_ble_route() {
         ble,
         "prasyarat: last_ok BLE di depan"
     );
-    b.net.dial_control(a.device());
+    b.net.dial_control(a.device()).unwrap();
     let mut conn = loop {
         match next_net(&a.rx, WAIT) {
             Some(NetEvent::Incoming { conn, .. }) => break conn,
@@ -1419,6 +1752,7 @@ struct Log {
     codes: Vec<String>,
     /// (attempt, initiator) tiap prompt, untuk keputusan yang ditunda.
     prompts: Vec<(u64, bool)>,
+    reviews: Vec<(u64, Option<PairingRequest>)>,
     paired: Vec<PairedPeer>,
     results: Vec<(bool, Option<String>)>,
     closed: Vec<CloseReason>,
@@ -1452,7 +1786,7 @@ fn absorb(flow: &mut PairingFlow, outs: Vec<PairingOut>, decide: Option<bool>, l
                 }
             }
             PairingOut::Paired(p) => log.paired.push(p),
-            PairingOut::Review { .. } => {}
+            PairingOut::Review { attempt, request } => log.reviews.push((attempt, request)),
             PairingOut::Result { ok, why, .. } => log.results.push((ok, why)),
             PairingOut::WindowClosed(reason) => log.closed.push(reason),
             PairingOut::Dirty => {}
@@ -1667,6 +2001,39 @@ fn pairing_to_a_closed_window_reports_target_window_closed() {
 }
 
 #[test]
+fn pairing_dial_delayed_after_a_closed_window_keeps_the_reason() {
+    let mut p = Pair::start_with(loopback(), false);
+    let Some(NetEvent::Pair(event)) = next_net(&p.b.rx, WAIT) else {
+        panic!("missing outgoing pairing");
+    };
+    // Let the rejecting server finish its 250 ms drain. The initiator
+    // must see the queued refusal even if its first send would reset TCP.
+    thread::sleep(Duration::from_millis(450));
+    let outs = p.fb.on_net(event, Instant::now());
+    absorb(&mut p.fb, outs, Some(true), &mut p.lb);
+    p.run(None, Some(true), |p| !p.lb.results.is_empty());
+    assert_eq!(
+        p.lb.results,
+        [(false, Some("target_window_closed".to_owned()))]
+    );
+    assert!(p.lb.codes.is_empty() && p.lb.paired.is_empty());
+    assert!(p.la.results.is_empty());
+    p.fb.expect_outbound(2, Instant::now()).unwrap();
+}
+
+#[test]
+fn pairing_dial_disconnected_without_a_refusal_is_not_a_closed_window() {
+    let mut p = Pair::start(loopback());
+    let Some(NetEvent::Pair(PairNetEvent::Inbound { link, .. })) = next_net(&p.a.rx, WAIT) else {
+        panic!("missing incoming pairing");
+    };
+    link.close();
+    p.run(None, Some(true), |p| !p.lb.results.is_empty());
+    assert_eq!(p.lb.results, [(false, Some("failed".to_owned()))]);
+    assert!(p.lb.codes.is_empty() && p.lb.paired.is_empty());
+}
+
+#[test]
 fn pairing_flow_gives_up_when_nobody_decides() {
     let mut p = Pair::start(NetTuning {
         pair_dialog_timeout: Duration::from_secs(5),
@@ -1690,11 +2057,276 @@ fn pairing_flow_gives_up_when_nobody_decides() {
 }
 
 #[test]
+fn pairing_refresh_preserves_the_live_comparison_without_renewing_it() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let now = Instant::now();
+    for (flow, log) in [(&mut p.fa, &p.la), (&mut p.fb, &p.lb)] {
+        let before = flow.view(now, 42);
+        assert!(before.preferred_attempt.is_none());
+        let deadline = flow.next_deadline();
+        let mut recovered = Log::default();
+        for _ in 0..2 {
+            let events = flow.refresh_prompt(now);
+            absorb(flow, events, None, &mut recovered);
+            assert_eq!(flow.view(now, 42), before);
+            assert_eq!(flow.next_deadline(), deadline);
+        }
+        assert_eq!(recovered.prompts, log.prompts.repeat(2));
+        assert!(recovered.codes.iter().all(|code| code == &log.codes[0]));
+        assert!(recovered.reviews.is_empty());
+        assert!(recovered.results.is_empty() && recovered.paired.is_empty());
+    }
+    let closed = p.fa.close(now);
+    absorb(&mut p.fa, closed, None, &mut p.la);
+    assert!(!contains_comparison(&p.fa.refresh_prompt(now)));
+    p.run(None, None, |p| !p.lb.results.is_empty());
+    assert!(!contains_comparison(&p.fb.refresh_prompt(Instant::now())));
+}
+
+fn contains_comparison(events: &[PairingOut]) -> bool {
+    events
+        .iter()
+        .any(|item| matches!(item, PairingOut::Prompt { .. } | PairingOut::Review { .. }))
+}
+
+#[test]
+fn pairing_refresh_finds_both_crossed_comparisons_in_turn() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let addr = p.b.listen();
+    let now = Instant::now();
+    p.fb.open(now).unwrap();
+    let attempt = p.fa.next_attempt();
+    p.fa.expect_outbound(attempt, now).unwrap();
+    p.a.net
+        .start_pair_outbound(&Endpoint::Ip(addr.to_string()), attempt)
+        .unwrap();
+    p.run(None, None, |pair| {
+        pair.la.prompts.len() == 2 && pair.lb.prompts.len() == 2
+    });
+
+    let now = Instant::now();
+    let preferred = if p.a.device() < p.b.device() { 2 } else { 1 };
+    for (flow, incoming, outgoing, log) in [(&mut p.fa, 1, 2, &p.la), (&mut p.fb, 2, 1, &p.lb)] {
+        let view = flow.view(now, 100);
+        assert_eq!(view.incoming_attempt, Some(incoming));
+        assert!(view.incoming_review.is_none());
+        assert_eq!(view.outgoing_review.unwrap().attempt, outgoing);
+        let mut check = Log::default();
+        let read = flow.refresh_prompt(now);
+        absorb(flow, read, None, &mut check);
+        assert_eq!(view.preferred_attempt, Some(preferred));
+        assert_eq!(check.prompts, [(preferred, outgoing == preferred)]);
+        assert!(check.codes[0] == log.codes[preferred as usize - 1]);
+        assert_eq!(view, flow.view(now, 100));
+    }
+
+    let declined =
+        p.fa.confirm(2, false, Perms::default(), false, None, now)
+            .unwrap();
+    absorb(&mut p.fa, declined, None, &mut p.la);
+    p.run(None, None, |pair| !pair.lb.results.is_empty());
+    let now = Instant::now();
+    for (flow, log, initiator) in [(&mut p.fa, &p.la, false), (&mut p.fb, &p.lb, true)] {
+        let remaining = flow.view(now, 100);
+        assert!(remaining.awaiting_decision);
+        assert_eq!(remaining.incoming_attempt, (!initiator).then_some(1));
+        assert!(remaining.preferred_attempt.is_none());
+        let read = flow.refresh_prompt(now);
+        let mut check = Log::default();
+        absorb(flow, read, None, &mut check);
+        assert_eq!(check.prompts, [(1, initiator)]);
+        assert!(check.codes[0] == log.codes[0]);
+        assert_eq!(flow.view(now, 100), remaining);
+        assert!(check.paired.is_empty() && check.results.is_empty());
+    }
+}
+
+// Both computers dial before either receives an inbound prompt. Attempt 1
+// is outgoing and attempt 2 is incoming on *both* computers.
+fn simultaneous_pair() -> Pair {
+    let mut p = Pair::start(loopback());
+    let addr = p.b.listen();
+    let now = Instant::now();
+    p.fb.open(now).unwrap();
+    let attempt = p.fa.next_attempt();
+    assert_eq!(attempt, 1);
+    p.fa.expect_outbound(attempt, now).unwrap();
+    p.a.net
+        .start_pair_outbound(&Endpoint::Ip(addr.to_string()), attempt)
+        .unwrap();
+    p.run(None, None, |p| {
+        p.la.prompts.len() == 2 && p.lb.prompts.len() == 2
+    });
+    for log in [&p.la, &p.lb] {
+        assert!(log.prompts.contains(&(1, true)));
+        assert!(log.prompts.contains(&(2, false)));
+        assert!(log.results.is_empty() && log.paired.is_empty());
+    }
+    p
+}
+
+fn refresh_once(flow: &mut PairingFlow) -> Log {
+    let now = Instant::now();
+    let before = flow.view(now, 100);
+    let deadline = flow.next_deadline();
+    let mut check = Log::default();
+    let read = flow.refresh_prompt(now);
+    absorb(flow, read, None, &mut check);
+    assert_eq!(flow.view(now, 100), before);
+    assert_eq!(flow.next_deadline(), deadline);
+    assert_eq!(check.prompts.len(), 1);
+    assert_eq!(before.preferred_attempt, Some(check.prompts[0].0));
+    assert!(check.results.is_empty() && check.paired.is_empty());
+    check
+}
+
+#[test]
+fn pairing_refresh_simultaneous_dials_show_the_same_comparison_and_can_finish() {
+    let mut p = simultaneous_pair();
+    let a = refresh_once(&mut p.fa);
+    let b = refresh_once(&mut p.fb);
+    assert_ne!(a.prompts[0].1, b.prompts[0].1);
+    assert!(a.codes == b.codes);
+    assert!(a.reviews.is_empty() && b.reviews.is_empty());
+    let a_starts = a.prompts[0].1;
+    assert_eq!(a_starts, p.a.device() < p.b.device());
+    let (sender, log) = if a_starts {
+        (&mut p.fa, &mut p.la)
+    } else {
+        (&mut p.fb, &mut p.lb)
+    };
+    let request = Some(PairingRequest {
+        files: true,
+        ..Default::default()
+    });
+    let events = sender
+        .confirm(1, true, Perms::default(), false, request, Instant::now())
+        .unwrap();
+    absorb(sender, events, None, log);
+    p.run(None, None, |p| {
+        !p.la.reviews.is_empty() || !p.lb.reviews.is_empty()
+    });
+    let (receiver, log) = if a_starts {
+        (&mut p.fb, &mut p.lb)
+    } else {
+        (&mut p.fa, &mut p.la)
+    };
+    let review = refresh_once(receiver);
+    assert_eq!(review.prompts, [(2, false)]);
+    assert_eq!(review.reviews, [(2, request)]);
+    assert!(review.codes == a.codes);
+    assert!(log.paired.is_empty());
+    let events = receiver
+        .confirm(2, true, Perms::default(), false, None, Instant::now())
+        .unwrap();
+    absorb(receiver, events, None, log);
+    p.run(None, None, |p| {
+        !p.la.paired.is_empty() && !p.lb.paired.is_empty()
+    });
+    for log in [&p.la, &p.lb] {
+        assert_eq!(log.paired.len(), 1);
+        assert_eq!(log.results, [(true, None)]);
+    }
+    assert_eq!(p.la.paired[0].paired.fingerprint, p.b.device());
+    assert_eq!(p.lb.paired[0].paired.fingerprint, p.a.device());
+}
+
+#[test]
+fn pairing_refresh_honors_a_review_sent_before_the_crossing_was_seen() {
+    let mut p = simultaneous_pair();
+    // The other computer may already have acted on its first prompt.
+    let a_starts = p.a.device() > p.b.device();
+    let (sender, log) = if a_starts {
+        (&mut p.fa, &mut p.la)
+    } else {
+        (&mut p.fb, &mut p.lb)
+    };
+    let events = sender
+        .confirm(1, true, Perms::default(), false, None, Instant::now())
+        .unwrap();
+    absorb(sender, events, None, log);
+    p.run(None, None, |p| {
+        !p.la.reviews.is_empty() || !p.lb.reviews.is_empty()
+    });
+    let receiver = if a_starts { &mut p.fb } else { &mut p.fa };
+    let review = refresh_once(receiver);
+    assert_eq!(review.prompts, [(2, false)]);
+    assert_eq!(review.reviews, [(2, None)]);
+}
+
+#[test]
+fn pairing_refresh_cannot_redisplay_an_expired_code_before_tick() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let deadline = p.fb.next_deadline().unwrap();
+    let events = p.fb.refresh_prompt(deadline);
+    assert!(!contains_comparison(&events));
+    absorb(&mut p.fb, events, None, &mut p.lb);
+    assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
+    assert!(!contains_comparison(&p.fb.refresh_prompt(deadline)));
+    assert!(!p.fb.view(deadline, 42).awaiting_decision);
+}
+
+#[test]
+fn pairing_refresh_restores_only_the_undecided_side_with_the_original_review() {
+    for request in [
+        None,
+        Some(PairingRequest {
+            files: true,
+            ..Default::default()
+        }),
+    ] {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let now = Instant::now();
+        let outs =
+            p.fb.confirm(
+                p.lb.prompts[0].0,
+                true,
+                Perms::default(),
+                false,
+                request,
+                now,
+            )
+            .unwrap();
+        absorb(&mut p.fb, outs, None, &mut p.lb);
+        assert!(!contains_comparison(&p.fb.refresh_prompt(now)));
+        p.run(None, None, |p| !p.la.reviews.is_empty());
+        let now = Instant::now();
+        let before = p.fa.view(now, 42);
+        let restored = p.fa.refresh_prompt(now);
+        assert!(matches!(
+            restored.as_slice(),
+            [PairingOut::Prompt { .. }, PairingOut::Review { .. }]
+        ));
+        let mut log = Log::default();
+        absorb(&mut p.fa, restored, None, &mut log);
+        assert_eq!(log.prompts, p.la.prompts);
+        assert!(log.codes == p.la.codes);
+        assert_eq!(log.reviews, [(p.la.prompts[0].0, request)]);
+        assert_eq!(p.fa.view(now, 42), before);
+        let outs =
+            p.fa.confirm(p.la.prompts[0].0, false, Perms::default(), false, None, now)
+                .unwrap();
+        absorb(&mut p.fa, outs, None, &mut p.la);
+        assert!(!contains_comparison(&p.fa.refresh_prompt(now)));
+        assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+    }
+}
+
+#[test]
 fn pairing_click_at_deadline_cannot_restart_the_dialog_before_tick() {
     let mut p = Pair::start(loopback());
     p.run(None, None, prompts_shown);
     let deadline = p.fb.next_deadline().unwrap();
     let attempt = p.lb.prompts[0].0;
+    let view = p.fb.view(deadline - Duration::from_secs(3), 42);
+    let review = view.outgoing_review.unwrap();
+    assert_eq!(review.attempt, attempt);
+    assert_eq!(review.until, 3042);
+    assert!(view.incoming_review.is_none());
     let result =
         p.fb.confirm(
             attempt,
@@ -1724,6 +2356,10 @@ fn pairing_v2_closes_admission_before_expiring_the_active_dialog() {
     assert!(!p.a.gate.is_open());
     assert!(p.fa.has_inbound());
     assert!(p.fa.view(now, 42).awaiting_decision);
+    assert!(
+        p.fa.view(now, 42).incoming_review.is_none(),
+        "no countdown before the request arrives"
+    );
     assert!(p.la.results.is_empty());
     assert!(p.fa.open(now).is_err(), "cannot replace a pending code");
     let deadline = p.fa.next_deadline().unwrap();

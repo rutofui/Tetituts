@@ -84,7 +84,7 @@ test("settings groups and field descriptions stay associated with the right cont
   const byId = id => q(m, `[id="${id}"]`);
   for (const [key, title] of [
     ["name", "This computer"], ["controller", "Mouse and keyboard"],
-    ["receive_dir", "Incoming files"], ["exp_ble", "Experimental features"],
+    ["receive_dir", "Incoming files"], ["exp_ble", "Device integrations"],
   ]) {
     const group = field(m, key).closest("section");
     const heading = byId(group.getAttribute("aria-labelledby"));
@@ -98,7 +98,11 @@ test("settings groups and field descriptions stay associated with the right cont
     if (key === "auto_accept_files") assert.ok(descriptions.includes(q(m, '[data-role="accept-warning"]')));
   }
   for (const [key, error] of [["name", "name"], ["port", "port"], ["chord_key", "chord"]]) {
-    assert.equal(byId(field(m, key).getAttribute("aria-errormessage")), q(m, `[data-error="${error}"]`));
+    const message = byId(field(m, key).getAttribute("aria-errormessage"));
+    assert.equal(message, q(m, `[data-error="${error}"]`));
+    assert.equal(message.getAttribute("aria-live"), "assertive");
+    assert.equal(message.getAttribute("aria-atomic"), "true");
+    assert.equal(message.hasAttribute("role"), false, "keep the text node readable over AT-SPI");
   }
 });
 
@@ -125,12 +129,23 @@ test("pointer help is expandable and shortcut keycaps follow edits, validation a
   assert.ok(field(m, "shared_pointer").classList.contains("ui-switch"));
   assert.ok(!field(m, "chord_ctrl").classList.contains("ui-switch"));
   const shortcut = field(m, "chord_key").closest("details");
+  let focusReturns = 0;
+  shortcut.querySelector("summary").focus = () => focusReturns++;
+  shortcut.open = true;
+  for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+    shortcut.dispatch("keydown", { key: "Escape", ...event, stopPropagation() { assert.fail("Intercepted Escape"); } });
+    assert.equal(shortcut.open, true);
+  }
+  assert.equal(focusReturns, 0);
+  shortcut.dispatch("keydown", { key: "Escape", stopPropagation() {} });
+  assert.equal(shortcut.open, false);
+  assert.equal(focusReturns, 1);
   const keys = () => shortcut.querySelectorAll("kbd").map(k => k.textContent);
   assert.deepEqual(keys(), ["Ctrl", "Alt", "Shift", "Esc"]);
   edit(m, "chord_key", "KeyX");
   edit(m, "chord_meta", true);
   assert.deepEqual(keys(), ["Ctrl", "Alt", "Shift", "Win", "X"]);
-  assert.match(shortcut.querySelector("summary").getAttribute("aria-label"), /Shift \+ Win \+ X/);
+  assert.equal(shortcut.querySelector("summary").getAttribute("aria-label"), keys().join(" + ") + " Edit return shortcut");
   for (const mod of ["ctrl", "alt", "meta"]) edit(m, "chord_" + mod, false);
   shortcut.open = false;
   q(m, '[data-action="save"]').click();
@@ -167,11 +182,25 @@ test("Windows paths are shortened only for display and the exact selection survi
   assert.deepEqual(setCalls(m)[0].args.patch.receive_dir, { before: drive, after: unc });
 });
 
-test("only unavailable experiments collapse and a support refresh preserves the disclosure", async () => {
+test("Wayland distinguishes the focused return shortcut from outgoing capture", async t => {
+  const m = await linuxWithWayland();
+  t.after(() => m.panel.unmount());
+  const load = session => m.panel.update({ ...m.raw.state, backends: { session, wayland: true } });
+  const note = () => q(m, '[id="settings-chord-note"]');
+  load("wayland");
+  assert.ok(!note().hidden);
+  assert.match(note().textContent, /receiving input.*Tetituts window.*Take back control/);
+  assert.equal(field(m, "chord_key").getAttribute("aria-describedby")?.includes("settings-chord-note"), true);
+  load("x11");
+  assert.ok(note().hidden);
+  assert.doesNotMatch(field(m, "chord_key").getAttribute("aria-describedby") ?? "", /settings-chord-note/);
+});
+
+test("only unavailable integrations collapse and a support refresh preserves the disclosure", async () => {
   const m = await linuxWithWayland();
   assert.match(q(m, '[id="settings-startup-note"]').textContent, /Without a tray.*quits/);
   const details = field(m, "exp_drag_native").closest("details");
-  const restart = q(m, '[data-role="experimental_restart"]');
+  const restart = q(m, '[data-role="integration-restart"]');
   assert.ok(details && !details.open && !restart.hidden);
   assert.equal(field(m, "exp_ble").closest("details"), null);
   assert.equal(field(m, "exp_wayland").closest("details"), null);
@@ -289,6 +318,77 @@ test("Local builds show the installed version and why updates are disabled toget
   assert.ok(q(m, '[data-action="app-update"]').hidden);
   assert.ok(q(m, '[id="settings-auto-update"]').parent.hidden);
   assert.equal(q(m, '[data-role="app-update-status"]').textContent, "");
+});
+
+test("manual updates open only the official page on request, without checking or installing", async t => {
+  const page = "https://github.com/rutofui/Tetituts/releases/latest";
+  let fail;
+  const requests = [];
+  const m = await open({ ctx: { os: "linux", ipc: { async invoke(cmd, args) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "1.0.0", enabled: false, reason: "Manual updates only.", download_page: page };
+    if (cmd.startsWith("app_")) requests.push([cmd, args]);
+    if (cmd === "app_open_downloads" && requests.length === 1) {
+      return new Promise((_, reject) => { fail = reject; });
+    }
+  } } } });
+  t.after(() => m.panel.unmount());
+  const button = q(m, '[data-action="app-update"]');
+  const status = q(m, '[data-role="app-update-status"]');
+  assert.deepEqual(requests, []);
+  assert.ok(!button.hidden);
+  assert.equal(button.textContent, "Open GitHub Releases");
+  assert.ok(q(m, '[id="settings-auto-update"]').parent.hidden);
+  button.click();
+  button.click();
+  await tick();
+  assert.deepEqual(requests, [["app_open_downloads", undefined]]);
+  assert.equal(button.getAttribute("aria-busy"), "true");
+  fail(new Error("No default browser"));
+  await tick();
+  assert.ok(status.textContent.includes(page));
+  assert.ok(!button.hasAttribute("aria-busy"));
+  button.click();
+  await tick();
+  assert.deepEqual(requests, Array(2).fill(["app_open_downloads", undefined]));
+  assert.match(status.textContent, /browser/i);
+  assert.ok(!status.textContent.includes(page));
+  assert.equal(button.textContent, "Open GitHub Releases");
+});
+
+test("automatic installation on launch only reads and changes the active profile", async () => {
+  const data = new Map([["tetituts.autoUpdate.default", "true"]]);
+  for (const os of ["linux", "windows"]) {
+    const doc = createDocument(["settings"]);
+    const keys = [], calls = [];
+    doc.defaultView = { localStorage: {
+      getItem(key) { keys.push(key); return data.get(key) ?? null; },
+      setItem(key, value) { data.set(key, value); },
+    } };
+    const root = doc.querySelector('[data-panel="settings"]');
+    const profile = "office-" + os;
+    const panel = mod.mount(root, { os, ipc: { async invoke(cmd) {
+      calls.push(cmd);
+      if (cmd === "settings_get") return rawSettings();
+      if (cmd === "app_update_info") return { profile, version: "1", enabled: true };
+      if (cmd === "app_update_check") return "2";
+    } } });
+    try {
+      await tick();
+      const toggle = root.querySelector('[id="settings-auto-update"]');
+      assert.deepEqual(keys, ["tetituts.autoUpdate." + profile]);
+      assert.ok(calls.includes("app_update_check"));
+      assert.ok(!calls.includes("app_update_install"));
+      assert.equal(toggle.checked, false);
+      toggle.checked = true;
+      toggle.dispatch("change");
+      assert.equal(data.get("tetituts.autoUpdate." + profile), "true");
+      toggle.checked = false;
+      toggle.dispatch("change");
+      assert.equal(data.get("tetituts.autoUpdate.default"), "true");
+      assert.equal(data.get("tetituts.autoUpdate." + profile), "false");
+    } finally { panel.unmount(); }
+  }
 });
 
 test("macOS checks on launch even with a legacy auto-install preference", async () => {
@@ -420,6 +520,16 @@ test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async (
   assert.deepEqual(m.notes, []);
 });
 
+test("Device names reject hidden direction changes while preserving international text", () => {
+  const valid = { port: 24832, chord: { ctrl: true, alt: false, shift: true, meta: false, key: "F7" } };
+  for (const name of ["Ruang 👩‍💻", "غرفة ٢", "室".repeat(21)]) {
+    assert.equal(validateSettings({ ...valid, name }).ok, true);
+  }
+  for (const c of ["\u0000", "\n", "\u061c", "\u2028", "\u202e", "\u2066", "\u200b"]) {
+    assert.match(validateSettings({ ...valid, name: `Mac${c}B` }).errors.name, /Remove/);
+  }
+});
+
 test("fungsi murni validateSettings dan chordValid", () => {
   const ok = { name: "a", port: 1, chord: { ctrl: true, alt: false, shift: false, meta: false, key: "F24" } };
   assert.equal(validateSettings(ok).ok, true);
@@ -484,12 +594,14 @@ test("label status dukungan mengikuti state.support", async () => {
   const m = await open();
   const lbl = (k) => q(m, `[data-support="${k}"]`).textContent;
   // fixture app_state: hanya dua sel -> tidak ada sel cocok = belum terverifikasi
-  assert.equal(lbl("controller"), "Experimental");
-  assert.equal(lbl("ble"), "Experimental");
+  assert.equal(lbl("controller"), "Unverified on physical devices");
+  assert.equal(lbl("ble"), "Unverified on physical devices");
   const badge = q(m, '[data-support="ble"]');
-  assert.equal(badge.getAttribute("tabindex"), "0");
-  assert.match(badge.getAttribute("aria-label"), /Unverified on physical devices/);
-  assert.match(badge.getAttribute("data-tooltip"), /Unverified on physical devices/);
+  assert.ok(badge.hidden);
+  assert.equal(badge.getAttribute("tabindex"), null);
+  const checks = q(m, '[data-role="hardware-checks"]');
+  assert.ok(!checks.hidden);
+  assert.match(checks.querySelector("p").textContent, /Unverified on physical devices.*Bluetooth/);
   const cell = (feature, status, extra = {}) => ({ os: "macos", role: "both", feature, route: "lan", status, ...extra });
   m.panel.update({
     ...m.raw.state,
@@ -501,7 +613,7 @@ test("label status dukungan mengikuti state.support", async () => {
       { os: "linux_wayland", role: "both", feature: "file_transfer", route: "lan", status: "passed" },
     ],
   });
-  assert.equal(lbl("controller"), "Experimental");
+  assert.equal(lbl("controller"), "Unverified on physical devices");
   assert.equal(lbl("auto_accept_files"), "No verified build for this operating system");
   assert.equal(lbl("drag_native"), "Unavailable on this operating system");
   assert.equal(lbl("ble"), ""); // satu-satunya sel route ble lulus
@@ -604,9 +716,10 @@ test("pointer bersama: mati bila bidang tak ada, berlabel dan berketerangan, ter
   assert.equal(q(m, 'label[for="settings-shared_pointer"]').textContent, "Share one pointer across devices");
   const note = q(m, '[data-role="shared-pointer-note"]');
   const badge = q(m, '[data-support="shared_pointer"]');
-  assert.equal(badge.textContent, "Experimental");
-  assert.equal(badge.getAttribute("aria-label"), "Experimental. Unverified on physical devices.");
-  assert.equal(badge.getAttribute("tabindex"), "0");
+  assert.equal(badge.textContent, "Unverified on physical devices");
+  assert.ok(badge.hidden);
+  assert.equal(badge.getAttribute("tabindex"), null);
+  assert.match(q(m, '[data-role="hardware-checks"]').querySelector("p").textContent, /Share one pointer/);
   assert.equal(cb.getAttribute("aria-describedby"), [badge.getAttribute("id"), note.getAttribute("id")].join(" "));
   assert.match(note.textContent, /^Only one cursor stays visible/);
   assert.match(note.textContent, /every device, pair every device with every other, and allow control in both directions\./);
@@ -628,7 +741,7 @@ test("pointer bersama di Linux: sakelar nonaktif dengan keterangan, kecuali suda
   const cb = field(m, "shared_pointer");
   assert.ok(cb.hasAttribute("disabled"));
   const note = q(m, '[data-role="shared-pointer-note"]');
-  assert.equal(note.textContent, "Not supported on Linux yet.");
+  assert.match(note.textContent, /Use Mouse & keyboard on Linux/);
   assert.equal(cb.getAttribute("aria-describedby"), note.getAttribute("id"));
   // Sudah menyala (berkas setelan dari OS lain): tetap bisa dimatikan.
   m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), shared_pointer: true } });
@@ -712,11 +825,11 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
   assert.equal(field(m, "name").value, "Sedang Mengetik");
 });
 
-// ---- WS-40/S3: sakelar eksperimental + keterangan mulai ulang
+// Device integrations and restart requirements
 test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
   const m = await linuxWithWayland();
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
-  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /restart the app/);
+  assert.match(q(m, '[data-role="integration-restart"]').textContent, /restart the app/);
   edit(m, "exp_wayland", true);
   edit(m, "exp_ble", false);
   q(m, '[data-action="save"]').click();
@@ -735,7 +848,7 @@ test("a Bluetooth-only build keeps file transfers available in a Wayland session
   assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
   assert.ok(!field(m, "exp_ble").hasAttribute("disabled"));
   assert.ok(!field(m, "exp_drag_native").hasAttribute("disabled"));
-  assert.equal(q(m, '[data-support="ble"]').textContent, "Experimental");
+  assert.equal(q(m, '[data-support="ble"]').textContent, "Unverified on physical devices");
   assert.equal(q(m, '[data-support="controller"]').textContent, "Unavailable in this build");
 });
 
@@ -774,6 +887,13 @@ test("current desktop session controls available backends, permissions and resta
   assert.ok(!field(m, "exp_drag_native").hasAttribute("disabled"));
   assert.ok(!field(m, "exp_ble").hasAttribute("disabled"));
   const restart = q(m, '[data-action="restart-backends"]');
+  assert.ok(restart.hidden);
+  const link = q(m, '[data-action="open-bluetooth"]');
+  assert.ok(!link.hidden);
+  assert.match(q(m, '[data-role="ble-hint"]').textContent, /Find devices/);
+  s.backends.session = "wayland";
+  s.settings.experimental.wayland = true;
+  m.panel.update(s);
   assert.equal(restart.hidden, false);
   edit(m, "exp_drag_native", true);
   assert.ok(restart.disabled);
@@ -787,14 +907,15 @@ test("current desktop session controls available backends, permissions and resta
     radio: { advertising: "unsupported" }, caps: ["control_target", "clip_text"] };
   s.settings.experimental.wayland = true;
   m.panel.update(s);
-  assert.equal(restart.hidden, true);
+  assert.ok(!restart.hidden, "the controller can retry a denied InputCapture request");
+  assert.match(q(m, '[data-role="wayland-hint"]').textContent, /InputCapture/);
   assert.ok(!field(m, "exp_wayland").hasAttribute("disabled"));
   assert.match(q(m, '[data-role="wayland-hint"]').textContent, /capture unavailable, remote input ready, text clipboard available/);
   assert.match(q(m, '[data-role="ble-hint"]').textContent, /searching from this computer/);
   s.backends.caps = ["control_source"];
   m.panel.update(s);
   assert.ok(!restart.hidden && !restart.disabled);
-  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /request access again/);
+  assert.match(q(m, '[data-role="integration-restart"]').textContent, /request access again/);
   assert.equal(m.ipc.calls().filter(c => c.cmd === "app_relaunch").length, 1);
   s.backends.caps.push("control_target", "clip_text");
   m.panel.update(s);
@@ -824,7 +945,7 @@ test("U-1: tidak-ada-di-build hanya memengaruhi label rute ble", async () => {
   const label = (k) => q(m, `[data-support="${k}"]`).textContent;
   const cap = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
   m.panel.update({ ...m.raw.state, support: [cap("lan", "pending-validation"), cap("ble", "not-in-build")] });
-  assert.equal(label("controller"), "Experimental");
+  assert.equal(label("controller"), "Unverified on physical devices");
   assert.equal(label("ble"), "Unavailable in this build");
 });
 
@@ -851,6 +972,24 @@ test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Unavailable in th
   }
 });
 
+test("a late Enter from the input method cannot save or delay the next edit", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const name = field(m, "name");
+  name.dispatch("compositionstart", { timeStamp: 10 });
+  edit(m, "name", "서울");
+  name.dispatch("keydown", { key: "Enter", timeStamp: 22 });
+  name.dispatch("compositionend", { timeStamp: 40, data: "울" });
+  name.dispatch("keydown", { key: "Enter", timeStamp: 39 });
+  name.dispatch("keydown", { key: "Enter", timeStamp: 40 });
+  await tick();
+  assert.equal(setCalls(m).length, 0);
+  // A new key can arrive immediately, even when the WebView lost keyup.
+  name.dispatch("keydown", { key: "Enter", timeStamp: 41 });
+  await tick();
+  assert.deepEqual(setCalls(m).map(c => c.args.patch.name.after), ["서울"]);
+});
+
 test("Clean settings, IME confirmation and repeated Enter never save an edit", async t => {
   const m = await open();
   t.after(() => m.panel.unmount());
@@ -862,7 +1001,7 @@ test("Clean settings, IME confirmation and repeated Enter never save an edit", a
   edit(m, "name", "New device");
   assert.ok(!save.hasAttribute("aria-disabled"));
   for (const k of ["port", "name"]) {
-    for (const event of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+    for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
       field(m, k).dispatch("keydown", { key: "Enter", ...event, preventDefault() { assert.fail("IME or repeat was intercepted"); } });
     }
   }
@@ -1204,7 +1343,7 @@ test("saved revision, bind failure and retry preserve unsaved edits in both noti
     const m = await open({ctx: {os: "macos", ipc: { async invoke(cmd, args) {
       if (cmd === "settings_get") return rawSettings();
       if (cmd === "settings_set") return new Promise(resolve => { reply = resolve; });
-      if (cmd === "set_listening") { assert.deepEqual(args, {on: true}); retried++; }
+      if (cmd === "retry_listening") { assert.deepEqual(args, { target: { port: 25101 } }); retried++; }
     }}}});
     const old = rawSettings();
     m.panel.update({...m.raw.state, settings: old, settings_rev: 2});
@@ -1281,9 +1420,9 @@ for (const action of ["app-update", "restart-backends"]) {
     } } } });
     t.after(() => m.panel.unmount());
     const s = structuredClone(m.raw.state);
-    s.backends = { session: "windows", ble: false, wayland: false, named_profile: false };
-    s.support = [{ os: "windows", route: "ble", status: "passed" }];
-    s.settings.experimental.ble = true;
+    s.backends = { session: "wayland", ble: false, wayland: false, named_profile: false };
+    s.support = [waylandCell("passed")];
+    s.settings.experimental.wayland = true;
     s.me.listening = false;
     s.settings.listening = true;
     m.panel.update(s);
@@ -1310,7 +1449,7 @@ for (const action of ["app-update", "restart-backends"]) {
     fail(Error("device in use"));
     await tick();
     enabled();
-    assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
+    assert.ok(field(m, "exp_ble").hasAttribute("disabled"));
     assert.match(action === "app-update" ? q(m, '[data-role="app-update-status"]').textContent : err(m, "form"), /device in use/);
   });
 }
@@ -1331,4 +1470,709 @@ test("return key options and login ownership follow the active desktop session",
   assert.ok(keys().includes("F24"));
   assert.equal(field(m, "autostart").disabled, false);
   m.panel.unmount();
+});
+
+test("a sign-in retry preserves drafts, blocks duplicate clicks and reports an OS refusal inline", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  let complete;
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    ...m.fake.handlers, retry_autostart: () => new Promise((resolve, reject) => { complete = { resolve, reject }; }),
+  } });
+  const retry = q(m, '[data-action="retry-autostart"]');
+  const attempts = () => m.ipc.calls().filter(c => c.cmd === "retry_autostart").length;
+  assert.ok(retry.hidden);
+  m.panel.loginIssue("Check sign-in permissions.");
+  const described = q(m, '[id="settings-login-status"]');
+  assert.equal(retry.getAttribute("aria-describedby"), described.getAttribute("id"));
+  assert.equal(described.getAttribute("aria-live"), "polite");
+  assert.equal(described.textContent, "Check sign-in permissions.");
+  assert.equal(retry.hidden, false);
+  edit(m, "name", "Studio computer");
+  edit(m, "autostart", true);
+  retry.click();
+  assert.equal(attempts(), 0);
+  assert.ok(retry.disabled);
+  edit(m, "autostart", false);
+  retry.click();
+  retry.click();
+  assert.equal(attempts(), 1);
+  assert.equal(retry.getAttribute("aria-busy"), "true");
+  complete.reject({ message: "Permission denied." });
+  await tick();
+  assert.equal(q(m, '[id="settings-login-status"]').textContent, "Permission denied.");
+  assert.ok(!retry.hidden && !retry.disabled);
+  retry.click();
+  assert.equal(attempts(), 2);
+  complete.resolve();
+  await tick();
+  assert.ok(retry.hidden);
+  assert.ok(!retry.hasAttribute("aria-busy"));
+  assert.equal(field(m, "name").value, "Studio computer");
+  assert.equal(setCalls(m).length, 0);
+});
+
+test("retrying input capture is explicit and preserves unsaved settings", async () => {
+  let done;
+  const m = await open();
+  m.ipc.useFake({ state: m.raw.state, handlers: { ...m.fake.handlers, retry_capture: () => new Promise(r => { done = r; }) } });
+  const update = (capture, blocked = false) => m.panel.update({ ...m.raw.state, capture, session_blocked: blocked });
+  const retry = q(m, '[data-action="retry-capture"]');
+  const attempts = () => m.ipc.calls().filter(c => c.cmd === "retry_capture").length;
+  edit(m, "name", "Studio computer");
+  update("permission_denied", true);
+  retry.click();
+  assert.equal(attempts(), 0);
+  update("failed");
+  assert.equal(retry.hidden, false);
+  retry.click(); retry.click();
+  assert.equal(attempts(), 1);
+  assert.equal(retry.getAttribute("aria-busy"), "true");
+  update("starting");
+  done();
+  await tick();
+  retry.click();
+  assert.equal(attempts(), 1);
+  update("running");
+  assert.ok(retry.closest("[hidden]"));
+  assert.equal(field(m, "name").value, "Studio computer");
+  assert.equal(setCalls(m).length, 0);
+  m.panel.unmount();
+});
+
+test("the first live desktop session overrides a stale WebView OS in pointer settings", async t => {
+  const m = await open({ctx: {os: "windows"}});
+  t.after(() => m.panel.unmount());
+  const cb = field(m, "shared_pointer");
+  assert.equal(cb.disabled, false);
+  m.panel.update({ ...m.raw.state, backends: { session: "wayland" } });
+  assert.ok(cb.disabled);
+  assert.match(q(m, '[data-role="shared-pointer-note"]').textContent, /on Linux/);
+  m.panel.update({ ...m.raw.state, backends: { session: "windows" } });
+  assert.equal(cb.disabled, false);
+});
+
+test("Wayland integration reports live capture before static capabilities and links to recovery", async t => {
+  const shown = [];
+  const m = await open({ ctx: { os: "linux", show: (...args) => shown.push(args) } });
+  t.after(() => m.panel.unmount());
+  const state = structuredClone(m.raw.state);
+  state.backends = { session: "wayland", wayland: true, caps: ["control_source", "control_target", "clip_text"] };
+  state.support = [waylandCell("pending-validation")];
+  state.settings.experimental.wayland = true;
+  state.settings.controller = true;
+  const update = (capture, session_blocked = false) =>
+    m.panel.update({ ...state, capture, remote_input: "ready", session_blocked });
+  const hint = q(m, '[data-role="wayland-hint"]');
+  update("starting");
+  assert.match(hint.textContent, /waiting for input capture/i);
+  assert.doesNotMatch(hint.textContent, /capture available/i);
+  edit(m, "name", "Editing the workstation");
+  update("permission_denied");
+  const showInput = q(m, '[data-action="open-capture"]');
+  assert.match(hint.textContent, /capture needs permission/i);
+  assert.ok(!showInput.hidden && !showInput.disabled);
+  showInput.click();
+  assert.deepEqual(shown, [["settings", { capture: true }]]);
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "retry_capture"));
+  update("failed");
+  assert.match(hint.textContent, /capture stopped.*remote input ready/i);
+  update("failed", true);
+  assert.match(hint.textContent, /paused.*unlocked desktop/i);
+  assert.doesNotMatch(hint.textContent, /input ready|capture available/i);
+  showInput.click();
+  assert.equal(shown.length, 1);
+  update("running");
+  assert.ok(showInput.hidden);
+  assert.match(hint.textContent, /capture ready.*remote input ready/i);
+  assert.equal(field(m, "name").value, "Editing the workstation");
+  assert.equal(setCalls(m).length, 0);
+});
+
+test("Wayland remote input access can be requested again without restarting or losing a draft", async () => {
+  const m = await linuxWithWayland();
+  const state = structuredClone(m.raw.state);
+  state.backends = { session: "wayland", wayland: true, caps: ["control_source"] };
+  state.support = [waylandCell("pending-validation")];
+  state.settings.experimental.wayland = true;
+  const retry = q(m, '[data-action="retry-remote-input"]');
+  const restart = q(m, '[data-action="restart-backends"]');
+  const hint = q(m, '[data-role="wayland-hint"]');
+  const update = (remote_input, session_blocked = false) => m.panel.update({ ...state, remote_input, session_blocked });
+  let reject;
+  const attempts = () => m.ipc.calls().filter(c => c.cmd === "retry_remote_input").length;
+  m.ipc.useFake({ state, handlers: { ...m.fake.handlers, retry_remote_input: () => new Promise((_, r) => { reject = r; }) } });
+  update("permission_denied", true);
+  assert.ok(!retry.hidden && retry.disabled && restart.hidden);
+  assert.match(hint.textContent, /active, unlocked desktop/);
+  retry.click();
+  assert.equal(attempts(), 0);
+  edit(m, "name", "Studio");
+  update("permission_denied");
+  assert.match(hint.textContent, /access denied/);
+  retry.click(); retry.click();
+  assert.equal(attempts(), 1);
+  reject(Error("Desktop portal unavailable"));
+  await tick();
+  assert.match(hint.textContent, /portal unavailable/);
+  assert.ok(!retry.disabled);
+  m.doc.activeElement = retry;
+  field(m, "exp_wayland").focus = () => { m.doc.activeElement = field(m, "exp_wayland"); };
+  update("starting");
+  assert.ok(retry.hidden && restart.hidden);
+  assert.match(hint.textContent, /permission prompt/);
+  assert.equal(m.root.ownerDocument.activeElement, field(m, "exp_wayland"));
+  for (const phase of ["paused", "ready"]) {
+    update(phase);
+    assert.ok(retry.hidden);
+  }
+  update("failed");
+  assert.ok(!retry.hidden && restart.hidden);
+  assert.match(hint.textContent, /RemoteDesktop portal.*try again/i);
+  assert.doesNotMatch(hint.textContent, /denied|approve|prompt/i);
+  assert.equal(attempts(), 1);
+  update("unsupported");
+  assert.ok(retry.hidden && restart.hidden);
+  assert.match(hint.textContent, /remote input unavailable/);
+  assert.match(hint.textContent, /RemoteDesktop.*EIS.*X11/);
+  assert.doesNotMatch(hint.textContent, /approve|prompt/i);
+  retry.click();
+  assert.equal(attempts(), 1);
+  assert.equal(field(m, "name").value, "Studio");
+  edit(m, "exp_wayland", false);
+  assert.ok(retry.hidden);
+  m.panel.unmount();
+});
+
+test("slow update information offers retry and a late result cannot trigger installation", async t => {
+  const doc = createDocument(["settings"]);
+  doc.defaultView = { localStorage: { getItem: () => "true" } };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = doc.querySelector('[data-panel="settings"]');
+  const calls = [];
+  let release;
+  const panel = mod.mount(root, { os: "windows", ipc: { async invoke(cmd) {
+    calls.push(cmd);
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") {
+      if (release) return { version: "2", enabled: true };
+      return new Promise(r => { release = r; });
+    }
+    if (cmd === "app_update_check") return "3";
+  } } });
+  t.after(() => panel.unmount());
+  const button = root.querySelector('[data-action="app-update"]');
+  t.mock.timers.tick(8100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!root.querySelector("[data-app-updates]").hidden);
+  assert.match(button.textContent, /retry/i);
+  button.click();
+  button.click();
+  await new Promise(resolve => setImmediate(resolve));
+  release({ version: "1", enabled: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector('[data-role="app-version"]').textContent, "Version 2");
+  assert.match(button.textContent, /Install version 3/);
+  assert.equal(calls.filter(c => c === "app_update_info").length, 2);
+  assert.equal(calls.filter(c => c === "app_update_check").length, 1);
+  assert.ok(!calls.includes("app_update_install"));
+});
+
+const settleSettings = () => new Promise(resolve => setImmediate(resolve));
+
+async function delayedSettings(t, initial = 4) {
+  const base = rawSettings();
+  const writes = [];
+  const checks = [];
+  const state = {
+    get: () => ({ settings: base, settings_rev: initial }),
+    refresh: () => new Promise((resolve, reject) => checks.push({ resolve, reject })),
+  };
+  const m = await open({ ctx: { os: "windows", state, ipc: { invoke(cmd, args) {
+    if (cmd === "settings_get") return Promise.resolve(base);
+    if (cmd === "settings_set") return new Promise((resolve, reject) => writes.push({ ...args, resolve, reject }));
+    return Promise.resolve(null);
+  } } } });
+  const publish = (values, settings_rev = 5) => m.panel.update({
+    ...m.raw.state, settings: { ...base, ...values }, settings_rev,
+  });
+  publish({}, initial);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => m.panel.unmount());
+  const advance = async ms => { t.mock.timers.tick(ms); await settleSettings(); };
+  return { m, base, writes, checks, publish, advance, save: q(m, '[data-action="save"]'),
+    discard: q(m, '[data-action="discard"]'), retry: () => q(m, '[data-action="check-settings"]') };
+}
+
+for (const timing of ["event", "read", "late"]) {
+  for (const result of ["reply", "error"]) {
+    test("slow settings save uses the confirmed revision and keeps later edits " + timing + " " + result, async t => {
+      const { m, writes, checks, advance, publish, save, discard, retry } = await delayedSettings(t);
+      edit(m, "name", "First");
+      save.click();
+      edit(m, "name", "Second");
+      if (timing === "event") publish({ name: "First" });
+      await advance(5100);
+      if (timing !== "event") {
+        assert.equal(checks.length, 1);
+        if (timing === "read") publish({ name: "First" });
+        checks[0].resolve();
+        await settleSettings();
+        if (timing === "late") {
+          assert.ok(!retry().hidden);
+          publish({ name: "First" });
+        }
+      } else assert.equal(checks.length, 0);
+      assert.ok(!save.hasAttribute("aria-busy"));
+      assert.ok(!discard.disabled && !discard.hidden);
+      assert.equal(field(m, "name").value, "Second");
+      assert.equal(writes.length, 1);
+      assert.match(m.panel.restartBlock(), /save or discard/i);
+      assert.match(q(m, '[data-role="saved"]').textContent, /unsaved/i);
+      save.click();
+      assert.deepEqual(writes[1].patch, { name: { before: "First", after: "Second" } });
+      if (result === "error") writes[0].reject(new Error("old result"));
+      else writes[0].resolve({ settings_rev: 5, settings: { ...rawSettings(), name: "First" } });
+      await settleSettings();
+      assert.equal(err(m, "form"), "");
+      assert.equal(save.getAttribute("aria-busy"), "true");
+      writes[1].resolve({ settings_rev: 6, settings: { ...rawSettings(), name: "Second" } });
+      await settleSettings();
+      assert.equal(field(m, "name").value, "Second");
+      assert.equal(m.panel.restartBlock(), null);
+      assert.equal(writes.length, 2);
+    });
+  }
+}
+
+test("slow settings save requires the entire submitted change and a newer revision", async t => {
+  const { m, writes, checks, advance, publish, save, discard, retry } = await delayedSettings(t);
+  edit(m, "name", "First");
+  edit(m, "port", "054321");
+  save.click();
+  publish({ name: "First", port: 54321 }, 4);
+  await advance(5100);
+  assert.equal(checks.length, 1);
+  publish({ name: "First" }, 5);
+  checks[0].resolve();
+  await settleSettings();
+  assert.ok(!retry().hidden && discard.disabled);
+  assert.match(retry().textContent, /check saved settings/i);
+  assert.match(m.panel.restartBlock(), /finish saving/i);
+  m.doc.activeElement = retry();
+  save.focus = () => { m.doc.activeElement = save; };
+  retry().click();
+  retry().click();
+  save.click();
+  assert.equal(checks.length, 2);
+  assert.equal(writes.length, 1);
+  publish({ name: "First", port: 54321, clipboard_paused: true }, 6);
+  checks[1].reject(new Error("superseded read"));
+  await settleSettings();
+  assert.ok(retry().hidden && !save.hasAttribute("aria-busy"));
+  assert.equal(m.doc.activeElement, save);
+  assert.equal(m.panel.restartBlock(), null);
+  assert.equal(field(m, "port").value, "54321");
+  assert.equal(err(m, "form"), "");
+  assert.equal(writes.length, 1);
+});
+
+test("slow settings save stays recoverable after a failed refresh and preserves an undo", async t => {
+  const { m, base, writes, checks, advance, publish, save, discard, retry } = await delayedSettings(t);
+  edit(m, "name", "First");
+  save.click();
+  edit(m, "name", base.name);
+  await advance(5100);
+  assert.equal(checks.length, 1);
+  checks[0].reject(new Error("private detail"));
+  await settleSettings();
+  assert.match(q(m, '[data-role="settings-check-status"]').textContent, /could not confirm/i);
+  assert.doesNotMatch(m.root.textContent, /private detail/);
+  assert.equal(save.getAttribute("aria-busy"), "true");
+  assert.ok(!retry().hidden);
+  assert.equal(writes.length, 1);
+  retry().click();
+  publish({ name: "First" });
+  checks[1].resolve();
+  await settleSettings();
+  assert.equal(field(m, "name").value, base.name);
+  assert.ok(!discard.disabled && !discard.hidden);
+  save.click();
+  assert.deepEqual(writes[1].patch, { name: { before: "First", after: base.name } });
+  assert.equal(checks.length, 2);
+});
+
+test("slow settings save drops the pending status on unmount without checking or writing again", async t => {
+  const { m, writes, checks, advance, publish, save } = await delayedSettings(t);
+  edit(m, "name", "First");
+  save.click();
+  m.panel.unmount();
+  await advance(6000);
+  publish({ name: "First" });
+  writes[0].reject(new Error("old result"));
+  await settleSettings();
+  assert.equal(checks.length, 0);
+  assert.equal(writes.length, 1);
+  assert.equal(m.root.children.length, 0);
+});
+
+test("a confirmed save remains complete if a newer external revision wins before the reply", async t => {
+  const { m, writes, checks, advance, publish, save } = await delayedSettings(t);
+  edit(m, "name", "First");
+  save.click();
+  publish({ name: "First" }, 5);
+  publish({ name: "Later" }, 6);
+  await advance(5100);
+  assert.equal(m.panel.restartBlock(), null);
+  assert.equal(field(m, "name").value, "Later");
+  assert.ok(!save.hasAttribute("aria-busy"));
+  assert.equal(checks.length, 0);
+  writes[0].resolve({ settings_rev: 5, settings: { ...rawSettings(), name: "First" } });
+  await settleSettings();
+  assert.equal(field(m, "name").value, "Later");
+  assert.equal(writes.length, 1);
+});
+
+for (const first of ["timeout", "failure", "missing"]) {
+  test("loading settings can be retried without losing an early edit after " + first, async t => {
+    const calls = [], initial = rawSettings();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const m = await mountPanel("settings", { ctx: { os: "macos", state: { get: () => null }, ipc: { invoke(cmd) {
+      if (cmd === "settings_get") return new Promise((resolve, reject) => calls.push({ resolve, reject }));
+      return Promise.resolve(null);
+    } } } });
+    t.after(() => m.panel.unmount());
+    const retry = () => q(m, '[data-action="check-settings"]');
+    const save = q(m, '[data-action="save"]');
+    edit(m, "name", "Studio");
+    assert.equal(save.getAttribute("aria-disabled"), "true");
+    if (first === "timeout") t.mock.timers.tick(8100);
+    else if (first === "failure") calls[0].reject(new Error("private detail"));
+    else calls[0].resolve(null);
+    await settleSettings();
+    assert.ok(retry() && !retry().hidden);
+    assert.match(retry().textContent, /reload settings/i);
+    assert.doesNotMatch(m.root.textContent, /private detail/);
+    m.doc.activeElement = retry();
+    save.focus = () => { m.doc.activeElement = save; };
+    retry().click();
+    retry().click();
+    assert.equal(calls.length, 2);
+    calls[1].resolve({ ...initial, name: "Office", port: 28008 });
+    await settleSettings();
+    assert.equal(m.doc.activeElement, save);
+    assert.equal(field(m, "name").value, "Studio");
+    assert.equal(field(m, "port").value, "28008");
+    assert.ok(!save.hasAttribute("aria-disabled"));
+    assert.ok(retry().hidden);
+    if (first === "timeout") {
+      calls[0].resolve({ ...initial, port: 25555 });
+      await settleSettings();
+      assert.equal(field(m, "port").value, "28008");
+    }
+  });
+}
+
+for (const ending of ["checked", "disabled", "changed", "recovered", "unmounted", "conflict"]) {
+  test("listener retry checks the reviewed port without enabling incoming connections " + ending, async t => {
+    let reads = 0, reject;
+    const calls = [];
+    const base = rawSettings();
+    const m = await open({ ctx: { os: "macos",
+      state: { get: () => null, async refresh() { ++reads; } },
+      ipc: { async invoke(cmd, args) {
+        if (cmd === "settings_get") return base;
+        if (cmd !== "retry_listening" && cmd !== "set_listening") return;
+        calls.push([cmd, args]);
+        return new Promise((_, no) => { reject = no; });
+      } },
+    } });
+    const publish = (port, listening = true, bound = 24832, rev = 12) => m.panel.update({
+      ...m.raw.state, settings: { ...base, port, listening }, settings_rev: rev,
+      me: { ...m.raw.state.me, port: bound, listening },
+    });
+    publish(25101);
+    const retry = q(m, '[data-action="retry-listener"]');
+    const note = q(m, '[data-role="listener"]');
+    assert.equal(retry.hidden, false);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => { if (ending !== "unmounted") m.panel.unmount(); });
+    retry.click();
+    retry.click();
+    await settleSettings();
+    assert.deepEqual(calls, [["retry_listening", { target: { port: 25101 } }]]);
+    assert.equal(retry.getAttribute("aria-disabled"), "true");
+    assert.match(note.textContent, /Retrying/);
+    if (ending === "checked") {
+      t.mock.timers.tick(5100);
+      await settleSettings();
+      assert.equal(reads, 1);
+      assert.doesNotMatch(note.textContent, /Retrying/);
+      assert.match(note.textContent, /Could not confirm/);
+      assert.notEqual(retry.getAttribute("aria-disabled"), "true");
+      retry.click();
+      await settleSettings();
+      assert.equal(calls.length, 2);
+      return;
+    }
+    if (ending === "recovered") {
+      let focused = 0;
+      m.doc.activeElement = retry;
+      field(m, "listening").focus = () => focused++;
+      publish(25101, true, 25101);
+      assert.equal(focused, 1);
+      assert.ok(retry.hidden);
+    } else if (ending === "changed") {
+      publish(25102, true, 24832, 13);
+      assert.match(note.textContent, /25102/);
+      assert.notEqual(retry.getAttribute("aria-disabled"), "true");
+    } else if (ending === "disabled") {
+      publish(25101, false, 24832, 13);
+      assert.ok(retry.hidden);
+    } else if (ending === "unmounted") {
+      m.panel.unmount();
+    }
+    reject({ code: "settings_conflict", message: "Previous retry expired." });
+    await settleSettings();
+    t.mock.timers.tick(10000);
+    await settleSettings();
+    if (ending === "conflict") {
+      assert.equal(reads, 1);
+      assert.match(note.textContent, /changed|Settings/);
+    } else {
+      assert.equal(reads, 0);
+      assert.doesNotMatch(note.textContent, /Previous retry expired/);
+    }
+    assert.equal(calls.length, 1);
+  });
+}
+
+for (const mode of ["match", "legacy", "partial", "no update", "read failed", "edit again", "old snapshot"]) {
+  test("a settings save with no starting revision can be reviewed without replay " + mode, async t => {
+    const initial = rawSettings();
+    const proposed = { ...initial, name: "Studio", port: 25102 };
+    const writes = [];
+    let reads = 0;
+    const m = await open({ ctx: { os: "windows",
+      ipc: { invoke(cmd, args) {
+        if (cmd === "settings_get") return Promise.resolve(initial);
+        if (cmd === "settings_set") return new Promise((resolve, reject) => writes.push({ ...args, resolve, reject }));
+        return Promise.resolve(null);
+      } },
+      state: { get: () => null, async refresh() {
+        reads++;
+        if (reads === 1 && mode === "read failed") throw new Error("temporary");
+        if (reads === 1 && mode === "no update") return;
+        const settings = reads === 1 && mode === "partial" ? { ...initial, name: "Studio" }
+          : reads === 1 && mode === "old snapshot" ? initial : proposed;
+        const snapshot = { ...m.raw.state, settings: structuredClone(settings),
+          settings_rev: mode === "legacy" ? null : 11 + reads };
+        m.panel.update(snapshot);
+        return snapshot;
+      } },
+    } });
+    t.after(() => m.panel.unmount());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const save = q(m, '[data-action="save"]');
+    const check = q(m, '[data-action="check-settings"]');
+    edit(m, "name", "Studio");
+    edit(m, "port", "25102");
+    save.click();
+    assert.equal(writes.length, 1);
+    if (mode === "edit again") edit(m, "name", "Still typing");
+    if (mode === "no update") {
+      m.panel.update({ ...m.raw.state, settings: { ...proposed }, settings_rev: 11 });
+      assert.equal(save.getAttribute("aria-busy"), "true");
+    }
+    t.mock.timers.tick(5100);
+    await settleSettings();
+    const twice = ["partial", "no update", "read failed", "old snapshot"].includes(mode);
+    if (twice) {
+      assert.equal(save.getAttribute("aria-busy"), "true");
+      assert.equal(check.hidden, false);
+      check.click();
+      check.click();
+      await settleSettings();
+    }
+    assert.equal(reads, twice ? 2 : 1);
+    assert.equal(writes.length, 1);
+    assert.notEqual(save.getAttribute("aria-busy"), "true");
+    assert.ok(check.hidden);
+    assert.match(q(m, '[data-role="saved"]').textContent, /saved settings match/i);
+    writes[0].reject(new Error("old failure"));
+    await settleSettings();
+    assert.equal(q(m, '[data-error="form"]').textContent, "");
+    assert.equal(field(m, "name").value, mode === "edit again" ? "Still typing" : "Studio");
+    if (mode === "edit again") {
+      save.click();
+      assert.deepEqual(writes[1].patch, { name: { before: "Studio", after: "Still typing" } });
+    }
+  });
+}
+
+test("the initial settings values and revision come from the same read", async t => {
+  const base = rawSettings();
+  let args, writes = 0;
+  const m = await open({ ctx: { os: "windows", state: { get: () => null }, ipc: { invoke(cmd, data) {
+    if (cmd === "settings_get") {
+      args = data;
+      return Promise.resolve({ settings: { ...base, name: "Studio" }, settings_rev: 12 });
+    }
+    if (cmd === "settings_set") { writes++; return new Promise(() => {}); }
+    return Promise.resolve(null);
+  } } } });
+  t.after(() => m.panel.unmount());
+  assert.deepEqual(args, { with_revision: true });
+  assert.equal(field(m, "name").value, "Studio");
+  edit(m, "name", "Desk");
+  const save = q(m, '[data-action="save"]');
+  save.click();
+  assert.equal(writes, 1);
+  const publish = settings_rev => m.panel.update({ ...m.raw.state, settings_rev, settings: { ...base, name: "Desk" } });
+  publish(11);
+  publish(12);
+  assert.equal(save.getAttribute("aria-busy"), "true");
+  publish(13);
+  assert.notEqual(save.getAttribute("aria-busy"), "true");
+  assert.match(q(m, '[data-role="saved"]').textContent, /revision 13/);
+});
+
+for (const state of ["unchanged", "unrelated", "different name", "read error", "read pending"]) {
+  for (const late of ["accepted", "rejected"]) {
+    test(`leave an unconfirmed settings save with the draft intact ${state} ${late}`, async t => {
+      const { m, writes, checks, advance, publish, save, discard, retry, base } = await delayedSettings(t);
+      const keep = q(m, '[data-action="keep-settings"]');
+      assert.ok(keep?.hidden);
+      edit(m, "name", "East");
+      save.click();
+      edit(m, "name", "West");
+      await advance(5100);
+      assert.equal(checks.length, 1);
+      assert.equal(writes.length, 1);
+      if (state !== "read pending") {
+        if (state === "read error") checks[0].reject(new Error("offline"));
+        else {
+          if (state === "unchanged") publish({}, 4);
+          if (state === "unrelated") publish({ clipboard_paused: true });
+          if (state === "different name") publish({ name: "Other" });
+          checks[0].resolve();
+        }
+        await settleSettings();
+        assert.ok(!retry().hidden);
+        retry().click();
+        await settleSettings();
+        assert.equal(checks.length, 2);
+      }
+      assert.ok(!keep.hidden && !keep.disabled);
+      m.doc.activeElement = keep;
+      save.focus = () => { m.doc.activeElement = save; };
+      keep.click();
+      keep.click();
+      assert.ok(m.doc.activeElement === save);
+      assert.ok(!save.hasAttribute("aria-busy") && !save.hasAttribute("aria-disabled"));
+      assert.ok(!discard.hidden && !discard.disabled);
+      assert.ok(retry().hidden && keep.hidden);
+      assert.equal(field(m, "name").value, "West");
+      assert.equal(q(m, '[data-role="saved"]').textContent, "");
+      assert.match(q(m, '[data-role="settings-check-status"]').textContent, /earlier save may still/i);
+      assert.match(m.panel.restartBlock(), /save or discard/i);
+      assert.equal(writes.length, 1);
+      if (state === "different name") {
+        discard.click();
+        assert.equal(field(m, "name").value, "Other");
+        assert.equal(m.panel.restartBlock(), null);
+        edit(m, "name", "South");
+      }
+      save.click();
+      assert.equal(writes.length, 2);
+      const after = state === "different name" ? "South" : "West";
+      assert.deepEqual(writes[1].patch, { name: { before: state === "different name" ? "Other" : base.name, after } });
+      checks.at(-1).resolve();
+      if (late === "accepted") writes[0].resolve({ settings_rev: 6, settings: { ...base, name: "East" } });
+      else writes[0].reject(new Error("old result"));
+      await settleSettings();
+      assert.equal(err(m, "form"), "");
+      assert.equal(save.getAttribute("aria-busy"), "true");
+      assert.ok(retry().hidden && keep.hidden);
+      assert.equal(field(m, "name").value, after);
+      writes[1].resolve({ settings_rev: 7, settings: { ...base, name: after } });
+      await settleSettings();
+      assert.equal(field(m, "name").value, after);
+      assert.equal(m.panel.restartBlock(), null);
+      assert.equal(writes.length, 2);
+      assert.equal(q(m, '[data-role="settings-check-status"]').textContent, "");
+    });
+  }
+}
+
+test("Held Enter does not reopen a dismissed receiving folder picker", async t => {
+  let calls = 0;
+  const m = await open({ ctx: { os: "windows", ipc: { async invoke(cmd) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "pick_receive_dir") { calls++; return null; }
+  } } } });
+  t.after(() => m.panel.unmount());
+  const picker = q(m, '[data-action="pick-dir"]');
+  for (const repeat of [false, true, true, false]) {
+    let prevented = false;
+    picker.dispatch("keydown", { key: "Enter", repeat, preventDefault() { prevented = true; } });
+    if (!prevented) picker.click();
+    await tick();
+  }
+  assert.equal(calls, 2);
+});
+
+test("Diagnostic buttons keep keyboard focus and reject duplicate requests until each finishes", async t => {
+  const pending = [];
+  const m = await open({ ctx: { os: "windows", ipc: { invoke(cmd) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "1", enabled: false };
+    return new Promise((resolve, reject) => pending.push({ cmd, resolve, reject }));
+  } } } });
+  t.after(() => m.panel.unmount());
+  const copy = q(m, '[data-action="copy_diagnostics"]');
+  const folder = q(m, '[data-action="open_log_folder"]');
+  const status = q(m, '[data-role="diagnostics-status"]');
+  for (const b of [copy, folder]) {
+    b.click();
+    b.click();
+    assert.ok(!b.disabled && !b.hasAttribute("disabled"));
+    assert.equal(b.getAttribute("aria-busy"), "true");
+    assert.equal(b.getAttribute("aria-disabled"), "true");
+  }
+  assert.deepEqual(pending.map(p => p.cmd), ["copy_diagnostics", "open_log_folder"]);
+  pending[1].reject(new Error("private folder path"));
+  await tick();
+  assert.match(status.textContent, /Could not open/);
+  assert.doesNotMatch(status.textContent, /private/);
+  pending[0].resolve();
+  await tick();
+  assert.match(status.textContent, /Could not open/);
+  for (const b of [copy, folder]) assert.ok(!b.hasAttribute("aria-busy") && !b.hasAttribute("aria-disabled"));
+  copy.click();
+  assert.equal(pending.length, 3);
+  pending[2].resolve();
+  await tick();
+  assert.match(status.textContent, /copied to the clipboard/);
+});
+
+test("Diagnostic results from a closed panel cannot change its status or start another copy", async () => {
+  let finish, copies = 0;
+  const m = await open({ ctx: { os: "windows", ipc: { invoke(cmd) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "copy_diagnostics") {
+      copies++;
+      return new Promise(resolve => { finish = resolve; });
+    }
+  } } } });
+  const copy = q(m, '[data-action="copy_diagnostics"]');
+  const status = q(m, '[data-role="diagnostics-status"]');
+  copy.click();
+  const before = status.textContent;
+  m.panel.unmount();
+  finish();
+  await tick();
+  copy.click();
+  assert.equal(status.textContent, before);
+  assert.equal(copies, 1);
 });

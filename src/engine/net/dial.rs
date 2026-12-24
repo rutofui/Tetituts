@@ -105,6 +105,41 @@ fn connect_resolved(
     Err(last)
 }
 
+// A receiver that opens the data socket cannot re-offer a transfer. A
+// transient connection failure here would otherwise leave the sender waiting
+// for its data watchdog. Never retry after the offer could have been claimed.
+fn before_data_offer<T>(
+    tcp: bool,
+    check: impl Fn() -> io::Result<()>,
+    mut connect: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    use io::ErrorKind::*;
+    check()?;
+    let conn = match connect() {
+        Err(e)
+            if tcp
+                && matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | ConnectionReset
+                        | ConnectionAborted
+                        | BrokenPipe
+                        | UnexpectedEof
+                        | TimedOut
+                ) =>
+        {
+            // One bounded retry on the network worker, never on the actor.
+            check()?;
+            thread::sleep(Duration::from_millis(150));
+            check()?;
+            connect()?
+        }
+        other => other?,
+    };
+    check()?;
+    Ok(conn)
+}
+
 /// Baca satu frame kendali dan dekode sebagai `Msg` (tag 6).
 fn read_first_msg(conn: &mut Connection) -> io::Result<Message> {
     let frame = conn.read_frame()?;
@@ -182,10 +217,15 @@ impl DialCx {
         peer: DeviceId,
         target: &RouteTarget,
         connect_timeout: Duration,
+        attempt: &DialAttempt,
     ) -> Result<(Connection, Message, Option<SocketAddr>), DialError> {
         let opened = self
             .open(target, connect_timeout)
             .map_err(|e| dial_error_io(&e))?;
+        // Resolution, TCP connect and GATT setup can outlive a reverse dial.
+        if attempt.stopped() {
+            return Err(dial_error_io(&io::ErrorKind::Interrupted.into()));
+        }
         let mut conn = connect_trusted(
             opened.stream,
             &self.identity,
@@ -238,17 +278,42 @@ impl Net {
             || (self.ble.is_some() && !self.ble_cands.is_empty())
     }
 
-    pub(in crate::engine) fn tailnet_only(&self, peer: DeviceId) -> bool {
+    pub(in crate::engine) fn has_lan_route(&self, peer: DeviceId) -> bool {
+        self.routes
+            .attempt_order(peer)
+            .iter()
+            .any(|(target, source)| {
+                routes::route_kind(target, *source) == crate::proto::RouteKind::Lan
+            })
+    }
+
+    // Explicit requests bypass the initial Tailscale delay. After a link
+    // returns, give mDNS a bounded head start over both fallback transports,
+    // including on Reconnect. Discovery never replaces an active session.
+    pub(in crate::engine) fn lan_ready_at(
+        &self,
+        peer: DeviceId,
+        now: Instant,
+        startup: Option<Instant>,
+    ) -> Instant {
         use crate::proto::RouteKind;
-        let mut has_tailnet = false;
+        let recovery = self.lan_recovery_until(now);
+        let Some(until) = recovery.or_else(|| startup.filter(|t| now < *t)) else {
+            return now;
+        };
+        let mut fallback = recovery.is_some() && self.ble.is_some() && !self.ble_cands.is_empty();
         for (target, source) in self.routes.attempt_order(peer) {
             match routes::route_kind(&target, source) {
-                RouteKind::Lan | RouteKind::Loopback => return false,
-                RouteKind::Tailscale => has_tailnet = true,
-                RouteKind::Ble => {}
+                RouteKind::Lan | RouteKind::Loopback => return now,
+                RouteKind::Tailscale => fallback = true,
+                RouteKind::Ble => fallback |= recovery.is_some(),
             }
         }
-        has_tailnet
+        if fallback {
+            until
+        } else {
+            now
+        }
     }
 
     /// Dial kendali ke `peer` menurut `RouteBook::attempt_order(peer)` (snapshot saat
@@ -258,9 +323,9 @@ impl Net {
     /// `NetEvent::DialFailed`. TIDAK memanggil `mark_ok/mark_failed` (aktor yang
     /// memutuskan setelah `Hello`; lihat [`Net::note_connected`]).
     /// Satu pekerja per peer sekaligus; aktor menegakkan lewat `DialState.inflight`.
-    /// ponytail: gagal membuat thread pekerja tak dilaporkan (aktor tak boleh mengirim
-    /// ke kanalnya sendiri secara blocking); `DialState.inflight` aktor perlu tenggat sendiri.
-    pub fn dial_control(&mut self, peer: DeviceId) -> bool {
+    /// `None` jika pekerja gagal dimulai. Aktor langsung menjadwalkan percobaan
+    /// berikutnya tanpa menunggu hasil dari pekerja yang tidak berjalan.
+    pub fn dial_control(&mut self, peer: DeviceId) -> Option<DialAttempt> {
         let mut order = self.routes.attempt_order(peer);
         if self.ble.is_some() {
             // Coba kandidat BLE yang belum tercatat sesudah rute IP. Sertifikat
@@ -280,21 +345,27 @@ impl Net {
         ble_last(&mut order);
         let promoted = self.promote_lan(peer, &mut order, Instant::now());
         let cx = self.dial_cx();
+        let handle = DialAttempt::default();
+        let attempt = handle.clone();
         let started = spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
             let ip_budget = Instant::now() + cx.timeout.saturating_mul(4);
             for (target, _source) in order {
+                if attempt.stopped() {
+                    break;
+                }
                 if !matches!(target, RouteTarget::Ble(_)) && Instant::now() >= ip_budget {
                     continue;
                 }
                 let timeout = control_connect_timeout(&target, promoted, cx.timeout);
-                match cx.control(peer, &target, timeout) {
+                match cx.control(peer, &target, timeout, &attempt) {
                     Ok((conn, first, remote)) => {
                         cx.ev.net(NetEvent::Dialed {
                             peer,
+                            attempt,
                             target,
                             conn,
-                            first,
+                            first: Box::new(first),
                             remote,
                         });
                         return;
@@ -302,7 +373,11 @@ impl Net {
                     Err(error) => errors.push((target, error)),
                 }
             }
-            cx.ev.net(NetEvent::DialFailed { peer, errors });
+            cx.ev.net(NetEvent::DialFailed {
+                peer,
+                attempt,
+                errors,
+            });
         })
         .is_ok();
         if !started {
@@ -310,7 +385,7 @@ impl Net {
                 self.lan_retry.remove(&(peer, addr));
             }
         }
-        started
+        started.then_some(handle)
     }
 
     // Reserve a retry window before dispatch, since a successful fallback
@@ -354,7 +429,7 @@ impl Net {
 
     /// `HookCtx::data_dialer`: HANYA bila kita klien TLS koneksi kendali hidup untuk
     /// `peer` (aktor memeriksa `LiveSession.dialer_is_local` dan memanggil ini hanya
-    /// bila benar). Closure `DataDialer::from_fn`, dijalankan di pekerja milik kait:
+    /// bila benar). Closure `DataDialer::cancellable`, dijalankan di pekerja milik kait:
     /// dial `RouteBook::active_target(peer)` yang sama dengan koneksi kendali ->
     /// `connect_trusted(.., Channel::Data, handshake_timeout)` ->
     /// `send_data_offer(offer)` -> `bind_data_with(&binding, offer)` ->
@@ -370,21 +445,35 @@ impl Net {
         let cx = self.dial_cx();
         let targets = self.dial_targets.clone();
         let io_timeout = routes::params(class, &Limits::default()).data_io_timeout;
-        Some(DataDialer::from_fn(move |offer: OfferId| {
+        Some(DataDialer::cancellable(move |offer: OfferId, cancel| {
             // Rute dipilih SAAT open (K30-12): koneksi kendali yang sama.
             let target = lock(&targets).get(&peer).cloned().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "The data route is unavailable")
             })?;
-            let (stream, timeout) = cx.data_stream(&target, peer)?;
-            let mut conn = connect_trusted(
-                stream,
-                &cx.identity,
-                &cx.trust,
-                peer,
-                Channel::Data,
-                timeout,
-            )
-            .map_err(io_of)?;
+            let mut conn = before_data_offer(
+                !matches!(target, RouteTarget::Ble(_)),
+                || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if !binding.is_alive() || lock(&targets).get(&peer) != Some(&target) {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                    Ok(())
+                },
+                || {
+                    let (stream, timeout) = cx.data_stream(&target, peer)?;
+                    connect_trusted(
+                        stream,
+                        &cx.identity,
+                        &cx.trust,
+                        peer,
+                        Channel::Data,
+                        timeout,
+                    )
+                    .map_err(io_of)
+                },
+            )?;
             conn.send_data_offer(offer)?;
             conn.bind_data_with(&binding, offer).map_err(io_of)?;
             conn.set_io_timeout(io_timeout)?;
@@ -396,6 +485,59 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_setup_retries_once_only_for_early_tcp_transport_failures() {
+        use io::ErrorKind::*;
+        for (tcp, kind, expected) in [
+            (true, ConnectionReset, 2),
+            (false, ConnectionReset, 1),
+            (true, PermissionDenied, 1),
+            (true, InvalidData, 1),
+            (true, NotConnected, 1),
+            (true, Interrupted, 1),
+        ] {
+            let mut calls = 0;
+            let result = before_data_offer(
+                tcp,
+                || Ok(()),
+                || {
+                    calls += 1;
+                    Err::<(), _>(kind.into())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn cancelled_or_replaced_transfer_stops_before_retry_or_sending_the_offer() {
+        use std::cell::Cell;
+        for connected in [false, true] {
+            let calls = Cell::new(0);
+            let result = before_data_offer(
+                true,
+                || {
+                    if calls.get() > 0 {
+                        Err(io::ErrorKind::Interrupted.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    if connected {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::ConnectionRefused.into())
+                    }
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(calls.get(), 1);
+        }
+    }
 
     #[test]
     fn silent_first_address_leaves_time_for_loopback_fallback() {

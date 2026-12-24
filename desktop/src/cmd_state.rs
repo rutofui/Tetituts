@@ -1,4 +1,4 @@
-//! Perintah status aplikasi dan izin OS: app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
+//! Perintah status aplikasi dan izin OS: app_state, set_listening, retry_listening, set_controller, os_permissions_status, os_permissions_request.
 //!
 //! Perintah engine memakai `#[tauri::command(async)]` agar tidak memblokir
 //! thread utama. Validasi dan serialisasi bersama ada di `ipc`.
@@ -46,6 +46,21 @@ pub fn set_listening(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineErr
     rt.done(EngineCommand::SetListening(on))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerRetry {
+    Port(u16),
+    Bluetooth,
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn retry_listening(rt: tauri::State<'_, Rt>, target: ListenerRetry) -> Result<(), EngineError> {
+    rt.done(match target {
+        ListenerRetry::Port(port) => EngineCommand::RetryListening(port),
+        ListenerRetry::Bluetooth => EngineCommand::RetryBluetooth,
+    })
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn set_controller(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
     rt.done(EngineCommand::SetController(on))
@@ -83,7 +98,7 @@ pub fn os_permissions_request(
 
 /// Perlihatkan `target` di pengelola berkas tanpa membukanya: Finder (`open -R`, tidak pernah
 /// meluncurkan bundel `.app`), Explorer (`/select`), atau folder induknya di Linux (`xdg-open`).
-/// Di Linux hanya dipakai untuk lokasi aplikasi sendiri; `transfer_reveal` tidak tersedia di sana.
+/// Linux uses this for the app and its logs only. Received files use FileManager1.ShowItems.
 /// Galat memakai `code`.
 pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), EngineError> {
     #[cfg(target_os = "macos")]
@@ -137,18 +152,12 @@ pub(crate) fn resolve_bundle_or_exe(exe: &Path) -> std::path::PathBuf {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn app_reveal_location() -> Result<String, EngineError> {
-    let exe = std::env::current_exe().map_err(|e| {
-        EngineError::new(
-            "buka_lokasi_gagal",
-            format!("Could not read the application location: {e}"),
-        )
-    })?;
-    #[cfg(target_os = "linux")]
-    let exe = std::env::var_os("APPIMAGE")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_file())
-        .unwrap_or(exe);
+pub fn app_reveal_location<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<String, EngineError> {
+    use tauri::Manager;
+    let exe = crate::startup::package(&app.env())
+        .map_err(|message| EngineError::new("buka_lokasi_gagal", message))?;
     let target = resolve_bundle_or_exe(&exe);
     reveal_path(&target, "buka_lokasi_gagal")?;
     Ok(target.display().to_string())
@@ -165,7 +174,13 @@ pub fn app_relaunch<R: tauri::Runtime>(
             "Device state is unavailable. Wait for the engine before restarting.",
         ));
     }
+    // Leave the working session alive if its package was moved or deleted.
+    crate::startup::package(&tauri::Manager::env(&app))
+        .map_err(|message| EngineError::new("buka_lokasi_gagal", message))?;
     crate::lifecycle::LifecyclePermit::acquire(&rt.engine)?.shutdown()?;
+    if let Some(lock) = tauri::Manager::try_state::<crate::profile::ProfileLock>(&app) {
+        lock.stop_listening();
+    }
     app.restart();
     #[allow(unreachable_code)]
     Ok(())
@@ -182,27 +197,47 @@ mod tests {
         use tetituts::engine::api::{BackendView, DesktopBackend, DesktopSession};
         let h = testkit::Harness::new();
         let mut st = h.set_state();
-        st.backends = Some(BackendView {
-            named_profile: true,
-            desktop: DesktopBackend {
-                session: DesktopSession::Windows,
-                wayland: false,
-                ble: false,
-            },
-            radio: None,
-            caps: Default::default(),
-        });
-        h.rt().publish_state(st);
-        let v = snapshot(&h.rt()).unwrap();
-        assert_eq!(
-            v["backends"]["unsupported_return_keys"],
-            serde_json::json!(["Pause"])
-        );
-        assert_eq!(v["backends"]["named_profile"], true);
-        assert_eq!(
-            h.events.lock().unwrap().last().unwrap().1["backends"],
-            v["backends"]
-        );
+        for session in [
+            DesktopSession::Macos,
+            DesktopSession::Windows,
+            DesktopSession::X11,
+        ] {
+            st.backends = Some(BackendView {
+                named_profile: true,
+                desktop: DesktopBackend {
+                    session,
+                    wayland: false,
+                    ble: false,
+                },
+                radio: None,
+                caps: Default::default(),
+            });
+            h.rt().publish_state(st.clone());
+            let v = snapshot(&h.rt()).unwrap();
+            let keys = v["backends"].get("unsupported_return_keys");
+            if session == DesktopSession::Macos {
+                assert_eq!(
+                    keys,
+                    Some(&serde_json::json!([
+                        "CapsLock",
+                        "Pause",
+                        "PrintScreen",
+                        "ScrollLock",
+                        "F21",
+                        "F22",
+                        "F23",
+                        "F24"
+                    ]))
+                );
+            } else {
+                assert_eq!(keys, None);
+            }
+            assert_eq!(v["backends"]["named_profile"], true);
+            assert_eq!(
+                h.events.lock().unwrap().last().unwrap().1["backends"],
+                v["backends"]
+            );
+        }
     }
 
     #[test]
@@ -251,6 +286,20 @@ mod tests {
             vec![
                 EngineCommand::SetListening(true),
                 EngineCommand::SetController(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn retries_forward_only_the_reviewed_listener() {
+        let h = testkit::Harness::new();
+        retry_listening(h.rt(), ListenerRetry::Port(25101)).unwrap();
+        retry_listening(h.rt(), ListenerRetry::Bluetooth).unwrap();
+        assert_eq!(
+            h.sent(),
+            vec![
+                EngineCommand::RetryListening(25101),
+                EngineCommand::RetryBluetooth
             ]
         );
     }

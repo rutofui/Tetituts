@@ -197,6 +197,231 @@ fn send_purpose_until_offered(
 
 // ------------------------------------------------------------ alur keluar
 
+fn preparing(prepared: u32) -> Message {
+    Message::TransferPreparing {
+        offer: OFFER,
+        prepared,
+    }
+}
+
+#[test]
+fn destination_setup_cannot_skip_acceptance_or_claim_an_unstarted_replay() {
+    let done = Message::TransferDone {
+        offer: OFFER,
+        entries: vec![(0, EntryOutcome::Published { renamed: None })],
+    };
+    let verified = Message::TransferVerified { offer: OFFER };
+    for setup in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        send_until_offered(&mut m, now, 1);
+        if setup {
+            m.on_message(now, B, &preparing(0));
+        }
+        assert!(m.on_message(now, B, &verified).is_empty());
+        assert!(m.on_message(now, B, &done).is_empty());
+        m.peer_gone(now, B);
+        assert_eq!(view(&m).state, TransferState::Suspended);
+        assert!(view(&m).destination_progress.is_none());
+        m.set_peer(now, B, env(all_perms(), RouteClass::Fast, false));
+        assert!(m.on_message(now, B, &done).is_empty());
+        assert!(m.on_message(now, B, &verified).is_empty());
+        assert_eq!(view(&m).state, TransferState::Offered);
+        m.on_message(now, B, &answer(OFFER, true, Some((0, 0)), None));
+        m.peer_gone(now, B);
+        m.set_peer(now, B, env(all_perms(), RouteClass::Fast, false));
+        m.on_message(now, B, &verified);
+        assert_eq!(view(&m).state, TransferState::Verified);
+        m.on_message(now, B, &done);
+        assert!(matches!(view(&m).state, TransferState::Done { .. }));
+    }
+}
+
+#[test]
+fn destination_setup_is_scoped_to_the_manifest_peer_and_attempt() {
+    let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+    send_until_offered(&mut m, now, 8);
+    let accepted = now + ANSWER_TIMEOUT - Duration::from_secs(1);
+    assert!(m.on_message(accepted, C, &preparing(0)).is_empty());
+    assert!(m.on_message(accepted, B, &preparing(2)).is_empty());
+    assert_eq!(view(&m).state, TransferState::Offered);
+    assert_eq!(m.xfers[&OFFER].deadline, Some(now + ANSWER_TIMEOUT));
+    let e = m.on_message(accepted, B, &preparing(0));
+    assert_eq!(states(&e), vec![TransferState::Accepted]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::StartSend { .. })));
+    let v = view(&m);
+    assert_eq!(v.done, 0);
+    assert_eq!(v.destination_progress.unwrap().total, 1);
+    assert!(m.progress(accepted, OFFER, cur(&m), 8).is_empty());
+    assert!(m.on_message(accepted, B, &preparing(0)).is_empty());
+    let late = accepted + SETUP_IDLE - Duration::from_secs(1);
+    m.on_message(late, B, &preparing(1));
+    assert_eq!(view(&m).destination_progress.unwrap().prepared, 1);
+    assert_eq!(m.xfers[&OFFER].deadline, Some(late + SETUP_IDLE));
+    for n in [1, 0, 2] {
+        assert!(m
+            .on_message(late + Duration::from_secs(1), B, &preparing(n))
+            .is_empty());
+        assert_eq!(m.xfers[&OFFER].deadline, Some(late + SETUP_IDLE));
+    }
+    // The valid data connection may overtake the answer on the control stream.
+    assert_eq!(m.claim_data_connection(late, B, OFFER), Ok(DataRole::Send));
+    assert_eq!(
+        m.claim_data_connection(late, B, OFFER),
+        Err(DataReject::AlreadyClaimed)
+    );
+    let e = m.on_message(late, B, &answer(OFFER, true, Some((0, 0)), None));
+    assert_eq!(count(&e, |e| matches!(e, Effect::StartSend { .. })), 1);
+    assert!(view(&m).destination_progress.is_none());
+    assert!(m.on_message(late, B, &preparing(1)).is_empty());
+    assert!(m.xfers[&OFFER].deadline.is_none());
+    m.progress(late, OFFER, cur(&m), 4);
+    assert_eq!(view(&m).state, TransferState::Running);
+}
+
+#[test]
+fn destination_setup_deadlines_hold_even_when_the_timer_is_late() {
+    for first in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        send_until_offered(&mut m, now, 8);
+        let at = now + Duration::from_secs(56);
+        let end = if first {
+            now + ANSWER_TIMEOUT
+        } else {
+            m.on_message(at, B, &preparing(0));
+            at + SETUP_IDLE
+        };
+        assert_eq!(
+            m.claim_data_connection(end, B, OFFER),
+            Err(DataReject::Expired)
+        );
+        let e = m.on_message(end, B, &preparing(1));
+        assert_eq!(count(&e, is_cleanup), 1);
+        assert_eq!(
+            view(&m).state,
+            TransferState::Failed {
+                why: if first { "no_answer" } else { "setup_timeout" }.into(),
+            }
+        );
+        assert!(view(&m).destination_progress.is_none());
+        assert!(m
+            .on_message(end, B, &answer(OFFER, true, Some((0, 0)), None))
+            .is_empty());
+    }
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    m.set_auto_accept(true);
+    let e = m.on_message(
+        now,
+        B,
+        &offer_to(ME, B, (0..10).map(|i| fw(&i.to_string(), 0)).collect()),
+    );
+    let (_, flags) = start_receive(&e).unwrap();
+    assert_eq!(msgs(&e, B), vec![preparing(0)]);
+    assert!(m
+        .receiver_preparing(now, OFFER, flags.attempt + 1, 2)
+        .is_empty());
+    assert!(m.on_message(now, B, &preparing(3)).is_empty());
+    assert_eq!(
+        m.claim_data_connection(now, B, OFFER),
+        Err(DataReject::BadState)
+    );
+    for i in 1..=5 {
+        let t = now + Duration::from_secs(i * 45);
+        let e = m.receiver_preparing(t, OFFER, flags.attempt, i as u32);
+        assert_eq!(msgs(&e, B), vec![preparing(i as u32)]);
+    }
+    assert_eq!(m.xfers[&OFFER].deadline, Some(now + SETUP_LIMIT));
+    let e = m.receiver_preparing(now + SETUP_LIMIT, OFFER, flags.attempt, 6);
+    assert!(flags.is_cancelled());
+    assert_eq!(count(&e, is_cleanup), 1);
+    assert_eq!(
+        view(&m).state,
+        TransferState::Failed {
+            why: "setup_timeout".into()
+        }
+    );
+    assert!(m
+        .receiver_ready(now + SETUP_LIMIT, OFFER, flags.attempt, Ok(None))
+        .is_empty());
+}
+
+#[test]
+fn destination_setup_relay_forwards_only_the_receivers_progress_and_final_decision() {
+    for success in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+        m.on_message(
+            now,
+            B,
+            &offer_to(C, B, vec![fw("a", 10), fw("b", 0), dw("c")]),
+        );
+        let at = now + ANSWER_TIMEOUT - Duration::from_secs(2);
+        assert!(m.on_message(at, B, &preparing(0)).is_empty());
+        let e = m.on_message(at, C, &preparing(0));
+        assert_eq!(msgs(&e, B), vec![preparing(0)]);
+        assert!(msgs(&e, C).is_empty());
+        assert!(!e.iter().any(|e| matches!(e, Effect::StartRelay { .. })));
+        assert!(m.on_message(at, C, &preparing(1)).is_empty());
+        let t = at + PROGRESS_INTERVAL;
+        assert_eq!(
+            msgs(&m.on_message(t, C, &preparing(2)), B),
+            vec![preparing(2)]
+        );
+        let reply = if success {
+            answer(OFFER, true, Some((0, 0)), None)
+        } else {
+            answer(OFFER, false, None, Some(RejectReason::NoSpace))
+        };
+        let e = m.on_message(at + Duration::from_secs(40), C, &reply);
+        assert_eq!(msgs(&e, B), vec![reply]);
+        assert!(view(&m).destination_progress.is_none());
+        assert_eq!(
+            count(&e, |e| matches!(e, Effect::StartRelay { .. })),
+            usize::from(success)
+        );
+        if !success {
+            assert_eq!(
+                view(&m).state,
+                TransferState::Failed {
+                    why: "no_space".into()
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn destination_setup_keeps_clipboard_deadlines_and_revocation_in_force() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    send_purpose_until_offered(&mut m, now, 4, Purpose::Clipboard);
+    let deadline = m.xfers[&OFFER].deadline;
+    assert!(m
+        .on_message(now + Duration::from_secs(1), B, &preparing(1))
+        .is_empty());
+    assert_eq!(m.xfers[&OFFER].deadline, deadline);
+    assert!(view(&m).destination_progress.is_none());
+
+    for revoke in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        m.set_auto_accept(true);
+        let e = m.on_message(now, B, &offer_to(ME, B, vec![fw("a", 0)]));
+        let (_, flags) = start_receive(&e).unwrap();
+        let e = if revoke {
+            m.peer_revoked(now, B)
+        } else {
+            m.cancel(now, OFFER)
+        };
+        assert!(flags.is_cancelled());
+        assert!(view(&m).destination_progress.is_none());
+        assert_eq!(count(&e, is_cleanup), 1);
+        assert!(m
+            .receiver_preparing(now, OFFER, flags.attempt, 1)
+            .is_empty());
+        assert!(m
+            .receiver_ready(now, OFFER, flags.attempt, Ok(None))
+            .is_empty());
+        assert_eq!(m.active_count(), 0);
+    }
+}
+
 #[test]
 fn fresh_offer_cannot_be_completed_before_verification() {
     let (mut m, now) = mgr_with(&[(B, false)]);
@@ -314,10 +539,10 @@ fn retained_drag_reply_survives_eviction_of_its_history_row() {
     assert!(m.known_drag(now, B, OFFER));
     assert!(!m.known_drag(now, B, [100; 16]));
     let effects = m.on_message(now, B, &drag);
-    assert!(matches!(
-        msgs(&effects, B).as_slice(),
-        [Message::TransferCancel { .. }]
-    ));
+    assert_eq!(
+        msgs(&effects, B),
+        vec![answer(OFFER, false, None, Some(RejectReason::Declined))]
+    );
     assert!(m.offer_record(&OFFER).is_none());
     let expiry = now + Duration::from_secs(m.limits.suspend_retain_secs);
     assert!(!m.known_drag(expiry, B, OFFER));
@@ -331,7 +556,7 @@ fn review_token_expires_with_the_offer() {
     assert!(m.review_matches(OFFER, &old.token));
     m.answer(now, OFFER, false);
     assert!(!m.review_matches(OFFER, &old.token));
-    // A cancelled offer remains idempotent until the retention period ends.
+    // The declined offer remains idempotent until the retention period ends.
     let now = now + Duration::from_secs(m.limits.suspend_retain_secs) + VIEW_RETAIN;
     m.tick(now);
     m.on_message(now, B, &offer_to(ME, B, vec![fw("second", 10)]));
@@ -458,7 +683,7 @@ fn jawaban_menolak_mengakhiri_dengan_cleanup() {
 }
 
 #[test]
-fn sumber_berubah_membatalkan_dengan_alasan_error() {
+fn source_change_reports_a_specific_cancellation() {
     let (mut m, now) = mgr_with(&[(B, false)]);
     send_until_offered(&mut m, now, 10);
     m.on_message(
@@ -476,7 +701,7 @@ fn sumber_berubah_membatalkan_dengan_alasan_error() {
         msgs(&e, B),
         vec![Message::TransferCancel {
             offer: OFFER,
-            why: CancelReason::Error
+            why: CancelReason::SourceChanged
         }]
     );
     assert!(matches!(
@@ -653,7 +878,10 @@ fn tolak_pengguna_dan_tolak_tanpa_izin() {
             why: Some(RejectReason::Declined)
         }]
     );
-    assert_eq!(state_of(&m, OFFER), TransferState::Cancelled);
+    assert_eq!(state_of(&m, OFFER), TransferState::Declined);
+    let duplicate = m.on_message(now, B, &offer_to(ME, B, vec![fw("a", 1)]));
+    assert_eq!(msgs(&duplicate, B), msgs(&e, B));
+    assert_eq!(state_of(&m, OFFER), TransferState::Declined);
     // Tanpa izin files_receive: NoPermission, tidak ada transfer.
     let (mut m, now) = mgr_with(&[]);
     let perms = Perms {
@@ -1040,6 +1268,7 @@ fn batas_ukuran_keluar_tidak_ditawarkan_dengan_notice() {
     let (code, message) = notice_msg.expect("Notice");
     assert_eq!(code, "file_too_large");
     assert!(message.contains("IP route"), "{message}");
+    assert!(message.contains("5 MiB per file"), "{message}");
     assert_eq!(count(&e, is_cleanup), 1);
     assert!(matches!(state_of(&m, OFFER), TransferState::Failed { .. }));
     // Rute cepat: berkas sama lolos.
@@ -1208,7 +1437,11 @@ fn mixed_conflict_choices_keep_omitted_entries_staged_until_explicitly_resolved(
             assert!(publish_of(&effects).is_none());
             let final_view = view(&m);
             assert_eq!(final_view.answer_deadline, None);
-            assert_eq!(final_view.partial, v.partial);
+            assert_eq!(final_view.received_results(), v.received_results());
+            let initial = serde_json::to_value(&v.partial).unwrap();
+            assert!(initial.get("unfinished").is_none());
+            let after = serde_json::to_value(&final_view.partial).unwrap();
+            assert_eq!(after["unfinished"], serde_json::json!(["a.txt"]));
             assert_eq!(
                 final_view.state,
                 if finish == "cancel" {
@@ -2395,15 +2628,83 @@ fn batal_pengguna_dan_batal_lawan_membersihkan() {
 }
 
 #[test]
-fn tawaran_menunggu_pengguna_kedaluwarsa_dan_ditolak() {
-    let (mut m, t0) = mgr_with(&[(B, true)]);
-    m.on_message(t0, B, &offer_to(ME, B, vec![fw("a", 1)]));
-    let e = m.tick(t0 + ANSWER_TIMEOUT);
-    assert!(matches!(
-        msgs(&e, B).as_slice(),
-        [Message::TransferAnswer { accept: false, .. }]
-    ));
-    assert_eq!(state_of(&m, OFFER), TransferState::Cancelled);
+fn an_offer_expires_before_a_late_button_press_and_cannot_be_reopened() {
+    for action in ["tick", "accept", "decline", "cancel", "peer_timeout"] {
+        let (mut m, t0) = mgr_with(&[(B, true)]);
+        let incoming = offer_to(ME, B, vec![fw("a", 1)]);
+        m.on_message(t0, B, &incoming);
+        let deadline = t0 + ANSWER_TIMEOUT;
+        let timeout = Message::TransferCancel {
+            offer: OFFER,
+            why: CancelReason::Timeout,
+        };
+        let effects = match action {
+            "accept" => m.answer(deadline, OFFER, true),
+            "decline" => m.answer(deadline, OFFER, false),
+            "cancel" => m.cancel(deadline, OFFER),
+            "peer_timeout" => m.on_message(t0, B, &timeout),
+            _ => m.tick(deadline),
+        };
+        assert_eq!(
+            state_of(&m, OFFER),
+            TransferState::Failed {
+                why: "no_answer".into()
+            },
+            "{action}"
+        );
+        assert!(start_receive(&effects).is_none());
+        assert_eq!(count(&effects, is_cleanup), 1);
+        if action == "peer_timeout" {
+            assert!(msgs(&effects, B).is_empty());
+        } else {
+            assert_eq!(msgs(&effects, B), vec![timeout.clone()]);
+        }
+        assert!(m.answer(deadline, OFFER, true).is_empty());
+        let repeat = m.on_message(deadline, B, &incoming);
+        assert_eq!(msgs(&repeat, B), vec![timeout]);
+        assert!(start_receive(&repeat).is_none());
+        assert_eq!(m.active_count(), 0);
+    }
+}
+
+#[test]
+fn offer_timeout_and_decline_are_distinct_for_the_sender_and_the_relay() {
+    for relay in [false, true] {
+        for timed_out in [false, true] {
+            let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+            let peer = if relay {
+                m.on_message(now, B, &offer_to(C, B, vec![fw("a", 10)]));
+                C
+            } else {
+                send_until_offered(&mut m, now, 10);
+                B
+            };
+            let (reply, state) = if timed_out {
+                (
+                    Message::TransferCancel {
+                        offer: OFFER,
+                        why: CancelReason::Timeout,
+                    },
+                    TransferState::Failed {
+                        why: "no_answer".into(),
+                    },
+                )
+            } else {
+                (
+                    answer(OFFER, false, None, Some(RejectReason::Declined)),
+                    TransferState::Declined,
+                )
+            };
+            let effects = m.on_message(now, peer, &reply);
+            assert_eq!(state_of(&m, OFFER), state);
+            assert!(msgs(&effects, peer).is_empty());
+            if relay {
+                assert_eq!(msgs(&effects, B), vec![reply]);
+            }
+            assert_eq!(count(&effects, is_cleanup), 1);
+            assert_eq!(m.active_count(), 0);
+        }
+    }
 }
 
 #[test]
@@ -2558,6 +2859,108 @@ fn resolve_campuran_sah_dan_tak_sah_hanya_meneruskan_yang_sah() {
         )),
         1
     );
+}
+
+#[test]
+fn interrupted_results_distinguish_unfinished_folders_from_renames_and_skips() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    let files = vec![
+        fw("ready", 1),
+        fw("old", 1),
+        fw("folder/nested", 1),
+        fw("folder/second", 1),
+        fw("clash", 1),
+    ];
+    receive_until_accepted(&mut m, now, files, Some((0, 0)));
+    m.receive_complete(now, OFFER, cur(&m));
+    let x = &m.xfers[&OFFER];
+    let flag = x.flags.cancel.clone();
+    let tops = x.top.clone();
+    let completed = vec![
+        (
+            0,
+            PublishOutcome::Published {
+                renamed: Some("copy".into()),
+            },
+        ),
+        (1, PublishOutcome::Skipped),
+        (4, PublishOutcome::Conflict),
+    ];
+    m.interrupted_publication(OFFER, &flag, tops, completed);
+    m.publish_failed(now, OFFER, "no_space".into());
+    let v = view(&m);
+    let partial = v.partial.as_ref().unwrap();
+    assert_eq!(partial.total, 4);
+    assert_eq!(v.received_results().unwrap().len(), 2);
+    let json = serde_json::to_value(partial).unwrap();
+    assert_eq!(json["unfinished"], serde_json::json!(["folder", "clash"]));
+    let mut previous = json;
+    previous.as_object_mut().unwrap().remove("unfinished");
+    let legacy: PartialTransfer = serde_json::from_value(previous.clone()).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), previous);
+}
+
+#[test]
+fn storage_exhaustion_after_acceptance_ends_both_writing_and_publication() {
+    for publishing in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        receive_until_accepted(&mut m, now, vec![fw("a", 1)], Some((0, 0)));
+        let effects = if publishing {
+            m.receive_complete(now, OFFER, cur(&m));
+            m.publish_failed(now, OFFER, "no_space".into())
+        } else {
+            m.data_failed(now, OFFER, cur(&m), DataFailure::Fatal("no_space".into()))
+        };
+        assert_eq!(
+            msgs(&effects, B),
+            vec![Message::TransferCancel {
+                offer: OFFER,
+                why: CancelReason::NoSpace,
+            }]
+        );
+        assert_eq!(count(&effects, is_cleanup), 1);
+        assert_eq!(m.active_count(), 0);
+        assert_eq!(
+            state_of(&m, OFFER),
+            TransferState::Failed {
+                why: "no_space".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn cancellation_details_only_apply_to_the_responsible_transfer_endpoint() {
+    for (from, reason, expected) in [
+        (B, CancelReason::SourceChanged, "source_changed"),
+        (B, CancelReason::NoSpace, "peer_error"),
+        (C, CancelReason::SourceChanged, "peer_error"),
+        (C, CancelReason::NoSpace, "no_space"),
+    ] {
+        let (mut m, now, _) = relay_start();
+        let other = if from == B { C } else { B };
+        let cancel = Message::TransferCancel {
+            offer: OFFER,
+            why: reason,
+        };
+        let effects = m.on_message(now, from, &cancel);
+        assert_eq!(
+            state_of(&m, OFFER),
+            TransferState::Failed {
+                why: expected.into()
+            }
+        );
+        assert!(msgs(&effects, from).is_empty());
+        let why = if expected == "peer_error" {
+            CancelReason::Error
+        } else {
+            reason
+        };
+        assert_eq!(
+            msgs(&effects, other),
+            vec![Message::TransferCancel { offer: OFFER, why }]
+        );
+    }
 }
 
 #[test]

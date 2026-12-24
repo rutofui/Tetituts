@@ -8,7 +8,7 @@
 //!
 //! Perilaku (belum dijalankan di Windows nyata; butir GF-WIN.2/.4/.8):
 //! - Satu utas `tetituts-capture` memasang KEDUA hook secara permanen dan memompa pesan dengan
-//!   `GetMessageW`; `stop()` memposting `WM_QUIT` ke utas itu lalu join. Callback hanya menerjemahkan,
+//!   `GetMessageW`; `stop()` menandai permintaan berhenti, membangunkan utas lalu join. Callback hanya menerjemahkan,
 //!   memutuskan lewat `Core`, `try_send`, dan kembali (batas `LowLevelHooksTimeout`); kerja lain
 //!   (kursor, perintah mode, pemeriksaan berkala) berjalan di pompa pesan lewat `WM_APP`/`WM_TIMER`.
 //! - `Observe`: semua event diteruskan (`CallNextHookEx`); posisi/tombol/roda dilaporkan, tuts tidak.
@@ -67,7 +67,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
     RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_APP, WM_INPUT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
+    WM_APP, WM_INPUT, WM_TIMER, WM_USER, WNDCLASSW,
 };
 
 // Konstanta murni di chord_state.rs dikunci ke nilai windows-sys (gagal kompilasi bila berbeda).
@@ -442,6 +442,7 @@ impl Drop for MonWatcher {
 
 struct Engine {
     hooks: Option<Hooks>,
+    cursor_watch: cursor::ExitWatch,
     cmds: Receiver<Cmd>,
     mon_rx: Receiver<Vec<PhysicalMonitor>>,
     last_slow: Instant,
@@ -501,7 +502,10 @@ impl Engine {
         let pos = cursor::position_physical()?;
         let desired = center_of(&monitors, pos).unwrap_or(pos);
         let mut guard = CursorGuard::freeze()?;
-        let _ = guard.hide(); // kosmetik (R-8): kegagalan menyembunyikan tidak fatal
+        // Keep the local cursor visible if crash recovery is unavailable.
+        if self.cursor_watch.can_hide() {
+            let _ = guard.hide();
+        }
         let anchor = match cursor::warp_physical_verified(desired.0, desired.1) {
             Ok(anchor) => anchor,
             Err(e) => {
@@ -609,6 +613,13 @@ impl Engine {
         }
         if now.saturating_duration_since(self.last_slow) >= SLOW_CHECK {
             self.last_slow = now;
+            if cursor::is_hidden()
+                && !self.cursor_watch.can_hide()
+                && ctx(|c| c.core.demote(Demote::Watchdog, now)).unwrap_or(false)
+            {
+                let _ = self.enter_observe(None);
+            }
+            cursor::retry_restore();
             return self.check_hooks(now);
         }
         true
@@ -661,23 +672,52 @@ impl Engine {
     }
 }
 
-struct Done<'a>(&'a AtomicBool);
+/// Hold the registration until PostThreadMessageW returns. A thread ID
+/// can be reused as soon as the thread exits, including on a hook failure.
+#[derive(Default)]
+struct PumpSignal {
+    id: Mutex<Option<u32>>,
+    stopped: AtomicBool,
+}
 
-impl Drop for Done<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+impl PumpSignal {
+    fn wake(&self) {
+        let registered = lock(&self.id);
+        if let Some(tid) = *registered {
+            // SAFETY: the pump clears this registration before exiting.
+            // There is no pointer payload. A full queue is already awake.
+            unsafe { PostThreadMessageW(tid, WM_APP, 0, 0) };
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 }
 
-/// Tubuh utas capture. `ready` menerima id utas (untuk `PostThreadMessageW`) atau galat pemasangan.
+struct Done<'a>(&'a PumpSignal);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.stopped.store(true, Ordering::Release);
+        *lock(&self.0.id) = None;
+    }
+}
+
 fn run(
     state: Arc<Mutex<ChordState>>,
     tx: SyncSender<Captured>,
     cmds: Receiver<Cmd>,
-    ready: mpsc::Sender<io::Result<u32>>,
-    finished: Arc<AtomicBool>,
+    ready: mpsc::Sender<io::Result<()>>,
+    signal: Arc<PumpSignal>,
 ) {
-    let _done = Done(&finished);
+    let _done = Done(&signal);
+    let cursor_watch = cursor::ExitWatch::start();
     // SAFETY: panggilan Win32 tanpa penunjuk (kecuali `msg` lokal valid).
     let tid = unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -712,6 +752,7 @@ fn run(
     let (mon_watcher, mon_rx) = MonWatcher::start();
     let mut engine = Engine {
         hooks: Some(hooks),
+        cursor_watch,
         cmds,
         mon_rx,
         last_slow: now,
@@ -725,14 +766,17 @@ fn run(
         let _ = ready.send(Err(error));
         return;
     }
-    let _ = ready.send(Ok(tid));
+    *lock(&signal.id) = Some(tid);
+    if ready.send(Ok(())).is_err() {
+        signal.stop();
+    }
     let mut lost = false;
-    loop {
+    while !signal.stopped() {
         // SAFETY: `msg` valid; `GetMessageW` juga menjalankan callback hook utas ini.
         let mut msg: MSG = unsafe { zeroed() };
         let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
-        if r == 0 {
-            break; // WM_QUIT dari `stop()`
+        if r == 0 || signal.stopped() {
+            break;
         }
         if r < 0 {
             let _ = ctx(|c| c.core.stopped(StopReason::Fatal, Instant::now()));
@@ -803,22 +847,21 @@ impl InputSource for Source {
     }
 
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
-        cursor::restore_system_cursors(); // sesi sebelumnya bisa mati saat Suppress (kursor tersembunyi global)
+        cursor::recover_interrupted();
         let state = Arc::new(Mutex::new(ChordState::default()));
-        let finished = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(PumpSignal::default());
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (t_state, t_finished) = (Arc::clone(&state), Arc::clone(&finished));
+        let (t_state, t_signal) = (Arc::clone(&state), Arc::clone(&signal));
         let handle = std::thread::Builder::new()
             .name("tetituts-capture".into())
-            .spawn(move || run(t_state, events, cmd_rx, ready_tx, t_finished))?;
+            .spawn(move || run(t_state, events, cmd_rx, ready_tx, t_signal))?;
         match ready_rx.recv() {
-            Ok(Ok(tid)) => Ok(Box::new(Control {
+            Ok(Ok(())) => Ok(Box::new(Control {
                 state,
                 cmds: Mutex::new(cmd_tx),
                 thread: Mutex::new(Some(handle)),
-                tid,
-                finished,
+                signal,
             })),
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -839,30 +882,16 @@ pub struct Control {
     state: Arc<Mutex<ChordState>>,
     cmds: Mutex<mpsc::Sender<Cmd>>,
     thread: Mutex<Option<JoinHandle<()>>>,
-    tid: u32,
-    finished: Arc<AtomicBool>,
+    signal: Arc<PumpSignal>,
 }
 
 impl Control {
-    fn wake(&self) {
-        if !self.finished.load(Ordering::Acquire) {
-            // SAFETY: tanpa penunjuk. // ponytail: id utas bisa dipakai ulang bila utas selesai tepat
-            // di antara pemeriksaan dan pemanggilan ini; jendelanya mikrodetik, abaikan.
-            unsafe { PostThreadMessageW(self.tid, WM_APP, 0, 0) };
-        }
-    }
-
     fn shutdown(&self) {
-        if !self.finished.load(Ordering::Acquire) {
-            // SAFETY: tanpa penunjuk.
-            unsafe { PostThreadMessageW(self.tid, WM_QUIT, 0, 0) };
-        }
+        self.signal.stop();
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
-        if cursor::is_hidden() {
-            cursor::restore_system_cursors(); // jaring pengaman setelah utas capture selesai
-        }
+        cursor::retry_restore();
     }
 
     fn command(&self, mode: CaptureMode, at: Option<(i32, i32)>) -> io::Result<()> {
@@ -875,7 +904,7 @@ impl Control {
             )),
         };
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.finished.load(Ordering::Acquire)
+        if self.signal.stopped()
             || lock(&self.cmds)
                 .send(Cmd::SetMode {
                     mode,
@@ -886,7 +915,7 @@ impl Control {
         {
             return gone();
         }
-        self.wake();
+        self.signal.wake();
         match ack_rx.recv_timeout(ACK_TIMEOUT) {
             Ok(r) => r,
             Err(RecvTimeoutError::Disconnected) => gone(),
@@ -899,7 +928,7 @@ impl Control {
                         at: None,
                         ack,
                     });
-                    self.wake();
+                    self.signal.wake();
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -911,14 +940,14 @@ impl Control {
 
     fn warp_cmd(&self, x: i32, y: i32) -> io::Result<()> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.finished.load(Ordering::Acquire)
+        if self.signal.stopped()
             || lock(&self.cmds)
                 .send(Cmd::Warp { x, y, ack: ack_tx })
                 .is_err()
         {
             return cursor::warp_logical(x, y);
         }
-        self.wake();
+        self.signal.wake();
         match ack_rx.recv_timeout(ACK_TIMEOUT) {
             Ok(r) => r,
             Err(RecvTimeoutError::Disconnected) => cursor::warp_logical(x, y),
@@ -939,7 +968,7 @@ impl Drop for Control {
 impl CaptureControl for Control {
     fn suppress_started_at(&self) -> Option<Instant> {
         let start = lock(&self.state).suppress_since;
-        if self.finished.load(Ordering::Acquire) {
+        if self.signal.stopped() {
             None
         } else {
             start
@@ -983,5 +1012,40 @@ impl CaptureControl for Control {
 
     fn stop(self: Box<Self>) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_survives_a_missed_wake_and_retires_the_message_queue() {
+        // Exercise only a disposable thread's message queue. No input hooks,
+        // pointer changes or interaction with another application.
+        let signal = Arc::new(PumpSignal::default());
+        let worker = signal.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _done = Done(&worker);
+            let mut msg: MSG = unsafe { zeroed() };
+            unsafe { PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE) };
+            *lock(&worker.id) = Some(unsafe { GetCurrentThreadId() });
+            tx.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while unsafe { PeekMessageW(&mut msg, null_mut(), WM_APP, WM_APP, PM_NOREMOVE) } == 0 {
+                assert!(Instant::now() < until, "pump did not wake");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(worker.stopped());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        signal.stop();
+        thread.join().unwrap();
+        assert!(lock(&signal.id).is_none());
+        signal.stop();
+        let no_queue = PumpSignal::default();
+        no_queue.stop();
+        assert!(no_queue.stopped());
     }
 }

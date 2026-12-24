@@ -1,10 +1,11 @@
 import { listenerScope } from "../lib/dom.js";
-import { routeName, sharingName } from "../lib/sharing.js";
+import { transferDirection } from "../lib/sharing.js";
 import { transferStatus } from "../lib/transfer-status.js";
 import {
   createTransferTracker, fmtBytes, isActive, isTerminal, needsAction, needsAnswer, transferSignature,
 } from "../lib/transfers.js";
-import { invalidPublishName } from "../lib/validation.js";
+import { conflictChoices } from "./transfer/conflicts.js";
+import { reviewList } from "./transfer/review.js";
 import { createClipboardSection } from "./transfer/clipboard.js";
 import { createFileSender } from "./transfer/send.js";
 import { errText, setText, shout, transferElements } from "./transfer/view.js";
@@ -26,9 +27,9 @@ export function mount(root, ctx) {
   // berubah (fase atau daftar entri), saat perintah gagal, atau setelah RESOLVE_HOLD_MS tanpa
   // perubahan (mis. engine menolak semua nama dengan Notice).
   const resolving = new Map();
-  const conflictSig = (t) => JSON.stringify([t.state?.type, t.state?.entries ?? null]);
-  const choices = new Map(); // offer -> Map(entry -> action)
-  const drafts = new Map(); // offer -> Map(entry -> teks input nama)
+  const revealing = new Map();
+  const reviewKey = t => JSON.stringify([t.direction, t.peer, t.counterparty, t.origin?.device, t.label, t.total, t.state?.type, t.review?.token]);
+  const conflictSig = t => JSON.stringify([reviewKey(t), t.state?.entries ?? null]);
   const notes = new Map(); // offer -> pesan galat/info lokal
   const seenStatus = new Map(); // offer -> teks status terakhir (untuk pengumuman)
   const mono = () => (typeof ctx.now === "function" ? ctx.now() : globalThis.performance.now());
@@ -44,7 +45,6 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
-  const heading = text("h2", {}, "Sharing");
   const listBox = h("div", {});
   const listHeading = title("tr-daftar-judul", "history", "Transfers", { tabindex: "-1" });
   const clearDone = btn("Clear history", () => {
@@ -56,7 +56,7 @@ export function mount(root, ctx) {
     title("tr-action-title", "files", "Needs your attention"), actionList);
   const secTransfers = h("section", { class: "panel-group", "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
     h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
-  const sender = createFileSender(root, ctx, render);
+  const sender = createFileSender(root, ctx, render, listHeading);
   const clipboard = createClipboardSection(root, ctx, render);
   const grid = h("div", { class: "transfer-grid" }, secActions, sender.section, clipboard.section, secTransfers);
 
@@ -80,9 +80,10 @@ export function mount(root, ctx) {
     const live = new Set();
     for (const t of state?.transfers ?? []) {
       live.add(t.offer);
+      const reveal = revealing.get(t.offer);
+      if (reveal && (!t.can_reveal || reveal.sig !== transferSignature(t))) clearRequest(revealing, t.offer);
       const answer = answers.get(t.offer);
       if (answer && (!needsAnswer(t) || answer.sig !== transferSignature(t))) clearRequest(answers, t.offer);
-      if (t.state?.type !== "conflict") { choices.delete(t.offer); drafts.delete(t.offer); }
       const held = resolving.get(t.offer);
       if (held && held.sig !== conflictSig(t)) clearRequest(resolving, t.offer);
       const cancel = cancelling.get(t.offer);
@@ -91,10 +92,10 @@ export function mount(root, ctx) {
       }
       if (cards.get(t.offer)?.li.getAttribute("data-state") !== t.state?.type) notes.delete(t.offer);
     }
-    for (const m of [choices, drafts, notes, seenStatus, cards]) {
+    for (const m of [notes, seenStatus, cards]) {
       for (const id of m.keys()) if (!live.has(id)) m.delete(id);
     }
-    for (const requests of [answers, resolving, cancelling]) {
+    for (const requests of [answers, resolving, cancelling, revealing]) {
       for (const id of requests.keys()) if (!live.has(id)) clearRequest(requests, id);
     }
   }
@@ -173,180 +174,185 @@ export function mount(root, ctx) {
     return ok;
   }
 
-  function renderConflict(t, li) {
-    const entries = t.state.entries ?? [];
-    const ch = choices.get(t.offer) ?? new Map();
-    const dr = drafts.get(t.offer) ?? new Map();
-    choices.set(t.offer, ch);
-    drafts.set(t.offer, dr);
-    const fk = (what, entry) => `t:${t.offer}|${what}|${entry}`;
-    // Selama transfer_resolve berjalan, pilihan yang dikirim dikunci agar layar sama dengan yang diproses backend.
-    const locked = resolving.has(t.offer) || cancelling.has(t.offer);
-    const editable = () => !dead && !locked && cards.get(t.offer)?.li === li;
-    const lock = (attrs) => (locked ? { ...attrs, "aria-disabled": "true" } : attrs);
-    const ul = h("ul", { "data-conflicts": "" });
-    const inputs = new Map();
-    for (const entry of entries) {
-      const row = h("li", { "data-entry": entry });
-      row.appendChild(text("span", {}, entry));
-      const input = h("input", { type: "text", "aria-label": `New name for ${entry}`, placeholder: "New name", "data-fk": fk("name", entry), readonly: locked });
-      input.value = dr.get(entry) ?? "";
-      inputs.set(entry, input);
-      input.addEventListener("input", () => {
-        const card = cards.get(t.offer);
-        if (!editable()) return;
-        dr.set(entry, input.value);
-        // Editing invalidates even a bulk choice. Keep the live input node
-        // and its selection, including during IME composition and progress events.
-        const cleared = ch.delete(entry);
-        if (cleared) {
-          for (const button of row.querySelectorAll("button")) button.setAttribute("aria-pressed", "false");
-          apply.setAttribute("aria-disabled", "true");
-        }
-        setText(summary, input.value ? "Select Rename or press Enter to confirm the new name." : "No action selected");
-        const hadNote = notes.delete(t.offer);
-        if (hadNote) {
-          const note = li.querySelector("[data-note]");
-          if (note) note.hidden = true;
-        }
-        if (hadNote || cleared) card.sig = cardSig(t);
-      });
-      row.appendChild(input);
-      const pick = (action) => { if (!editable()) return; ch.set(entry, action); notes.delete(t.offer); render(); };
-      const doRename = () => {
-        if (!editable()) return;
-        const name = input.value ?? "";
-        dr.set(entry, name);
-        if (invalidPublishName(name)) {
-          ch.delete(entry);
-          notes.set(t.offer, `Enter a valid new name for ${entry}. Avoid reserved names, path separators, and trailing spaces or periods.`);
-          render();
-          shout(announce, notes.get(t.offer));
-          return;
-        }
-        pick({ type: "rename", name });
-      };
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault?.(); doRename(); } });
-      const c = ch.get(entry);
-      const on = (type) => ({ "aria-pressed": String(c?.type === type) }); // pilihan terlihat pada tombolnya
-      row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry), ...on("rename") })));
-      row.appendChild(btn("Skip", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry), ...on("skip") })));
-      row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
-        "data-fk": fk("retry", entry), ...on("retry"), "data-tooltip": "Try saving with the same name after moving the existing file",
-      })));
-      const summary = text("span", { "data-choice": "", "aria-live": "polite" }, c
-        ? `Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}`
-        : input.value ? "Select Rename or press Enter to confirm the new name." : "No action selected");
-      row.appendChild(summary);
-      ul.appendChild(row);
-    }
-    li.appendChild(text("p", { class: "conflict-help" },
-      "Retry save keeps the same name. Move the existing file first to free up that name. Tetituts preserves existing files."));
-    if (entries.length > 1) {
-      const all = (action) => { if (!editable()) return; for (const e of entries) ch.set(e, action); notes.delete(t.offer); render(); };
-      li.appendChild(h("div", { class: "conflict-bulk", role: "group", "aria-label": "Actions for all conflicting names" },
-        btn("Skip all", () => all({ type: "skip" }), lock({ "data-fk": `t:${t.offer}|skip-all` })),
-        btn("Retry all saves", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
-    }
-    li.appendChild(ul);
-    const ready = () => entries.length > 0 && entries.every((entry) => {
-      const action = ch.get(entry);
-      const value = inputs.get(entry).value;
-      return action && value === (dr.get(entry) ?? "")
-        && (action.type !== "rename" || (action.name === value && !invalidPublishName(value)));
-    });
-    const apply = btn("Apply choices", () => {
-      if (!editable()) return;
-      // Validate the visible value again in case the WebView missed an input event.
-      if (!ready()) {
-        for (const [entry, input] of inputs) {
-          if (input.value !== (dr.get(entry) ?? "")) {
-            dr.set(entry, input.value);
-            ch.delete(entry);
-          }
-        }
-        notes.set(t.offer, "Choose an action for each conflicting name.");
+  function renderConflict(t, li, view, current) {
+    conflictChoices(doc, li, {
+      offer: t.offer, entries: t.state.entries ?? [], view, current,
+      locked: resolving.has(t.offer) || cancelling.has(t.offer),
+      clearNote() {
+        if (!notes.delete(t.offer)) return;
+        const note = li.querySelector("[data-note]");
+        if (note) note.hidden = true;
+        cards.get(t.offer).sig = cardSig(t, transferDirection(state, t));
+      },
+      refresh() {
+        notes.delete(t.offer);
+        cards.get(t.offer).sig = null;
         render();
-        shout(announce, notes.get(t.offer));
-        return;
-      }
-      // Setiap pengiriman punya identitas sendiri: jawaban terlambat dari pengiriman lama
-      // tidak boleh melepas kunci pengiriman yang lebih baru.
-      const held = { sig: conflictSig(t), timer: null };
-      const unlock = () => {
-        if (resolving.get(t.offer) !== held) return;
-        clearRequest(resolving, t.offer);
-        if (!dead) render();
-      };
-      resolving.set(t.offer, held);
-      render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
-      const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Choices submitted.", () => resolving.get(t.offer) === held).then((ok) => {
-        if (!ok) return unlock();
-        // Engine menerima perintah; batas waktu cadangan dihitung sejak itu.
-        if (dead || resolving.get(t.offer) !== held) return;
-        held.timer = setTimeout(unlock, RESOLVE_HOLD_MS);
-        held.timer?.unref?.();
-      });
-    }, { "data-fk": `t:${t.offer}|apply`, ...(ready() && !locked ? {} : { "aria-disabled": "true" }), ...(locked ? { "aria-busy": "true" } : {}) });
-    li.appendChild(apply);
+      },
+      error(message) {
+        notes.set(t.offer, message);
+        cards.get(t.offer).sig = null;
+        render();
+        shout(announce, message);
+      },
+      submit(actions) {
+        // Setiap pengiriman punya identitas sendiri: jawaban terlambat dari pengiriman lama
+        // tidak boleh melepas kunci pengiriman yang lebih baru.
+        const held = { sig: conflictSig(t), timer: null };
+        const unlock = () => {
+          if (resolving.get(t.offer) !== held) return;
+          clearRequest(resolving, t.offer);
+          if (!dead) render();
+        };
+        resolving.set(t.offer, held);
+        render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
+        call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Choices submitted.", () => resolving.get(t.offer) === held).then((ok) => {
+          if (!ok) return unlock();
+          // Engine menerima perintah; batas waktu cadangan dihitung sejak itu.
+          if (dead || resolving.get(t.offer) !== held) return;
+          held.timer = setTimeout(unlock, RESOLVE_HOLD_MS);
+          held.timer?.unref?.();
+        });
+      },
+    });
   }
 
+  // GTK takes the mouse grab from WebKit when a native drag starts. The
+  // next press can arrive as mousedown without pointerdown after either a
+  // successful drop or Escape. Keep a single gesture across both event paths.
+  let gesture;
+  subscriptions.add(() => gesture?.stop());
   function dragHandle(t, entry) {
-    const handle = text("span", { "data-drag-copy": "", "data-tooltip": "Drag to a folder to make a copy" }, "Drag to copy");
-    let down = null;
-    const clear = () => { down = null; };
-    handle.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || event.isPrimary === false) return;
-      down = { x: event.clientX, y: event.clientY, id: event.pointerId };
-      handle.setPointerCapture?.(event.pointerId);
-    });
-    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(type, clear);
-    handle.addEventListener("pointermove", (event) => {
-      if (!down || down.id !== event.pointerId) return;
-      if (!(event.buttons & 1)) return clear();
-      if (Math.hypot(event.clientX - down.x, event.clientY - down.y) < 5) return;
-      clear();
-      if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
-      if (dead || root.hidden || !root.contains(handle) || !state?.settings?.experimental?.drag_native) return;
-      call(t.offer, "transfer_drag", { offer: t.offer, peer: t.peer, entry });
-    });
+    const handle = text("span", { "data-drag-copy": "", role: "img",
+      "aria-label": `Drag to copy ${entry}`, "data-tooltip": "Drag to a folder to make a copy" }, "Drag to copy");
+    function press(event) {
+      if (dead || event.button !== 0 || event.isPrimary === false) return;
+      const mouse = event.type === "mousedown";
+      if (mouse) {
+        event.preventDefault?.();
+        if (gesture?.handle === handle && !gesture.mouse) return;
+      }
+      gesture?.stop();
+      const held = listenerScope();
+      const id = event.pointerId;
+      function stop() {
+        held.clear();
+        if (gesture?.stop === stop) gesture = null;
+        if (!mouse && handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
+      }
+      function move(e) {
+        if (!mouse && e.pointerId !== id) return;
+        if (!(e.buttons & 1)) return stop();
+        if (Math.hypot(e.clientX - event.clientX, e.clientY - event.clientY) < 5) return;
+        stop();
+        if (dead || root.hidden || !root.contains(handle) || !state?.settings?.experimental?.drag_native) return;
+        call(t.offer, "transfer_drag", { offer: t.offer, peer: t.peer, entry });
+      }
+      gesture = { handle, mouse, stop };
+      held.on(doc, "keydown", e => { if (e.key === "Escape") stop(); });
+      held.on(doc, "visibilitychange", () => { if (doc.visibilityState === "hidden") stop(); });
+      held.on(doc, "mousedown", e => { if (!handle.contains(e.target)) stop(); });
+      if (doc.defaultView?.addEventListener) held.on(doc.defaultView, "blur", stop);
+      if (mouse) {
+        held.on(doc, "mouseup", stop);
+        held.on(doc, "mousemove", move);
+      } else {
+        for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) held.on(handle, type, stop);
+        held.on(handle, "pointermove", move);
+        // A quick release can retire the pointer before WebKit processes
+        // this event. Never keep a gesture waiting for a lost pointer.
+        try { handle.setPointerCapture?.(id); } catch { stop(); }
+      }
+    }
+    handle.addEventListener("pointerdown", press);
+    handle.addEventListener("mousedown", press);
     return handle;
   }
 
-  function renderResults(t, li, entries) {
+  async function revealFiles(t, li, entry) {
+    const { offer } = t;
+    if (dead || cards.get(offer)?.li !== li || revealing.has(offer) || cancelling.has(offer)) return;
+    const request = { sig: transferSignature(t), entry };
+    const finish = message => {
+      if (dead || revealing.get(offer) !== request) return;
+      clearRequest(revealing, offer);
+      if (message && !cancelling.has(offer)) {
+        notes.set(offer, message);
+        shout(announce, message);
+      }
+      render();
+    };
+    revealing.set(offer, request);
+    request.timer = setTimeout(() => finish("The file manager hasn’t responded. Check its window or try again."), CONFIRM_HOLD_MS);
+    request.timer?.unref?.();
+    if (notes.get(offer) === announce.textContent.trimEnd()) setText(announce, "");
+    notes.delete(offer);
+    render();
+    try {
+      await ctx.ipc.invoke("transfer_reveal", entry == null ? { offer } : { offer, entry });
+      finish();
+    } catch (err) {
+      finish(errText(err));
+    }
+  }
+
+  function renderResults(t, li, entries, view, current) {
     const ul = h("ul", { "data-results": "" });
-    for (const e of entries) {
+    const canShow = t.direction === "receive" && t.can_reveal;
+    const perItem = canShow && entries.filter(e => e.outcome?.type === "published").length > 1;
+    const pending = revealing.get(t.offer);
+    const row = e => {
       const o = e.outcome?.type;
       let s;
       if (o === "published") s = `Saved${e.outcome.renamed ? ` as ${e.outcome.renamed}` : ""}`;
       else if (o === "skipped") s = "Skipped";
+      else if (o === "unfinished") s = "Not saved";
       else s = "Failed";
-      const item = text("li", { "data-entry": e.entry, "data-outcome": o ?? "" }, `${e.entry}: ${s}`);
-      if (state.settings?.experimental?.drag_native && t.can_drag && t.direction === "receive"
-          && t.state.type === "done" && !t.relay && o === "published") {
-        item.appendChild(dragHandle(t, e.outcome.renamed ?? e.entry));
+      const attrs = { "data-entry": e.entry, "data-outcome": o ?? "" };
+      const summary = `${e.entry}: ${s}`;
+      const actions = perItem && o === "published" ? h("span", { class: "result-actions" }) : null;
+      const item = actions
+        ? h("li", { ...attrs, class: "saved-result" }, text("span", { class: "result-name" }, summary), actions)
+        : text("li", attrs, summary);
+      if (o === "published") {
+        const name = e.outcome.renamed ?? e.entry;
+        if (state.settings?.experimental?.drag_native && t.can_drag && t.direction === "receive"
+            && t.state.type === "done" && !t.relay) (actions ?? item).appendChild(dragHandle(t, name));
+        if (actions) {
+          const busy = pending?.entry === name;
+          const label = busy ? "Locating…" : "Show in folder";
+          actions.appendChild(btn(label, () => {
+            if (current() && ul.contains(item)) revealFiles(t, li, name);
+          }, {
+            class: "sharing-link", "data-show-entry": "", "data-fk": `t:${t.offer}|item|${name}`,
+            "aria-label": `${label} · ${name}`,
+            "aria-disabled": pending || cancelling.has(t.offer) ? "true" : null, "aria-busy": busy ? "true" : null,
+          }));
+        }
       }
-      ul.appendChild(item);
-    }
-    li.appendChild(ul);
+      return item;
+    };
+    reviewList(doc, {
+      container: li, list: ul, items: entries, view, key: `t:${t.offer}|results`, label: "transfer results",
+      names: e => [e.entry, e.outcome?.renamed], unsaved: e => e.outcome?.type !== "published", row, current,
+    });
     // Hanya bila engine mengetahui folder terbit aktual tawaran ini (bukan papan klip/relay).
-    if (t.direction === "receive" && t.can_reveal && entries.some((e) => e.outcome?.type === "published")) {
-      li.appendChild(btn("Show files", () => call(t.offer, "transfer_reveal", { offer: t.offer }), {
-        "data-fk": `t:${t.offer}|reveal`, "aria-label": `Show ${t.label} in its folder`,
+    if (canShow && entries.some((e) => e.outcome?.type === "published")) {
+      const busy = pending && pending.entry == null;
+      const label = busy ? "Locating files…" : "Show files";
+      li.appendChild(btn(label, () => revealFiles(t, li), {
+        "aria-disabled": pending || cancelling.has(t.offer) ? "true" : null, "aria-busy": busy ? "true" : null,
+        "data-fk": `t:${t.offer}|reveal`, "aria-label": `${label} · ${t.label}`,
       }));
     }
   }
 
-  function renderTransfer(t, changes) {
+  function renderTransfer(t, changes, dir) {
     const li = h("li", { "data-transfer": t.offer, "data-state": t.state?.type ?? "", "data-fk": `t:${t.offer}`, tabindex: "-1" });
-    const via = sharingName(state, t.peer, t.origin);
-    // PeerName = { device, name } (KLARIFIKASI KEPUTUSAN-KONTRAK); asal dibandingkan lewat device.
-    const direct = t.origin?.device === t.peer;
-    const from = t.origin?.name && !direct ? `, from ${routeName(state, t.origin)}` : "";
-    const dir = t.direction === "receive"
-      ? (direct ? `Receiving from ${via}` : `Receiving via ${via}${from}`)
-      : `Sending via ${via}`;
+    const current = () => !dead && cards.get(t.offer)?.li === li;
+    const key = reviewKey(t);
+    const previous = cards.get(t.offer)?.review;
+    const review = previous?.key === key ? previous : { key, offer: {}, conflicts: {}, results: {} };
     const summary = needsAnswer(t) ? li.appendChild(h("div", { class: "offer-summary" })) : li;
     summary.appendChild(text("strong", {}, `${dir}: ${t.label}`));
     const st = t.state ?? {};
@@ -355,7 +361,10 @@ export function mount(root, ctx) {
     summary.appendChild(text("p", { "data-status": "" }, status));
     const prev = seenStatus.get(t.offer);
     if (needsAction(t)) li.setAttribute("data-awaiting", "");
-    if (prev !== status && (prev !== undefined || needsAction(t))) changes.push(`${dir}: ${t.label}. ${status}.`);
+    if (prev !== status && (prev !== undefined || needsAction(t))) {
+      const sentence = /[.?!…]$/.test(status) ? status : status + ".";
+      changes.push(`${dir}: ${t.label}. ${sentence}`);
+    }
     const previousPhase = cards.get(t.offer)?.li.getAttribute("data-state");
     if (previousPhase !== st.type && t.direction === "receive" && needsAction(t) && root.hidden) {
       const prompt = needsAnswer(t) ? "Accept or decline this transfer." : "Resolve file names to finish saving.";
@@ -374,23 +383,23 @@ export function mount(root, ctx) {
       const entries = t.review.entries;
       const details = summary.appendChild(h("details", { class: "offer-files" }));
       details.appendChild(text("summary", {}, `${entries.length} items · Review names and sizes`));
-      const list = details.appendChild(h("ol", { dir: "ltr" }));
-      let index = 0;
-      const more = btn("Show more", () => appendPage());
-      const appendPage = () => {
-        const end = Math.min(index + 50, entries.length);
-        while (index < end) {
-          const [path, size] = entries[index++];
-          list.appendChild(h("li", {}, text("bdi", { dir: "ltr" }, path), text("span", {}, ` · ${fmtBytes(size)}`)));
-        }
-        more.hidden = index === entries.length;
-      };
-      details.appendChild(more);
-      appendPage();
+      details.open = !!review.offer.open;
+      details.addEventListener("toggle", () => { if (current()) review.offer.open = details.open; });
+      reviewList(doc, {
+        container: details, list: h("ol", { dir: "ltr" }), items: entries, view: review.offer,
+        key: `t:${t.offer}|offer`, label: "offered items", current, names: ([path]) => [path],
+        row: ([path, size]) => h("li", {}, text("bdi", { dir: "ltr" }, path), text("span", {}, ` · ${fmtBytes(size)}`)),
+        note: "Accept or decline applies to the entire transfer, including items outside this search.",
+      });
     }
     if (needsAction(t)) deadline = summary.appendChild(text("p", { "data-deadline": "" }, ""));
-    if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
-      prog = li.appendChild(h("progress", { "aria-label": `Progress for ${t.label}` }));
+    if (["preparing", "running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
+      let title = `Progress for ${t.label}`;
+      if (st.type === "preparing") title = `Checking files for ${t.label}`;
+      if (st.type === "accepted" && t.destination_progress) title = `Preparing the destination folder for ${t.label}`;
+      if (st.type === "verified") title = t.direction === "receive"
+        ? `Saving ${t.label}` : `Waiting for the recipient to save ${t.label}`;
+      prog = li.appendChild(h("progress", { "aria-label": title }));
       line = text("span", { "data-progress": "" }, "");
       estimate = text("span", { "data-estimate": "" }, "");
       li.appendChild(h("p", { class: "transfer-metrics" }, line, estimate));
@@ -406,8 +415,8 @@ export function mount(root, ctx) {
         }));
       }
     }
-    if (st.type === "conflict") renderConflict(t, li);
-    if (entries?.length || st.type === "done") renderResults(t, li, entries);
+    if (st.type === "conflict") renderConflict(t, li, review.conflicts, current);
+    if (entries?.length || st.type === "done") renderResults(t, li, entries, review.results, current);
 
     if (isActive(t) && !needsAnswer(t)) {
       if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Waiting for cancellation confirmation."));
@@ -418,7 +427,7 @@ export function mount(root, ctx) {
     }
     const n = answer?.error ?? notes.get(t.offer);
     if (n) li.appendChild(text("p", { "data-note": "" }, n));
-    return { li, prog, line, estimate, deadline };
+    return { li, prog, line, estimate, deadline, review };
   }
 
   // Sisa waktu menjawab tawaran masuk, diperbarui di tempat; kembalikan ms sampai detik berikutnya.
@@ -430,7 +439,9 @@ export function mount(root, ctx) {
     const left = at - mono();
     const secs = Math.max(0, Math.ceil(left / 1000));
     const action = t.state?.type === "conflict" ? "Resolve names" : "Respond";
-    setText(c.deadline, secs > 0 ? `${action} in about ${secs} second${secs === 1 ? "" : "s"}.` : "Time to respond is almost up.");
+    const remaining = secs < 60 ? `${secs} second${secs === 1 ? "" : "s"}`
+      : `${Math.floor(secs / 60)} min${secs % 60 ? ` ${secs % 60} sec` : ""}`;
+    setText(c.deadline, secs > 0 ? `${action} in about ${remaining}.` : "Time to respond is almost up.");
     return secs > 0 ? left - (secs - 1) * 1000 : Infinity;
   }
 
@@ -439,6 +450,7 @@ export function mount(root, ctx) {
     // Tombol yang ditekan (Sembunyikan di kartu, atau Bersihkan riwayat) bisa hilang: fokus pindah
     // ke kartu tersisa pertama, atau ke judul daftar.
     const hadFocus = a && (listBox.contains(a) || a === clearDone);
+    for (const offer of offers) clearRequest(revealing, offer);
     tracker.dismiss(state?.transfers, offers);
     render();
     const lost = !doc.activeElement || (!listBox.contains(doc.activeElement) && doc.activeElement !== clearDone) || clearDone.hidden;
@@ -449,27 +461,63 @@ export function mount(root, ctx) {
   }
 
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
-  function cardSig(t) {
-    const { done, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
+  function cardSig(t, dir) {
+    const { done, preparation, destination_progress, saving, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
     const answer = answers.get(t.offer);
-    return JSON.stringify([rest, state.settings?.experimental?.drag_native, sharingName(state, t.peer, t.origin), routeName(state, t.origin), notes.get(t.offer) ?? null,
-      answer?.action, answer?.error, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
+    return JSON.stringify([rest, Boolean(t.state.type === "accepted" && destination_progress),
+      state.settings?.experimental?.drag_native, dir, notes.get(t.offer) ?? null,
+      answer?.action, answer?.error, cancelling.has(t.offer), resolving.has(t.offer), revealing.has(t.offer)]);
   }
 
   // Update progress in place and wake when the displayed estimate expires.
   function fillProgress(c, t, now) {
     if (!c.prog) return Infinity;
-    const measured = Number.isFinite(t.done) && t.done >= 0;
-    const known = Number.isFinite(t.total) && t.total > 0;
-    let line = measured ? fmtBytes(t.done) : "";
+    // Destination setup counts manifest entries on either peer. The local
+    // save pass counts top-level decisions, including skips and conflicts.
+    const setup = t.state.type === "accepted" && t.destination_progress;
+    if (setup || t.state.type === "verified") {
+      const counter = setup || (t.direction === "receive" && t.saving);
+      const processed = setup ? setup.prepared : counter?.processed;
+      const total = counter?.total;
+      let line = "";
+      if (Number.isSafeInteger(processed) && Number.isSafeInteger(total)
+          && total > 0 && processed >= 0 && processed <= total) {
+        line = `${setup ? "Prepared" : "Processed"} ${processed} of ${total} item${total === 1 ? "" : "s"}`;
+        c.prog.setAttribute("max", String(total));
+        c.prog.setAttribute("value", String(processed));
+        c.prog.setAttribute("aria-valuetext", line);
+      } else {
+        c.prog.removeAttribute("value");
+        c.prog.removeAttribute("max");
+        c.prog.removeAttribute("aria-valuetext");
+      }
+      setText(c.line, line);
+      setText(c.estimate, "");
+      return Infinity;
+    }
+    const preparing = t.state.type === "preparing";
+    const done = preparing ? t.preparation?.checked : t.done;
+    const total = preparing ? t.preparation?.total : t.total;
+    const measured = Number.isFinite(done) && done >= 0;
+    const known = Number.isFinite(total) && total > 0;
+    let line = measured ? fmtBytes(done) : "";
     if (known && measured) {
-      c.prog.setAttribute("max", String(t.total));
-      c.prog.setAttribute("value", String(Math.min(t.done, t.total)));
-      const pct = Math.min(100, Math.floor((t.done / t.total) * 100));
-      line += ` of ${fmtBytes(t.total)} (${pct}%)`;
+      c.prog.setAttribute("max", String(total));
+      c.prog.setAttribute("value", String(Math.min(done, total)));
+      const pct = Math.min(100, Math.floor((done / total) * 100));
+      line += ` of ${fmtBytes(total)} (${pct}%)`;
     } else {
       c.prog.removeAttribute("value");
       c.prog.removeAttribute("max");
+    }
+    if (preparing) {
+      const count = t.preparation?.entries;
+      const items = count ? `${count} item${count === 1 ? "" : "s"}` : "";
+      const status = known && measured ? `Checking ${line}`
+        : total === 0 ? "Preparing empty files and folders…" : "Reading file list…";
+      setText(c.line, items ? `${items} · ${status}` : status);
+      setText(c.estimate, "");
+      return Infinity;
     }
     const estimate = tracker.estimate(t, now);
     setText(c.line, line);
@@ -484,10 +532,23 @@ export function mount(root, ctx) {
     const changes = [];
     const now = mono();
     let wake = Infinity;
+    const scroll = [];
     const lis = list.map((t) => {
-      const sig = cardSig(t);
+      const dir = transferDirection(state, t);
+      const sig = cardSig(t, dir);
       let c = cards.get(t.offer);
-      if (!c || c.sig !== sig) { c = { ...renderTransfer(t, changes), sig }; cards.set(t.offer, c); }
+      if (!c || c.sig !== sig) {
+        const previous = c;
+        c = { ...renderTransfer(t, changes, dir), sig };
+        cards.set(t.offer, c);
+        if (previous?.review === c.review) {
+          for (const el of previous.li.querySelectorAll("[data-paged]")) {
+            if (!el.scrollTop) continue;
+            const next = [...c.li.querySelectorAll("[data-paged]")].find(node => node.getAttribute("data-fk") === el.getAttribute("data-fk"));
+            if (next) scroll.push([next, el.scrollTop]);
+          }
+        }
+      }
       wake = Math.min(wake, fillProgress(c, t, now), fillDeadline(c, t));
       return c.li;
     });
@@ -500,6 +561,7 @@ export function mount(root, ctx) {
     clearDone.hidden = !list.some(isTerminal);
     setText(listEmpty, pending ? "No other transfers." : "No transfers yet.");
     sync(listBox, [list.length > pending ? listUl : listEmpty]);
+    for (const [list, top] of scroll) list.scrollTop = top;
     if (changes.length) setText(announce, changes.join(" "));
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.
     clearTimeout(stallTimer);
@@ -517,9 +579,9 @@ export function mount(root, ctx) {
     const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     const fromPending = key && actionList.contains(a);
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
-    if (!state) root.replaceChildren(heading, text("p", {}, "Loading transfers…"));
+    if (!state) root.replaceChildren(text("p", {}, "Loading transfers…"));
     else {
-      if (root.children[1] !== grid) root.replaceChildren(heading, grid);
+      if (root.children[0] !== grid) root.replaceChildren(grid);
       sender.draw();
       drawTransfers();
       clipboard.draw();
@@ -571,7 +633,10 @@ export function mount(root, ctx) {
   return {
     toggleClipboard: clipboard.toggleClipboard,
     clipboardPending: clipboard.pending,
+    clipboardRecovery: clipboard.recovery,
+    checkClipboard: clipboard.checkClipboard,
     showPicker: sender.showPicker,
+    restartBlock: sender.restartBlock,
     update(snapshot) {
       if (dead) return;
       if (snapshot) ingestSnapshot(snapshot);
@@ -586,7 +651,7 @@ export function mount(root, ctx) {
       clipboard.unmount();
       clearTimeout(stallTimer);
       clearTimeout(focusTimer);
-      for (const requests of [answers, resolving, cancelling]) {
+      for (const requests of [answers, resolving, cancelling, revealing]) {
         for (const offer of requests.keys()) clearRequest(requests, offer);
       }
       root.replaceChildren();

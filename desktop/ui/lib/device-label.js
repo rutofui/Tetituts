@@ -26,3 +26,19 @@ export function deviceLabel(state, id, fallbackName, route = []) {
   const duplicate = all.some((p) => p.id && p.id !== id && key(p.name?.trim() || "Unnamed device") === match);
   return duplicate ? `${name} · ID ${code(all, id)}` : name;
 }
+
+// A local attempt is not yet an online session. A pending pair still needs
+// confirmation, even when the transport has connected.
+export const CONNECTION = {
+  pending: "Waiting for pairing confirmation",
+  connected: "Connected",
+  connecting: "Connecting…",
+  disconnected: "Disconnected",
+};
+export const connectionState = p => p.pending_pair ? "pending" : p.online ? "connected" : p.connecting ? "connecting" : "disconnected";
+
+export function connectionIssue(peer) {
+  const phase = connectionState(peer);
+  if (phase === "connected") return "";
+  return phase === "pending" ? "Finish pairing first" : CONNECTION[phase];
+}

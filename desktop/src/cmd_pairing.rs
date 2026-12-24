@@ -1,10 +1,11 @@
-//! Perintah pairing: pairing_open, pairing_close, pair_with, pairing_confirm.
+//! Perintah pairing: pairing_open, pairing_close, pairing_refresh, pair_with, pairing_confirm.
 //!
 //! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `endpoint`: `Endpoint` (`{type:"ip"|"ble", value}`, IP atau ID BLE sesuai `routes`); `attempt`: `u64` (penghitung, angka JSON); `perms`: `Perms`.
+//! - `before`: izin lokal yang ditinjau saat memasangkan ulang. Kosong untuk perangkat baru.
 //! - `request`: usulan opsional pemrakarsa untuk ditinjau di komputer penerima.
 //! - Hasil `pair_with`: `Reply::Attempt` -> `{ attempt }`.
 
@@ -24,6 +25,13 @@ pub fn pairing_open(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn pairing_close(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
     rt.done(EngineCommand::ClosePairing)
+}
+
+/// Rebuild only a pending comparison through the original local event channel.
+/// No comparison code is included in app_state or the command reply.
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn pairing_refresh(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
+    rt.done(EngineCommand::RefreshPairing)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -49,13 +57,24 @@ pub fn pairing_confirm(
     perms: Perms,
     make_controller: bool,
     request: Option<PairingRequest>,
+    before: Option<Perms>,
 ) -> Result<(), EngineError> {
-    rt.done(EngineCommand::ConfirmPairing {
-        attempt,
-        accept,
-        perms,
-        make_controller,
-        request,
+    rt.done(if accept {
+        EngineCommand::AcceptPairing {
+            attempt,
+            before,
+            perms,
+            make_controller,
+            request,
+        }
+    } else {
+        EngineCommand::ConfirmPairing {
+            attempt,
+            accept: false,
+            perms,
+            make_controller,
+            request,
+        }
     })
 }
 
@@ -68,31 +87,54 @@ mod tests {
     fn open_close_confirm_are_forwarded() {
         let h = Harness::new();
         pairing_open(h.rt()).unwrap();
+        pairing_refresh(h.rt()).unwrap();
         pairing_close(h.rt()).unwrap();
-        pairing_confirm(h.rt(), 3, true, Perms::default(), true, None).unwrap();
+        pairing_confirm(h.rt(), 3, true, Perms::default(), true, None, None).unwrap();
         let request = PairingRequest {
             control: true,
             ..PairingRequest::default()
         };
-        pairing_confirm(h.rt(), 4, true, Perms::default(), true, Some(request)).unwrap();
+        let reviewed = Perms {
+            control: true,
+            ..Perms::default()
+        };
+        pairing_confirm(
+            h.rt(),
+            4,
+            true,
+            Perms::default(),
+            true,
+            Some(request),
+            Some(reviewed),
+        )
+        .unwrap();
+        pairing_confirm(h.rt(), 5, false, Perms::default(), false, None, None).unwrap();
         assert_eq!(
             h.sent(),
             vec![
                 EngineCommand::OpenPairing,
+                EngineCommand::RefreshPairing,
                 EngineCommand::ClosePairing,
-                EngineCommand::ConfirmPairing {
+                EngineCommand::AcceptPairing {
                     attempt: 3,
-                    accept: true,
+                    before: None,
                     perms: Perms::default(),
                     make_controller: true,
                     request: None,
                 },
-                EngineCommand::ConfirmPairing {
+                EngineCommand::AcceptPairing {
                     attempt: 4,
-                    accept: true,
+                    before: Some(reviewed),
                     perms: Perms::default(),
                     make_controller: true,
                     request: Some(request),
+                },
+                EngineCommand::ConfirmPairing {
+                    attempt: 5,
+                    accept: false,
+                    perms: Perms::default(),
+                    make_controller: false,
+                    request: None,
                 }
             ]
         );

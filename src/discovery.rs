@@ -172,9 +172,21 @@ pub struct LanBrowser {
     events: Receiver<ServiceEvent>,
 }
 
+// A link can return while both daemons are backing off between queries.
+// Recheck local interfaces on the same one-second cycle as the address
+// watcher on an offline host. This does not poll peers on the network.
+fn lan_daemon() -> io::Result<ServiceDaemon> {
+    let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+    if let Err(error) = daemon.set_ip_check_interval(1) {
+        let _ = shutdown(&daemon);
+        return Err(io::Error::other(error));
+    }
+    Ok(daemon)
+}
+
 impl LanBrowser {
     pub fn start() -> io::Result<Self> {
-        let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+        let daemon = lan_daemon()?;
         match daemon.browse(SERVICE_TYPE) {
             Ok(events) => Ok(Self {
                 daemon: Some(daemon),
@@ -305,7 +317,7 @@ fn usable_lan_address(ip: IpAddr) -> bool {
 
 /// Whether an interface address may carry the wildcard advertisement: not loopback,
 /// unspecified or multicast, and not in a Tailscale range (decided by range, not interface name).
-fn advertisable_ip(ip: IpAddr) -> bool {
+pub(crate) fn advertisable_ip(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     usable_lan_address(ip) && !is_tailscale_addr(ip)
 }
@@ -347,7 +359,7 @@ impl LanAdvertisement {
     /// Advertises `name` on every interface address except loopback and Tailscale ranges
     /// (addresses follow the host automatically). The caller owns the listener on `port`.
     ///
-    /// The instance name is `name` verbatim (the caller appends any `-<profile>` suffix).
+    /// The instance name is the configured device name verbatim.
     /// The host name is `tetituts-<id8>.local.`, so two instances on one host never share a
     /// host name even with equal `name`. TXT carries `v=2` and `id=<id8>`.
     ///
@@ -358,7 +370,7 @@ impl LanAdvertisement {
     /// ` (2)` suffix. Distinct `id8` keeps host names distinct, so only the instance renames.
     pub fn start_wildcard(port: u16, name: &str, id8: &str) -> io::Result<LanAdvertisement> {
         let service = wildcard_service_info(port, name, id8)?;
-        let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+        let daemon = lan_daemon()?;
         let fullname = service.get_fullname().to_string();
         let excluded = IfKind::Predicate(IfPredicate::new(|interface| {
             excluded_interface_ip(&interface.ip())

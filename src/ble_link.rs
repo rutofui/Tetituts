@@ -18,8 +18,9 @@
 //! jenis 3 CLOSE  : isi kosong; penutupan kanal oleh pengirim (setelah semua DATA-nya)
 //! ```
 //!
-//! Tiap kanal punya `Reassembler` sendiri, jadi fragmen kanal berbeda boleh
-//! berselang-seling (inilah yang memungkinkan prioritas kanal 0).
+//! Each message keeps one fragment size. The first fragment determines
+//! the inbound size independently of our write/notification MTU. Channels
+//! can interleave without changing each other's reassembly state.
 //!
 //! # Penjadwal dan tekanan balik
 //!
@@ -175,7 +176,7 @@ struct Chan {
     /// Pegangan sudah diambil (client: saat open; server: saat accept).
     taken: bool,
     rx: VecDeque<u8>,
-    reasm: Reassembler,
+    reasm: Option<Reassembler>,
     send_credit: usize,
     grant_pending: usize,
     local_shut: bool,
@@ -191,7 +192,6 @@ struct Inner {
     /// Pipa yang dijatuhkan `fail`; dibuang `op` SETELAH mutex dilepas.
     graveyard: Option<Box<dyn MessagePipe>>,
     role: LinkRole,
-    payload_limit: usize,
     data_window: usize,
     chans: [Chan; 3],
     ctl: VecDeque<Vec<u8>>,
@@ -247,13 +247,12 @@ impl Inner {
 
     fn open_chan(&mut self, ch: usize, taken: bool) {
         let window = self.window(ch);
-        let reasm = Reassembler::new(self.payload_limit).expect("payload_limit valid");
         let c = &mut self.chans[ch];
         c.open = true;
         c.gen += 1;
         c.taken = taken;
         c.rx.clear();
-        c.reasm = reasm;
+        c.reasm = None;
         c.send_credit = window;
         c.grant_pending = 0;
         c.local_shut = false;
@@ -299,7 +298,17 @@ impl Inner {
                         return Err(bad("message exceeds channel window"));
                     }
                 }
-                if let Some(msg) = c.reasm.push(rest)? {
+                // BlueZ may learn the ATT MTU only on the first write, and
+                // notification and write limits can differ. Infer the peer's
+                // size once per message. The decoder still enforces sequence,
+                // total and exact non-final lengths until the last fragment.
+                if c.reasm.is_none() {
+                    let limit = m.len().max(MIN_MTU) - WIRE_OVERHEAD;
+                    c.reasm = Some(Reassembler::new(limit)?);
+                }
+                let decoder = c.reasm.as_mut().expect("initialized for this message");
+                if let Some(msg) = decoder.push(rest)? {
+                    c.reasm = None;
                     if c.rx.len() + msg.len() > window {
                         return Err(bad("channel window exceeded"));
                     }
@@ -339,7 +348,7 @@ impl Inner {
             }
             K_CLOSE => {
                 let c = &mut self.chans[ch];
-                if !rest.is_empty() || !c.open || c.remote_closed {
+                if !rest.is_empty() || !c.open || c.remote_closed || c.reasm.is_some() {
                     return Err(bad("illegal channel close"));
                 }
                 c.remote_closed = true;
@@ -435,13 +444,14 @@ impl Inner {
     }
 
     fn enqueue_stream(&mut self, ch: usize, data: &[u8]) -> io::Result<()> {
-        // `Fragmenter` (beku) mengeluarkan satu fragmen kosong ekstra bila panjang pesan kelipatan
-        // tepat payload_limit; `Reassembler` sudah selesai di fragmen penuh terakhir, jadi dipotong di sini.
-        let want = data.len().div_ceil(self.payload_limit).max(1);
-        let frames: Vec<Vec<u8>> = fragment(data, self.payload_limit)?.take(want).collect();
-        let n = frames.len();
+        let mtu = self.pipe.as_ref().ok_or_else(reset)?.mtu();
+        if mtu < MIN_MTU {
+            return Err(bad("ble pipe mtu below minimum"));
+        }
+        let limit = (mtu - WIRE_OVERHEAD).min(u16::MAX as usize);
+        let n = data.len().div_ceil(limit).max(1);
         let c = &mut self.chans[ch];
-        for (i, f) in frames.into_iter().enumerate() {
+        for (i, f) in fragment(data, limit)?.enumerate() {
             let mut msg = Vec::with_capacity(1 + f.len());
             msg.push(Self::header(K_DATA, ch));
             msg.extend_from_slice(&f);
@@ -528,7 +538,8 @@ pub struct BleLink {
 }
 
 impl BleLink {
-    /// `mtu < MIN_MTU` -> `InvalidInput`. MTU dibaca sekali di sini.
+    /// Reject an initial MTU below `MIN_MTU`. Each new write samples the
+    /// current outbound limit, which can change after subscription.
     pub fn new(
         mut pipe: Box<dyn MessagePipe>,
         role: LinkRole,
@@ -547,14 +558,12 @@ impl BleLink {
                 "data_window must be between 1 byte and 1 MiB",
             ));
         }
-        let mtu = mtu.min(WIRE_OVERHEAD + u16::MAX as usize);
-        let payload_limit = mtu - WIRE_OVERHEAD;
         let mk = || Chan {
             open: false,
             gen: 0,
             taken: false,
             rx: VecDeque::new(),
-            reasm: Reassembler::new(payload_limit).expect("payload_limit valid"),
+            reasm: None,
             send_credit: 0,
             grant_pending: 0,
             local_shut: false,
@@ -568,7 +577,6 @@ impl BleLink {
             pipe: None,
             graveyard: None,
             role,
-            payload_limit,
             data_window: opts.data_window,
             chans: [mk(), mk(), mk()],
             ctl: VecDeque::new(),
@@ -753,7 +761,14 @@ impl DuplexIo for ChanIo {
             }
             let c = &i.chans[ch];
             let room = if ch == 0 {
-                CONTROL_OUT_LIMIT.saturating_sub(c.out_pending)
+                // Return backpressure to the mux after one pending write.
+                // Otherwise seconds of small clipboard records can be sealed
+                // ahead of the next lease challenge on a slow radio.
+                if c.out_pending == 0 {
+                    CONTROL_OUT_LIMIT
+                } else {
+                    0
+                }
             } else {
                 DATA_CHUNK
             };
@@ -898,6 +913,96 @@ mod tests {
                 msg,
                 "data s->c mtu {mtu}"
             );
+        }
+    }
+
+    // A peripheral starts with the ATT default. The central can already
+    // send larger writes before the first notification updates the sender.
+    struct VariablePipe {
+        inner: MemPipe,
+        mtu: Arc<AtomicUsize>,
+        longest: Arc<AtomicUsize>,
+    }
+
+    impl MessagePipe for VariablePipe {
+        fn mtu(&self) -> usize {
+            self.mtu.load(Ordering::SeqCst)
+        }
+
+        fn try_send(&mut self, msg: &[u8]) -> io::Result<()> {
+            assert!(msg.len() <= self.mtu());
+            self.longest.fetch_max(msg.len(), Ordering::SeqCst);
+            self.inner.try_send(msg)
+        }
+
+        fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+            self.inner.try_recv()
+        }
+
+        fn set_waker(&mut self, wake: Waker) {
+            self.inner.set_waker(wake);
+        }
+    }
+
+    #[test]
+    fn writes_and_notifications_can_have_different_sizes_and_change_between_messages() {
+        let (a, b, _handle) = pipe_pair(opts(244));
+        let mtu = Arc::new(AtomicUsize::new(20));
+        let longest = Arc::new(AtomicUsize::new(0));
+        let client =
+            BleLink::new(Box::new(a), LinkRole::ControlClient, LinkOpts::default()).unwrap();
+        let server = BleLink::new(
+            Box::new(VariablePipe {
+                inner: b,
+                mtu: mtu.clone(),
+                longest: longest.clone(),
+            }),
+            LinkRole::ControlServer,
+            LinkOpts::default(),
+        )
+        .unwrap();
+        let mut write = client.control().unwrap();
+        let mut notify = server.control().unwrap();
+        let msg = data(4095);
+        assert_eq!(transfer(&mut *write, &mut *notify, &msg), msg);
+        for max in [20, 244, 185, 20] {
+            mtu.store(max, Ordering::SeqCst);
+            longest.store(0, Ordering::SeqCst);
+            assert_eq!(transfer(&mut *notify, &mut *write, &msg), msg);
+            assert_eq!(longest.load(Ordering::SeqCst), max);
+        }
+        let mut send = client.open_data().unwrap();
+        let mut receive = server.accept_data().unwrap().unwrap();
+        assert_eq!(transfer(&mut *send, &mut *receive, &msg), msg);
+        assert_eq!(transfer(&mut *receive, &mut *send, &msg), msg);
+    }
+
+    #[test]
+    fn first_fragment_does_not_allow_mid_message_resize_or_sequence_reset() {
+        for restart in [false, true] {
+            let (link, mut radio) = raw_peer(LinkRole::ControlServer);
+            let mut channel = link.control().unwrap();
+            let msg = data(200);
+            let mut fragments = fragment(&msg, MIN_MTU - WIRE_OVERHEAD).unwrap();
+            let first = fragments.next().unwrap();
+            let mut second = if restart {
+                first.clone()
+            } else {
+                fragments.next().unwrap()
+            };
+            if !restart {
+                second.pop();
+            }
+            for body in [first, second] {
+                let mut packet = vec![CONTROL_CHANNEL];
+                packet.extend(body);
+                radio.try_send(&packet).unwrap();
+            }
+            assert_eq!(
+                channel.try_read(&mut [0; 128]).unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            assert!(link.is_closed());
         }
     }
 
@@ -1059,6 +1164,38 @@ mod tests {
             "ping arrived after {} of {sent} data bytes",
             ping.unwrap()
         );
+    }
+
+    #[test]
+    fn a_blocked_control_write_cannot_absorb_more_clipboard_parts() {
+        let (client, server, _h) = links(
+            PipeOpts {
+                depth: 1,
+                ..opts(20)
+            },
+            LinkOpts::default(),
+        );
+        let mut tx = client.control().unwrap();
+        let mut rx = server.control().unwrap();
+        let part = [7u8; 512];
+        assert_eq!(tx.try_write(&part).unwrap(), part.len());
+        assert_eq!(
+            tx.try_write(&part).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut buf = [0; 512];
+        for _ in 0..part.len() {
+            let _ = tx.try_read(&mut [0; 1]);
+            match rx.try_read(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(n, part.len());
+                    break;
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+        }
+        assert_eq!(buf, part);
+        assert_eq!(transfer(&mut *tx, &mut *rx, b"next"), b"next");
     }
 
     #[test]

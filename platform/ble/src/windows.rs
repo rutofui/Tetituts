@@ -15,7 +15,7 @@
 //!   dinyalakan. Tenggat `CONNECT_TIMEOUT` lewat benang pembantu.
 //! - Peripheral: `GattServiceProvider` + dua karakteristik lokal (TX notify, RX
 //!   write-without-response), `StartAdvertisingWithParameters(connectable, discoverable)`. Satu
-//!   pipa PER klien berlangganan (`SubscribedClientsChanged`); tulis RX dirutekan menurut id sesi
+//!   pipa PER klien berlangganan (`SubscribedClientsChanged`); RX write dirutekan menurut id sesi
 //!   klien; notifikasi lewat `NotifyValueForSubscribedClientAsync`. Windows tidak mengiklankan
 //!   nama lokal lewat API ini (memakai nama perangkat) dan tidak punya API memutus klien: pipa
 //!   yang di-drop menghentikan pengiriman, tautan putus saat klien sendiri memutus.
@@ -58,7 +58,7 @@ use windows::Devices::Bluetooth::{
 use windows::Foundation::{Deferral, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
-use crate::pipe::{pipe, spawn_drain, PipeDriver};
+use crate::pipe::{radio_pipe, spawn_drain, PipeDriver};
 use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
 
 use pure::*;
@@ -67,8 +67,8 @@ use pure::*;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Batas menunggu watcher berstatus Started setelah `Start()`.
 const WATCH_START_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Kedalaman antrean pipa per arah (pesan).
-const PIPE_DEPTH: usize = 256;
+/// Batas permintaan tulis masuk yang belum diselesaikan.
+const WRITE_REQUEST_DEPTH: usize = 256;
 
 // ---------------------------------------------------------------- utilitas
 
@@ -284,7 +284,7 @@ impl Central {
             // Pipa yang terlambat jadi di-drop oleh pengirim hasil => penguras memutus tautan.
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "ble: connect melewati tenggat",
+                "ble: the connection timed out",
             )),
         }
     }
@@ -340,7 +340,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
             )
             .and_then(|op| op.join())
             .map_err(win)?;
-        comm_status(r.Status().map_err(win)?.0, "layanan GATT")?;
+        comm_status(r.Status().map_err(win)?.0, "GATT service discovery")?;
         let svcs = r.Services().map_err(win)?;
         if svcs.Size().map_err(win)? == 0 {
             return Err(io::Error::new(
@@ -355,7 +355,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
         let session = svc.Session().map_err(win)?;
         let _ = session.SetMaintainConnection(true);
         let mtu = payload_from_pdu(session.MaxPduSize().map_err(win)?);
-        let (end, drv) = pipe(mtu, PIPE_DEPTH);
+        let (end, drv) = radio_pipe(mtu);
 
         let d = drv.clone();
         let mtu_token = session
@@ -427,7 +427,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
                     )
                     .and_then(|op| op.join())
                     .map_err(win)?;
-                comm_status(st.0, "tulis RX")
+                comm_status(st.0, "RX write")
             },
             move || {
                 drop((value_guard, status_guard, session_guard));
@@ -510,10 +510,7 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
         if s.clients.contains_key(&id) {
             continue;
         }
-        let (end, drv) = pipe(
-            payload_from_notification(client.MaxNotificationSize()?),
-            PIPE_DEPTH,
-        );
+        let (end, drv) = radio_pipe(payload_from_notification(client.MaxNotificationSize()?));
         let d = drv.clone();
         let size_token = client.MaxNotificationSizeChanged(&TypedEventHandler::new(
             move |c: Ref<GattSubscribedClient>, _: Ref<windows::core::IInspectable>| {
@@ -531,7 +528,7 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
                     .NotifyValueForSubscribedClientAsync(&to_buffer(&msg).map_err(win)?, &c2)
                     .and_then(|op| op.join())
                     .map_err(win)?;
-                comm_status(r.Status().map_err(win)?.0, "notifikasi TX")
+                comm_status(r.Status().map_err(win)?.0, "TX notification")
             },
             move || {
                 let _ = client.RemoveMaxNotificationSizeChanged(size_token);
@@ -619,8 +616,9 @@ impl Peripheral {
             .map_err(win)?;
 
         // Callback hanya mengambil Deferral; `.join()` dan Respond dikerjakan benang pekerja.
-        let (wtx, wrx) =
-            std::sync::mpsc::sync_channel::<(GattWriteRequestedEventArgs, Deferral)>(PIPE_DEPTH);
+        let (wtx, wrx) = std::sync::mpsc::sync_channel::<(GattWriteRequestedEventArgs, Deferral)>(
+            WRITE_REQUEST_DEPTH,
+        );
         let overflow = st.clone();
         let write_token = rx
             .WriteRequested(&TypedEventHandler::new(

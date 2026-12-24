@@ -14,6 +14,7 @@ function twins() {
   const raw = readRawFixtures();
   const s = raw.state;
   s.me.controller = true;
+  s.os_permissions.accessibility = "granted";
   s.focus = { mode: "local" };
   s.pointer_on = null;
   s.controlled_by = null;
@@ -106,7 +107,7 @@ test("file review retains identity on reorder and requires reselection on a rout
   assert.deepEqual(calls(m.ipc, "files_send"), [{ peer: B, relayed: false, paths: ["/example/document.pdf"] }]);
 });
 
-test("a lost target blocks the entire broadcast until reconnect or an explicit new selection", async (t) => {
+test("a lost target with a duplicate name requires a new monitor choice on that device", async (t) => {
   const m = await mountPanel("broadcast", { raw: twins() });
   t.after(() => m.panel.unmount());
   const s = m.raw.state;
@@ -124,6 +125,16 @@ test("a lost target blocks the entire broadcast until reconnect or an explicit n
   assert.equal(start().getAttribute("aria-disabled"), "true");
   assert.match(m.root.querySelector('[data-role="start-why"]').textContent, /bbbbbbbb/);
   m.panel.update(s);
+  assert.equal(start().getAttribute("aria-disabled"), "true");
+  assert.match(m.root.querySelector('[data-role="start-why"]').textContent, /bbbbbbbb reconnected/);
+  assert.equal(fk(m.root, `b:${A}|monitor`).value, "0");
+  const review = fk(m.root, `b:${B}|monitor`);
+  assert.equal(review.value, "");
+  review.dispatch("change");
+  start().click();
+  assert.equal(start().getAttribute("aria-disabled"), "true", "an empty placeholder is not a choice");
+  review.value = "0";
+  review.dispatch("change");
   assert.ok(!start().hasAttribute("aria-disabled"));
   m.panel.update({ ...s, peers: [s.peers[0]] });
   start().click();

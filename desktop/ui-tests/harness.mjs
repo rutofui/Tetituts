@@ -33,6 +33,15 @@ export class Element {
   }
   // Seperti DOM: menyetel textContent membuang semua anak. Getter hanya teks elemen ini
   // (penyederhanaan: tidak menggabungkan teks anak).
+  get firstChild() {
+    if (!this._text) return this.children[0] ?? null;
+    const parent = this;
+    return {
+      nodeType: 3,
+      get textContent() { return parent._text; },
+      set textContent(text) { parent._text = String(text ?? ""); },
+    };
+  }
   get textContent() { return this._text; }
   set textContent(v) { this._text = String(v ?? ""); this.children.length = 0; }
   _cls(list, on) {
@@ -48,16 +57,33 @@ export class Element {
   set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
   contains(n) { for (; n; n = n.parent) if (n === this) return true; return false; }
   closest(sel) { for (let n = this; n; n = n.parent) if (n._matches?.(sel)) return n; return null; }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    this.parent = null;
+  }
+  insertBefore(c, ref) {
+    if (!ref) return this.appendChild(c);
+    const at = this.children.indexOf(ref);
+    if (at === -1) throw new Error("Unknown reference node");
+    c.parent = this;
+    this.children.splice(at, 0, c);
+    return c;
+  }
   appendChild(c) { c.parent = this; this.children.push(c); return c; }
   append(...cs) { for (const c of cs) this.appendChild(c); }
-  replaceChildren(...cs) { this.children = []; this.append(...cs); }
+  replaceChildren(...cs) {
+    // Detached rows must no longer pass the current list's contains() check.
+    for (const child of this.children) if (child.parent === this) child.parent = null;
+    this.children = [];
+    this.append(...cs);
+  }
   addEventListener(t, fn) { const s = this.listeners.get(t) ?? new Set(); s.add(fn); this.listeners.set(t, s); }
   removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
   dispatch(t, ev = {}) { for (const fn of [...(this.listeners.get(t) ?? [])]) fn({ type: t, target: this, ...ev }); }
   // Seperti peramban: tombol beratribut disabled tidak menerima klik.
   click() { if (this.attrs.has("disabled") || this.disabled === true) return; this.dispatch("click"); }
   _matches(sel) {
-    const m = /^([a-z]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/i.exec(sel.trim());
+    const m = /^([a-z][a-z0-9]*)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/i.exec(sel.trim());
     if (!m) return false;
     const [, tag, attr, val] = m;
     if (tag && this.tagName !== tag.toUpperCase()) return false;
@@ -99,6 +125,12 @@ export function createDocument(panels = PANELS) {
   n.setAttribute("data-notice", "");
   body.append(n);
   doc.createElement = (t) => new Element(t, doc);
+  doc.createTextNode = text => {
+    const node = new Element("#text", doc);
+    node.nodeType = 3;
+    node.textContent = text;
+    return node;
+  };
   return doc;
 }
 

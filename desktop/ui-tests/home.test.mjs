@@ -87,7 +87,7 @@ test("Home waits for the pairing window state and shares in-flight opens and clo
   assert.ok(allow.hidden && button("add-first").hidden && button("pairing-active").hidden);
   assert.ok(!close.hidden && !close.hasAttribute("aria-disabled"));
   assert.equal(doc.activeElement, close);
-  assert.ok(home.querySelector('[role="status"]').textContent.includes(s.me.name));
+  assert.ok(home.querySelector('[id="home-pair-guide"]').textContent.includes(s.me.name));
   assert.match(home.querySelector('[role="timer"]').textContent, /\d+ s left/);
   let prevented = false;
   close.dispatch("keydown", { key: "Enter", repeat: true, preventDefault() { prevented = true; } });
@@ -123,7 +123,7 @@ test("The Home guide's Devices route works with existing peers and when both win
 
   el('[data-view="home"]').click();
   emit({ peers: [], pairing: { open_until: Date.now() + 60_000 } });
-  const guide = home.querySelector('[role="status"]').textContent;
+  const guide = home.querySelector('[id="home-pair-guide"]').textContent;
   assert.match(guide, /Find nearby computers or open Devices.*Add device if shown.*Pair next to/);
   assert.ok(guide.includes(s.me.name));
   assert.ok(button("add-first").hidden);
@@ -153,7 +153,7 @@ test("A failed first pairing window can be retried, and expiration never reopens
   assert.equal(home.querySelector('[role="timer"]').textContent, "1 s left");
   t.mock.timers.tick(1000);
   assert.ok(!allow.hidden && button("pairing-close").hidden);
-  assert.match(home.querySelector('[role="status"]').textContent, /expired/);
+  assert.match(home.querySelector('[id="home-pair-guide"]').textContent, /expired/);
   assert.equal(calls("pairing_open").length, 2);
   assert.equal(calls("pairing_close").length, 0);
 });
@@ -163,7 +163,7 @@ test("An unavailable listener blocks incoming pairing and links directly to its 
   emit({ peers: [], pairing: {}, me: { ...s.me, listening: false } });
   const allow = button("pairing-open");
   assert.ok(allow.disabled && !button("add-first").disabled);
-  assert.match(home.querySelector('[role="status"]').textContent, /Accept incoming connections/);
+  assert.match(home.querySelector('[id="home-pair-guide"]').textContent, /Accept incoming connections/);
   allow.click();
   assert.equal(calls("pairing_open").length, 0);
   const setting = el('[data-field="listening"]');
@@ -176,11 +176,47 @@ test("An unavailable listener blocks incoming pairing and links directly to its 
   assert.ok(!allow.disabled && button("pairing-settings").hidden);
 });
 
+test("receiver window reasons guide a retry in Home, Devices and Network without reopening", async t => {
+  const { home, el, emit, calls, s } = await boot(t);
+  const guide = () => home.querySelector('[id="home-pair-guide"]').textContent;
+  const incoming = () => el('[data-field="closed_reason"]')?.textContent;
+  const network = () => el('[data-panel="connect"]').querySelector('[data-role="pairing-open"]').textContent;
+  const closed = (closed_reason, extra = {}) => ({
+    peers: [], pairing: { open_until: null, attempts_left: 0, closed_reason, ...extra },
+  });
+  for (const [reason, match] of [["attempts_exhausted", /No pairing attempts left.*Allow pairing/],
+    ["closed", /window closed.*Allow pairing/], ["expired", /window expired.*Allow pairing/]]) {
+    emit(closed(reason));
+    for (const read of [guide, incoming, network]) assert.match(read(), match, reason);
+    emit(closed(reason, { awaiting_decision: true }));
+    assert.match(guide(), /pairing code/i);
+    assert.match(network(), /pairing code/i);
+    assert.ok(!incoming());
+    emit(closed(reason, { open_until: Date.now() + 60000, attempts_left: 3 }));
+    assert.doesNotMatch(guide() + network(), /closed|expired|attempts left/);
+    assert.ok(!incoming());
+    emit({ ...closed(reason), me: { ...s.me, listening: false } });
+    assert.match(guide(), /Accept incoming connections/);
+    assert.doesNotMatch([guide(), incoming(), network()].join(" "), /Allow pairing/);
+  }
+  assert.equal(calls("pairing_open").length, 0);
+  assert.equal(calls("pairing_close").length, 0);
+});
+
+test("unrecognized receiver window reasons never expose raw values or inherited properties", async t => {
+  const { el, emit } = await boot(t);
+  for (const value of ["internal_private_detail", "__proto__", "constructor", "toString", ["expired"], {}]) {
+    emit({ peers: [], pairing: { open_until: null, closed_reason: value } });
+    assert.ok(!el('[data-field="closed_reason"]'));
+    assert.doesNotMatch(el('[id="home-pair-guide"]').textContent, /expired|internal|function|object Object/);
+  }
+});
+
 test("an active code review outlives admission without offering to open a new window", async t => {
   const { home, button, calls, emit, el } = await boot(t);
   const incoming = { peers: [], pairing: { open_until: null, closed_reason: "expired", awaiting_decision: true } };
   emit(incoming);
-  assert.match(home.querySelector('[role="status"]').textContent, /pairing code/i);
+  assert.match(home.querySelector('[id="home-pair-guide"]').textContent, /pairing code/i);
   assert.ok(button("pairing-open").hidden && button("pairing-close").hidden);
   assert.ok(!el('[id="dev-h-win"]').closest("section").querySelector('[data-action="pairing-open"]'));
   button("pairing-open").click();
@@ -305,7 +341,8 @@ test("Keyboard navigation previews devices. Plain Escape closes only the active 
   assert.equal(pc.getAttribute("aria-controls"), details.getAttribute("id"));
   assert.equal(pc.getAttribute("aria-expanded"), "true");
   const action = button("device-details");
-  for (const options of [{ ctrlKey: true, altKey: true, shiftKey: true }, { isComposing: true }, { defaultPrevented: true }]) {
+  for (const options of [{ ctrlKey: true, altKey: true, shiftKey: true },
+    { isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
     assert.equal(press(action, "Escape", options), false);
   }
   assert.equal(press(button("choose-files"), "Escape"), false);
@@ -481,7 +518,12 @@ test("a locked desktop cancels pending UI actions and cannot request a switch be
   assert.ok(!el('[data-panel="devices"]').querySelector('[data-action="focus"]'));
   assert.equal(await shell.ctx.controlPeer(peer.id), false);
   assert.equal(calls("focus_set").length, 1);
+  assert.ok(button("toggle-clipboard").disabled);
+  button("toggle-clipboard").click();
+  assert.equal(calls("clipboard_pause").length, 0);
+  assert.match(el("[data-home-clipboard]").textContent, /paused.*locked/);
   emit({ session_blocked: false });
+  assert.equal(button("toggle-clipboard").disabled, false);
   assert.ok(!button("control-peer").hidden);
   assert.equal(calls("focus_set").length, 1);
 });
@@ -565,6 +607,9 @@ test("Manual control and a valid direct edge are independent", async t => {
   assert.equal(calls("layout_apply").length, 0);
   assert.match(controlReason(s, {...peer, pending_pair:true}), /pairing/);
   assert.match(controlReason(s, {...peer, caps:["clip_text"]}), /cannot receive input/);
+  assert.match(controlReason(s, { ...peer, os: "linux", caps: [] }), /Request remote input access/);
+  assert.match(controlReason(s, { ...peer, os: "macos", caps: [] }), /Accessibility/);
+  assert.doesNotMatch(controlReason(s, { ...peer, os: "windows", caps: [] }), /Wayland|Accessibility/);
   assert.match(controlReason({...s, os_permissions:{listen_events:"denied"}}, peer, "macos"), /Input Monitoring/);
 });
 
@@ -690,6 +735,115 @@ test("A shortcut conflict survives unrelated state updates and a status recheck 
   assert.doesNotMatch(el("[data-notice]").textContent, /Shortcut unavailable/);
 });
 
+test("The return shortcut uses the active session's key names before the WebView platform", async t => {
+  const { shell, s, emit, el, peer } = await boot(t);
+  const chord = { ctrl: true, alt: true, shift: false, meta: true, key: "KeyT" };
+  const incoming = { controlled_by: { peer: peer.id }, settings: { ...s.settings, chord } };
+  const hint = () => el("[data-session-shortcut]").textContent;
+  for (const [reported, session, expected] of [
+    ["windows", "macos", "Ctrl + Option + Cmd + T"],
+    ["macos", "windows", "Ctrl + Alt + Win + T"],
+    ["macos", "x11", "Ctrl + Alt + Super + T"],
+    ["macos", "wayland", "In this window · Ctrl + Alt + Super + T"],
+    ["macos", null, "Ctrl + Option + Cmd + T"],
+    ["windows", "unknown", "Ctrl + Alt + Win + T"],
+  ]) {
+    shell.ctx.os = reported;
+    emit({ ...incoming, backends: session ? { session } : undefined });
+    assert.equal(hint(), expected, `session ${session} with ${reported} WebView`);
+  }
+});
+
+test("Wayland receives the exact return chord inside Tetituts without a global grab", async t => {
+  const { shell, doc, s, emit, el, calls, peer } = await boot(t, { take_over() {} });
+  const chord = { ctrl: true, alt: true, shift: true, meta: false, key: "Escape" };
+  const state = { backends: { session: "wayland" }, settings: { ...s.settings, chord } };
+  const incoming = { ...state, controlled_by: { peer: peer.id } };
+  const press = (extra = {}) => {
+    let prevented = false, stopped = false;
+    doc.dispatch("keydown", { isTrusted: true, code: "Escape", ctrlKey: true, altKey: true, shiftKey: true, metaKey: false,
+      preventDefault() { prevented = true; }, stopImmediatePropagation() { stopped = true; }, ...extra });
+    assert.equal(prevented, stopped);
+    return prevented;
+  };
+  const hint = () => el("[data-session-shortcut]").textContent;
+  for (const change of [state, { ...state, focus: { mode: "remote", peer: peer.id } },
+    { ...incoming, session_blocked: true }, { ...incoming, backends: { session: "x11" } }]) {
+    emit(change);
+    assert.equal(press(), false);
+    assert.doesNotMatch(hint(), /in this window/i);
+  }
+  emit(incoming);
+  assert.match(hint(), /in this window.*Ctrl.*Alt.*Shift.*Esc/i);
+  for (const extra of [{ isTrusted: false }, { isComposing: true }, { keyCode: 229 }, { getModifierState: k => k === "AltGraph" },
+    { code: "KeyT" }, { metaKey: true }, { altKey: false }, { shiftKey: false }, { ctrlKey: false }]) {
+    assert.equal(press(extra), false);
+  }
+  assert.equal(calls("take_over").length, 0);
+  assert.equal(press(), true);
+  press({ repeat: true });
+  press();
+  assert.equal(calls("take_over").length, 1);
+  emit(state);
+  assert.equal(press(), false);
+  emit({ ...incoming, controlled_by: { peer: peer.id, broadcast: true },
+    settings: { ...state.settings, chord: { ...chord, key: "KeyT", alt: false } } });
+  assert.equal(press(), false);
+  assert.equal(press({ code: "KeyT", altKey: false }), true);
+  assert.equal(calls("take_over").length, 2);
+  assert.equal(calls("focus_set").length, 0);
+  assert.equal(calls("broadcast_stop").length, 0);
+  shell.stop();
+  assert.equal(press({ code: "KeyT", altKey: false }), false);
+});
+
+test("Wayland handles a compositor-reserved Escape release only during the same incoming chord", async t => {
+  const { doc, s, emit, calls, peer } = await boot(t, { take_over() {} });
+  const incoming = { controlled_by: { peer: peer.id }, backends: { session: "wayland" },
+    settings: { ...s.settings, chord: { ctrl: true, alt: true, shift: true, meta: false, key: "Escape" } } };
+  const send = (code, phase = "keydown", extra = {}) => {
+    let handled = false;
+    doc.dispatch(phase, { isTrusted: true, code, ctrlKey: true, altKey: true, shiftKey: true,
+      preventDefault() { handled = true; }, stopImmediatePropagation() {}, ...extra });
+    return handled;
+  };
+  const release = () => send("Escape", "keyup");
+  emit(incoming);
+  assert.ok(!release());
+  send("ShiftLeft", "keydown", { keyCode: 229 });
+  assert.ok(!release());
+  send("ShiftLeft");
+  assert.ok(!send("Escape", "keyup", { keyCode: 229 }));
+  send("ShiftLeft");
+  emit({ ...incoming, controlled_by: { peer: s.peers[1].id } });
+  assert.ok(!release());
+  emit(incoming);
+  send("ShiftLeft");
+  emit({ ...incoming, peers: [{ ...peer, session: "renewed" }] });
+  assert.ok(!release());
+  emit(incoming);
+  send("AltLeft");
+  emit({ ...incoming, session_blocked: true });
+  emit(incoming);
+  assert.ok(!release());
+  send("ShiftLeft");
+  send("Escape", "keydown", { altKey: false });
+  assert.ok(!release());
+  send("ShiftLeft");
+  assert.ok(!send("Escape", "keyup", { ctrlKey: false }));
+  assert.equal(calls("take_over").length, 0);
+  send("ControlRight");
+  assert.ok(release());
+  assert.ok(!release());
+  assert.equal(calls("take_over").length, 1);
+  emit({});
+  emit(incoming);
+  send("AltLeft");
+  assert.ok(send("Escape"));
+  assert.ok(!release());
+  assert.equal(calls("take_over").length, 2);
+});
+
 test("global shortcut failures expire with the incoming session, chord or successful retry", async t => {
   const { shell, s, emit, ipc, el, peer } = await boot(t);
   const incoming = { controlled_by: { peer: peer.id } };
@@ -700,6 +854,8 @@ test("global shortcut failures expire with the incoming session, chord or succes
   assert.ok(chord);
   fail();
   assert.match(hint(), /unavailable/);
+  assert.doesNotMatch(hint(), /tray/i);
+  assert.equal(el("[data-session-return]").textContent, "Take back control");
   ipc.emit(ipc.EVENTS.notice, {code:"shortcut_restored"});
   assert.equal(hint(), chord);
   assert.equal(el("[data-notice]").textContent, "");
@@ -722,4 +878,559 @@ test("global shortcut failures expire with the incoming session, chord or succes
   assert.equal(hint(), chord);
   emit(incoming);
   assert.equal(hint(), chord);
+});
+
+test("Home offers only the relevant repair for each shared pointer blocker", async t => {
+  const { shell, s, home, emit, button, select, peer, calls } = await boot(t);
+  const repair = button("fix-control");
+  const detail = () => home.querySelector('[id="home-details"]').querySelector("p").textContent;
+  const state = {
+    settings: { ...s.settings, shared_pointer: true },
+    me: { ...s.me, controller: false },
+    backends: { session: "windows", caps: ["control_source", "shared_pointer"] },
+  };
+  select(peer.id).click();
+  emit(state);
+  assert.equal(repair.getAttribute("data-route"), "sharedPointer");
+  peer.caps.push("shared_pointer");
+  emit({ ...state, layout: { ...s.layout, routes: [] } });
+  assert.match(detail(), /Arrange displays/);
+  assert.equal(repair.getAttribute("data-route"), "layout");
+  emit({ ...state, capture: "failed" });
+  assert.equal(repair.getAttribute("data-route"), "capture");
+  assert.match(detail(), /Retry/);
+  repair.click();
+  assert.equal(shell.ctx.state.get().capture, "failed");
+  assert.equal(calls("retry_capture").length, 0);
+  shell.ctx.show("home");
+  emit({ ...state, backends: { session: "macos" }, os_permissions: { listen_events: "denied" } });
+  assert.equal(repair.getAttribute("data-route"), "onboarding");
+  peer.my_perms.control = false;
+  emit(state);
+  assert.equal(repair.getAttribute("data-route"), "permissions");
+  assert.match(detail(), /both directions/);
+  emit({ ...state, session_blocked: true });
+  assert.ok(repair.hidden);
+  assert.equal(calls("focus_set").length + calls("peer_set_perms").length, 0);
+});
+
+test("empty capabilities and a stopped adapter cannot dispatch a focus request", async t => {
+  const { shell, s, emit, select, peer, calls, button } = await boot(t);
+  select(peer.id).click();
+  for (const change of [{ capture: "failed" }, { capture: "starting" }, { capture: "permission_denied" },
+    { backends: { session: "headless", caps: [] } }, { peers: [{ ...peer, caps: [] }] }]) {
+    emit(change);
+    assert.ok(button("control-peer").hidden);
+    assert.equal(await shell.ctx.controlPeer(peer.id), false);
+  }
+  emit({ ...s, capture: "running" });
+  assert.equal(button("control-peer").hidden, false);
+  assert.equal(calls("focus_set").length, 0);
+});
+
+const settleClipboard = () => new Promise(resolve => setImmediate(resolve));
+
+function focusClipboard(m) {
+  for (const control of [m.button("toggle-clipboard"), m.button("clipboard-check")]) {
+    if (control) control.focus = () => { m.doc.activeElement = control; };
+  }
+  m.button("toggle-clipboard").focus();
+}
+
+for (const paused of [false, true]) for (const lostReply of [false, true]) {
+  test(`clipboard recovery reads back a missing event, paused=${paused}, lost reply=${lostReply}`, async t => {
+    let stored = paused, failLate;
+    const m = await boot(t, s => ({
+      app_state: () => ({ ...s, clipboard: { status: "idle", paused: stored } }),
+      clipboard_pause({ on }) {
+        stored = on;
+        if (lostReply) return new Promise((_, reject) => { failLate = reject; });
+      },
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const toggle = m.button("toggle-clipboard");
+    const control = m.el('[data-fk="c|pause"]');
+    const initialReads = m.calls("app_state").length;
+    focusClipboard(m);
+    toggle.click();
+    control.click();
+    assert.equal(m.calls("clipboard_pause").length, 1);
+    assert.equal(stored, !paused);
+    t.mock.timers.tick(4999);
+    assert.equal(m.calls("app_state").length, initialReads);
+    t.mock.timers.tick(1);
+    await settleClipboard();
+    assert.equal(m.calls("app_state").length, initialReads + 1);
+    assert.equal(toggle.getAttribute("aria-checked"), String(paused));
+    assert.equal(toggle.hidden, false);
+    assert.equal(m.doc.activeElement, toggle);
+    assert.equal(control.textContent, stored ? "Resume sharing" : "Pause sharing");
+    assert.equal(m.el("[data-clip-switch-state]").textContent, stored ? "Paused" : "On");
+    failLate?.(Error("late reply"));
+    await settleClipboard();
+    t.mock.timers.tick(20000);
+    assert.equal(m.calls("app_state").length, initialReads + 1);
+    assert.equal(m.calls("clipboard_pause").length, 1);
+    assert.doesNotMatch(m.el("[data-clip-msg]").textContent, /late reply/);
+  });
+}
+
+for (const paused of [false, true]) {
+  test(`clipboard recovery offers one shared status check without guessing, paused=${paused}`, async t => {
+    let started = false, retry, reads = 0;
+    const m = await boot(t, s => ({
+      app_state() {
+        const view = { ...s, clipboard: { status: "idle", paused: started ? !paused : paused } };
+        if (!started) return view;
+        if (++reads === 1) throw Error("offline");
+        return new Promise(resolve => { retry = () => resolve(view); });
+      },
+      clipboard_pause() { started = true; return new Promise(() => {}); },
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const toggle = m.button("toggle-clipboard");
+    const control = m.el('[data-fk="c|pause"]');
+    focusClipboard(m);
+    toggle.click();
+    const hint = expected => {
+      const send = m.el(`[data-fk="c|send|${m.peer.id}"]`);
+      assert.equal(send.getAttribute("aria-disabled"), "true");
+      assert.match(send.getAttribute("data-tooltip") ?? "", expected);
+      assert.match(send.getAttribute("aria-label") ?? "", expected);
+      assert.doesNotMatch(send.getAttribute("aria-label"), /sharing paused/i);
+    };
+    hint(/checking|pausing|resuming/i);
+    t.mock.timers.tick(5000);
+    await settleClipboard();
+    const check = m.button("clipboard-check");
+    assert.equal(reads, 1);
+    assert.equal(toggle.hidden, true);
+    assert.equal(check.hidden, false);
+    assert.equal(m.doc.activeElement, check);
+    assert.equal(m.el("[data-clip-switch-state]").textContent, "");
+    assert.match(m.el("[data-home-clipboard]").textContent, /status unknown.*sensitive text/i);
+    assert.doesNotMatch(m.el("[data-clip-status]").textContent, /stay local|Both ways/);
+    hint(/unknown/i);
+    assert.equal(control.textContent, "Check status");
+    for (const action of [check, control]) {
+      assert.equal(action.getAttribute("aria-label"), "Check status of clipboard sharing");
+      assert.ok(action.getAttribute("aria-label").startsWith(action.textContent));
+    }
+    const send = m.el(`[data-fk="c|send|${m.peer.id}"]`);
+    assert.equal(send.getAttribute("aria-disabled"), "true");
+    send.click();
+    toggle.click();
+    check.click();
+    control.click();
+    assert.equal(check.getAttribute("aria-busy"), "true");
+    assert.equal(control.getAttribute("aria-busy"), "true");
+    assert.equal(reads, 2);
+    hint(/checking/i);
+    retry();
+    await settleClipboard();
+    assert.equal(reads, 2);
+    assert.equal(check.hidden, true);
+    assert.equal(toggle.hidden, false);
+    assert.equal(m.doc.activeElement, toggle);
+    assert.equal(toggle.getAttribute("aria-checked"), String(paused));
+    assert.equal(control.textContent, paused ? "Pause sharing" : "Resume sharing");
+    assert.equal(m.calls("clipboard_pause").length, 1);
+    const refreshed = m.el(`[data-fk="c|send|${m.peer.id}"]`);
+    assert.doesNotMatch(refreshed.getAttribute("aria-label") ?? "", /unknown|checking clipboard/i);
+    assert.equal(m.calls("clipboard_send").length, 0);
+  });
+}
+
+test("clipboard recovery lets a newer state win over a delayed read", async t => {
+  let started = false, finish;
+  const m = await boot(t, s => ({
+    app_state() {
+      const view = { ...s, clipboard: { status: "idle", paused: true } };
+      if (!started) return view;
+      return new Promise(resolve => { finish = () => resolve(view); });
+    },
+    clipboard_pause() { started = true; },
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const toggle = m.button("toggle-clipboard");
+  toggle.click();
+  t.mock.timers.tick(5000);
+  assert.equal(typeof finish, "function");
+  m.emit({ clipboard: { status: "idle", paused: false } });
+  finish();
+  await settleClipboard();
+  assert.equal(m.el("[data-clip-switch-state]").textContent, "On");
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  assert.equal(toggle.hidden, false);
+  assert.equal(m.calls("clipboard_pause").length, 1);
+});
+
+test("clipboard recovery remains available when a state read itself times out", async t => {
+  let started = false;
+  const m = await boot(t, s => ({
+    app_state: () => started ? new Promise(() => {}) : { ...s, clipboard: { status: "idle", paused: true } },
+    clipboard_pause() { started = true; },
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const initialReads = m.calls("app_state").length;
+  m.button("toggle-clipboard").click();
+  t.mock.timers.tick(5000);
+  await settleClipboard();
+  t.mock.timers.tick(8000);
+  await settleClipboard();
+  assert.equal(m.calls("app_state").length, initialReads + 1);
+  const check = m.button("clipboard-check");
+  assert.equal(check.hidden, false);
+  assert.equal(check.hasAttribute("aria-busy"), false);
+  assert.match(m.el("[data-home-clipboard]").textContent, /status unknown/i);
+  m.emit({ clipboard: { status: "idle", paused: false } });
+  assert.equal(check.hidden, true);
+  assert.equal(m.button("toggle-clipboard").getAttribute("aria-checked"), "true");
+  assert.equal(m.calls("clipboard_pause").length, 1);
+});
+
+test("clipboard recovery checks a rejected command and leaves a fresh action for the user", async t => {
+  let requests = 0;
+  const m = await boot(t, s => ({
+    app_state: () => ({ ...s, clipboard: { status: "idle", paused: false } }),
+    clipboard_pause() { if (++requests === 1) throw Error("Settings unavailable"); },
+  }));
+  const toggle = m.button("toggle-clipboard");
+  const control = m.el('[data-fk="c|pause"]');
+  const before = m.calls("app_state").length;
+  toggle.click();
+  await settleClipboard();
+  assert.equal(m.calls("app_state").length, before + 1);
+  assert.match(m.el("[data-clip-msg]").textContent, /Could not pause sharing.*Settings unavailable/);
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  assert.equal(control.textContent, "Pause sharing");
+  control.dispatch("click", { detail: 2 });
+  toggle.dispatch("click", { detail: 2 });
+  assert.equal(requests, 1);
+  control.click();
+  assert.equal(requests, 2);
+  m.emit({ clipboard: { status: "idle", paused: true } });
+  assert.equal(m.el("[data-clip-msg]").textContent, "");
+  assert.equal(control.textContent, "Resume sharing");
+});
+
+test("clipboard recovery holds manual sends through an incomplete read and a late error", async t => {
+  let reject;
+  const m = await boot(t, s => ({
+    app_state: () => ({ ...s, clipboard: reject ? { status: "idle" } : { status: "idle", paused: false } }),
+    clipboard_pause: () => new Promise((_, fail) => { reject = fail; }),
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const control = m.el('[data-fk="c|pause"]');
+  m.shell.ctx.show("transfer");
+  control.click();
+  t.mock.timers.tick(5000);
+  await settleClipboard();
+  reject(Error("late response"));
+  await settleClipboard();
+  assert.equal(control.textContent, "Check status");
+  assert.match(m.el("[data-clip-msg]").textContent, /status unknown/i);
+  assert.equal(m.button("toggle-clipboard").hidden, true);
+  m.el(`[data-fk="c|send|${m.peer.id}"]`).click();
+  assert.equal(m.calls("clipboard_send").length, 0);
+  m.emit({ clipboard: { status: "idle", paused: true } });
+  assert.equal(control.textContent, "Resume sharing");
+  assert.equal(control.hasAttribute("aria-label"), false);
+  assert.equal(m.calls("clipboard_pause").length, 1);
+});
+
+test("clipboard recovery yields to a system lock, then preserves the reported pause on unlock", async t => {
+  let finish, started = false;
+  const m = await boot(t, s => ({
+    app_state() {
+      const view = { ...s, clipboard: { status: "idle", paused: !started } };
+      return started ? new Promise(resolve => { finish = () => resolve(view); }) : view;
+    },
+    clipboard_pause() { started = true; },
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const toggle = m.button("toggle-clipboard");
+  toggle.click();
+  t.mock.timers.tick(5000);
+  const check = m.button("clipboard-check");
+  assert.equal(check.getAttribute("aria-busy"), "true");
+  m.emit({ session_blocked: true, clipboard: { status: "idle", paused: true } });
+  assert.equal(check.hidden, true);
+  assert.equal(toggle.disabled, true);
+  finish();
+  await settleClipboard();
+  assert.equal(m.shell.ctx.state.get().session_blocked, true);
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+  m.emit({ session_blocked: false, clipboard: { status: "idle", paused: true } });
+  assert.equal(toggle.disabled, false);
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+  assert.equal(m.calls("clipboard_pause").length, 1);
+});
+
+for (const paused of [false, true]) for (const timing of ["after read", "during read", "event", "rejected", "missing reply", "lagging snapshot"]) {
+  test(`a clipboard command outlives the first state check ${timing} paused=${paused}`, async t => {
+    let changed = false, writes = 0, reads = 0, resolveWrite, rejectWrite, finishRead;
+    const m = await boot(t, s => ({
+      app_state() {
+        const view = { ...s, clipboard: { paused: changed ? !paused : paused, status: "idle" },
+          settings_rev: changed ? 13 : 12 };
+        if (writes && ++reads === 1 && timing === "during read") {
+          return new Promise(resolve => { finishRead = () => resolve(view); });
+        }
+        return view;
+      },
+      clipboard_pause({ on }) {
+        writes++;
+        assert.equal(on, !paused);
+        return new Promise((done, fail) => { resolveWrite = done; rejectWrite = fail; });
+      },
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const send = () => m.el(`[data-fk="c|send|${m.peer.id}"]`);
+    const toggle = m.button("toggle-clipboard");
+    const control = m.el('[data-fk="c|pause"]');
+    m.shell.ctx.show("transfer");
+    control.click();
+    await settleClipboard();
+    m.shell.ctx.show("home");
+    if (timing === "lagging snapshot") {
+      resolveWrite();
+      await settleClipboard();
+    }
+    t.mock.timers.tick(5000);
+    await settleClipboard();
+    assert.equal(reads, 1);
+    assert.ok(toggle.hidden);
+    m.emit({ clipboard: { paused, status: "idle" }, settings_rev: 12 });
+    m.shell.ctx.show("transfer");
+    assert.equal(send().getAttribute("aria-disabled"), "true");
+    send().click();
+    toggle.click();
+    assert.equal(m.calls("clipboard_send").length, 0);
+    assert.equal(writes, 1);
+    if (timing === "during read") {
+      changed = true;
+      resolveWrite();
+      await settleClipboard();
+      finishRead();
+    } else if (timing === "after read") {
+      changed = true;
+      resolveWrite();
+    } else if (timing === "rejected") {
+      rejectWrite({ message: "Could not save changes" });
+    } else if (timing === "event") {
+      m.emit({ clipboard: { paused: !paused, status: "idle" }, settings_rev: 13 });
+      rejectWrite({ message: "Late error" });
+    } else {
+      t.mock.timers.tick(30000);
+      await settleClipboard();
+      assert.ok(toggle.hidden);
+      assert.match(m.el("[data-clip-msg]").textContent, /unknown/i);
+      assert.equal(send().getAttribute("aria-disabled"), "true");
+      send().click();
+      changed = true;
+      control.click();
+    }
+    await settleClipboard();
+    t.mock.timers.tick(30000);
+    await settleClipboard();
+    assert.equal(toggle.hidden, false);
+    assert.equal(toggle.getAttribute("aria-checked"), String(timing === "rejected" ? !paused : paused));
+    assert.equal(control.textContent, (timing === "rejected" ? paused : !paused) ? "Resume sharing" : "Pause sharing");
+    assert.doesNotMatch(m.el("[data-clip-msg]").textContent, /unknown|Late error/i);
+    assert.equal(reads, timing === "event" ? 1 : 2);
+    assert.equal(m.calls("clipboard_send").length, 0);
+    assert.equal(writes, 1);
+  });
+}
+
+for (const paused of [false, true]) {
+  for (const order of ["reply first", "read first", "during read", "older desktop", "later tray change"]) {
+    test(`clipboard policy cannot be confirmed by an unrelated settings revision ${order} paused=${paused}`, async t => {
+      let cachedRev = 12, finish, releaseRead, reads = 0, writes = 0;
+      const m = await boot(t, s => {
+        s.settings_rev = 12;
+        s.settings.clipboard_paused = paused;
+        s.clipboard = { status: "idle", paused };
+        const view = () => ({
+          ...s, settings_rev: cachedRev,
+          settings: { ...s.settings, name: cachedRev >= 13 ? "Studio East" : "Studio West",
+            clipboard_paused: cachedRev === 14 ? !paused : paused },
+          clipboard: { status: "idle", paused: cachedRev === 14 ? !paused : paused },
+        });
+        return {
+          app_state() {
+            if (writes && ++reads === 1 && order === "during read") {
+              const previous = view();
+              return new Promise(resolve => { releaseRead = () => resolve(previous); });
+            }
+            return view();
+          },
+          settings_set({ patch }) {
+            assert.equal(patch.name.after, "Studio East");
+            cachedRev = 13;
+            return { settings_rev: 13, settings: view().settings };
+          },
+          clipboard_pause({ on }) {
+            writes++;
+            assert.equal(on, !paused);
+            return new Promise(resolve => { finish = () => resolve(order === "older desktop" ? null : { settings_rev: 14 }); });
+          },
+        };
+      });
+      m.shell.ctx.show("settings");
+      const panel = m.el('[data-panel="settings"]');
+      const name = panel.querySelector('[data-field="name"]');
+      name.value = "Studio East";
+      name.dispatch("input");
+      panel.querySelector('[data-action="save"]').click();
+      await settleClipboard();
+      assert.equal(cachedRev, 13);
+      assert.equal(m.shell.ctx.state.get().settings_rev, 12);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      m.shell.ctx.show("transfer");
+      const control = m.el('[data-fk="c|pause"]');
+      const toggle = m.button("toggle-clipboard");
+      control.click();
+      m.shell.ctx.show("home");
+      await settleClipboard();
+      if (order === "reply first") {
+        finish();
+        await settleClipboard();
+      }
+      t.mock.timers.tick(5000);
+      await settleClipboard();
+      if (order !== "reply first") {
+        t.mock.timers.tick(1500);
+        finish();
+        await settleClipboard();
+        releaseRead?.();
+        await settleClipboard();
+      }
+      assert.ok(toggle.hidden);
+      assert.ok(!m.button("clipboard-check").hidden);
+      assert.match(m.el("[data-home-clipboard]").textContent, /unknown/i);
+      m.shell.ctx.show("transfer");
+      const send = () => m.el(`[data-fk="c|send|${m.peer.id}"]`);
+      assert.equal(control.textContent, "Check status");
+      assert.equal(send().getAttribute("aria-disabled"), "true");
+      send().click();
+      t.mock.timers.tick(30000);
+      await settleClipboard();
+      assert.ok(toggle.hidden);
+      assert.equal(m.calls("clipboard_send").length, 0);
+      assert.equal(writes, 1);
+      cachedRev = order === "later tray change" ? 15 : 14;
+      control.click();
+      await settleClipboard();
+      assert.equal(toggle.hidden, false);
+      assert.equal(toggle.getAttribute("aria-checked"), String(cachedRev === 14 ? paused : !paused));
+      assert.equal(writes, 1);
+      assert.equal(m.calls("clipboard_send").length, 0);
+    });
+  }
+}
+
+for (const paused of [false, true]) {
+  for (const when of ["after unlock", "during lock", "before lock", "across a check", "unlock confirmed", "older desktop", "denied"]) {
+    test(`locking the session does not confirm a clipboard change ${when} paused=${paused}`, async t => {
+      let finish, release, cachedRev = 12, locked = false, reads = 0;
+      let view;
+      const m = await boot(t, s => {
+        s.settings_rev = 12;
+        s.settings.clipboard_paused = paused;
+        s.clipboard = { status: "idle", paused };
+        view = () => ({
+          ...s, session_blocked: locked, settings_rev: cachedRev,
+          settings: { ...s.settings, clipboard_paused: cachedRev === 14 ? !paused : paused },
+          clipboard: { status: "idle", paused: locked || (cachedRev === 14 ? !paused : paused) },
+        });
+        return {
+          app_state() {
+            if (cachedRev >= 13 && ++reads === 1 && when === "across a check") {
+              const saved = view();
+              return new Promise(resolve => { release = () => resolve(saved); });
+            }
+            return view();
+          },
+          clipboard_pause({ on }) {
+            assert.equal(on, !paused);
+            return new Promise((resolve, reject) => {
+              finish = () => when === "denied" ? reject({ code: "gagal_simpan", message: "Not saved." })
+                : resolve(when === "older desktop" ? null : { settings_rev: 14 });
+            });
+          },
+        };
+      });
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const step = async ms => { t.mock.timers.tick(ms); await settleClipboard(); };
+      m.shell.ctx.show("transfer");
+      const sharing = m.el('[data-fk="c|pause"]');
+      const toggle = m.button("toggle-clipboard");
+      const send = () => m.el(`[data-fk="c|send|${m.peer.id}"]`);
+      sharing.click();
+      await settleClipboard();
+      m.shell.ctx.show("home");
+      cachedRev = 13;
+      if (when === "before lock") { finish(); await settleClipboard(); }
+      if (when === "across a check") await step(5100);
+      locked = true;
+      m.emit(view());
+      if (when === "during lock" || when === "denied") { finish(); await settleClipboard(); }
+      await step(5300);
+      assert.match(m.el("[data-home-clipboard]").textContent, /paused.*locked/i);
+      assert.ok(toggle.disabled);
+      assert.equal(sharing.getAttribute("aria-disabled"), "true");
+      sharing.click();
+      assert.equal(m.calls("clipboard_pause").length, 1);
+      locked = false;
+      if (when === "unlock confirmed") cachedRev = 14;
+      m.emit(view());
+      if (!["before lock", "during lock", "denied"].includes(when)) finish();
+      release?.();
+      await settleClipboard();
+      if (cachedRev === 13 && when !== "denied") {
+        assert.ok(toggle.hidden, "the pre-lock snapshot does not confirm this change");
+        assert.ok(!m.button("clipboard-check").hidden);
+        assert.match(m.el("[data-home-clipboard]").textContent, /unknown|checking/i);
+        m.shell.ctx.show("transfer");
+        assert.equal(sharing.textContent, "Check status");
+        assert.equal(send().getAttribute("aria-disabled"), "true");
+        send().click();
+        await step(5000);
+        assert.equal(m.calls("clipboard_send").length, 0);
+        cachedRev = 14;
+        m.emit(view());
+      }
+      assert.ok(!toggle.hidden);
+      assert.equal(toggle.getAttribute("aria-checked"), String(when === "denied" ? !paused : paused));
+      assert.equal(m.calls("clipboard_pause").length, 1);
+      assert.equal(m.calls("clipboard_send").length, 0);
+    });
+  }
+}
+
+test("Held Enter cannot reopen device details after focus returns or repeat another workspace action", async t => {
+  const { doc, select, peer, button, calls } = await boot(t);
+  const key = select(peer.id);
+  key.focus = () => { doc.activeElement = key; };
+  key.click();
+  assert.equal(key.getAttribute("aria-expanded"), "true");
+  button("close-details").click();
+  assert.equal(doc.activeElement, key);
+  const blocked = (target, repeat) => {
+    let prevented = false;
+    target.dispatch("keydown", { key: "Enter", repeat, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  if (!blocked(key, true)) key.click();
+  assert.equal(key.getAttribute("aria-expanded"), "false");
+  assert.equal(calls("focus_set").length, 0);
+  for (const target of doc.querySelectorAll("button")) {
+    const label = target.getAttribute("data-action") ?? target.getAttribute("data-nav") ?? target.textContent;
+    assert.ok(blocked(target, true), label);
+    assert.ok(!blocked(target, false), label);
+  }
+  if (!blocked(key, false)) key.click();
+  assert.equal(key.getAttribute("aria-expanded"), "true");
 });

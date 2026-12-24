@@ -30,6 +30,59 @@ pub use x11::drag;
 #[cfg(feature = "wayland")]
 pub mod wayland;
 
+// Display IDs persist in layout profiles and travel with monitor updates.
+// Keep normal connector names verbatim. A long prefix alone can hide a
+// second screen, and numbering by announcement order changes on reconnect.
+mod monitor_ids {
+    use std::collections::HashSet;
+    use tetituts::proto::{MonitorInfo, MAX_MONITOR_ID_BYTES};
+
+    fn with_suffix(name: &str, suffix: &str) -> String {
+        let mut end = name.len().min(MAX_MONITOR_ID_BYTES - suffix.len());
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{suffix}", &name[..end])
+    }
+
+    pub(super) fn bounded(name: &str) -> String {
+        if name.len() <= MAX_MONITOR_ID_BYTES {
+            return name.to_owned();
+        }
+        // As in the Windows adapter, use FNV-1a over the full identifier.
+        // This suffix is for disambiguation only.
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        with_suffix(name, &format!("~{hash:016x}"))
+    }
+
+    pub(super) fn distinguish(monitors: &mut [MonitorInfo]) {
+        monitors.sort_by(|a, b| {
+            a.id.cmp(&b.id).then_with(|| {
+                (a.x, a.y, a.w, a.h, a.scale_milli).cmp(&(b.x, b.y, b.w, b.h, b.scale_milli))
+            })
+        });
+        // Reserve actual names before numbering duplicates. A real
+        // connector named screen#2 must keep its own saved position.
+        let mut reserved: HashSet<_> = monitors.iter().map(|m| m.id.clone()).collect();
+        for same in monitors.chunk_by_mut(|a, b| a.id == b.id) {
+            let (first, others) = same.split_first_mut().unwrap();
+            let mut n = 1;
+            for monitor in others {
+                loop {
+                    n += 1;
+                    let id = with_suffix(&first.id, &format!("#{n}"));
+                    if reserved.insert(id.clone()) {
+                        monitor.id = id;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// URI decoding must preserve arbitrary Unix filenames. A non-Unix host
 /// compiling the platform-independent parsers can only represent UTF-8 here.
 fn unix_path(bytes: Vec<u8>) -> Option<std::path::PathBuf> {
@@ -49,7 +102,7 @@ pub struct AdapterOpts {
     /// Nama profil (`--profile`); kosong = bawaan. Dipakai sebagai bagian penanda asal clipboard
     /// dan alasan penjaga aktivitas.
     pub profile: String,
-    /// `settings.experimental.wayland` (tiket WS-40 → WS-71): backend Wayland hanya dirakit bila
+    /// `settings.integrations.wayland` (tiket WS-40 → WS-71): backend Wayland hanya dirakit bila
     /// fitur Cargo `wayland` aktif DAN bidang ini `true`; selain itu sesi Wayland mendapat komponen
     /// nol (tidak jatuh ke XWayland). Bawaan `false`. Aditif (struktur `#[non_exhaustive]`).
     pub wayland: bool,
@@ -63,7 +116,7 @@ impl AdapterOpts {
         }
     }
 
-    /// Menyalakan/mematikan backend Wayland eksperimental (lihat [`AdapterOpts::wayland`]).
+    /// Menyalakan/mematikan backend Wayland melalui portal desktop (lihat [`AdapterOpts::wayland`]).
     pub fn with_wayland(mut self, on: bool) -> Self {
         self.wayland = on;
         self
@@ -114,7 +167,7 @@ fn adapters_for(backend: Backend, opts: &AdapterOpts) -> io::Result<Adapters> {
     let mut set = match backend {
         #[cfg(feature = "wayland")]
         Backend::Wayland if opts.wayland => wayland::adapters(opts)?,
-        // Wayland tanpa fitur atau tanpa `experimental.wayland`: komponen nol, JANGAN jatuh ke XWayland.
+        // Wayland tanpa fitur atau tanpa `integrations.wayland`: komponen nol, JANGAN jatuh ke XWayland.
         Backend::Wayland => fallback(),
         #[cfg(target_os = "linux")]
         Backend::X11 => x11::adapters(opts)?,
@@ -122,7 +175,7 @@ fn adapters_for(backend: Backend, opts: &AdapterOpts) -> io::Result<Adapters> {
         Backend::X11 => fallback(),
         Backend::None => fallback(),
     };
-    // Session dan power selalu dari akar (logind/D-Bus), fallback nol.
+    // Session checks retry on Linux. Missing power inhibition is non-fatal.
     if let Ok(session) = session::Watch::new() {
         set.session = Box::new(session);
     } else {
@@ -287,7 +340,7 @@ mod tests {
         assert!(set.ble.is_none());
     }
 
-    /// Tanpa fitur `wayland`, atau dengan fitur tetapi `experimental.wayland` mati (bawaan):
+    /// Tanpa fitur `wayland`, atau dengan fitur tetapi `integrations.wayland` mati (bawaan):
     /// komponen nol, bukan X11.
     #[test]
     fn wayland_without_feature_or_flag_is_zero_not_x11() {

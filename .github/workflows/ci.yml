@@ -134,6 +134,19 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --locked --lib link::tests::spawn_installs_send_buffer_of_the_route_class_on_the_socket -- --exact
 
+      - name: Keep X11 input on the platform adapter
+        if: runner.os == 'Linux'
+        run: |
+          # The separate Tao XNextEvent thread can race libXi teardown on exit.
+          for features in tauri/custom-protocol dev-hooks; do
+            flags=$(cargo tree --locked --manifest-path desktop/Cargo.toml --features "$features" \
+              -e normal,dev --invert tao --depth 0 --format '{f}')
+            if [[ ",$flags," == *,x11,* ]]; then
+              echo "Tao's raw X11 key reader is enabled ($features)." >&2
+              exit 1
+            fi
+          done
+
       - name: Test desktop (Linux under Xvfb)
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
@@ -281,6 +294,14 @@ jobs:
         run: |
           ruby desktop/packaging/tests/test-push-policy.rb
           python3 -B desktop/packaging/tests/test-release-gate.py
+          python3 -B desktop/packaging/tests/test-linux-payload.py
+          python3 -B desktop/packaging/tests/test-ui-assets.py
+      - name: Check local drag reports without running input gestures
+        run: |
+          bash -n platform/macos/examples/drag_probe_h4.sh
+          python3 -B -m unittest discover -s platform/macos/examples -p test_drag_probe_report.py
+      - name: Check latency and transfer reporting
+        run: python3 -B -m unittest discover -s scripts/local -p test_lat.py
       - name: Test the UI
         run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
       - name: rustfmt (root, desktop, and adapters)

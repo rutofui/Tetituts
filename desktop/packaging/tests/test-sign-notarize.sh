@@ -104,6 +104,12 @@ for dry in "" --dry-run; do
   [[ $rc -eq 1 && ! -s "$STUB_LOG" ]] && grep -q "dev_fixtures" "$work/err" \
     && pass "executable with dev_fixtures refused ${dry:-(full run)}: rc=1, no tool called" || fail "hook marker ${dry} rc=$rc: $(calls) $(cat "$work/err")"
 done
+for asset in fixtures native-ipc; do
+  printf 'xx\0/index.html\0/lib/%s.js\0yy\n' "$asset" >"$hooked/Contents/MacOS/tetituts-desktop"
+  run_clean "APPLE_SIGNING_IDENTITY=$idv" APPLE_API_KEY=KID APPLE_API_ISSUER=ISS "APPLE_API_KEY_PATH=$key" -- "$hooked"; rc=$?
+  [[ $rc -eq 1 && ! -s "$STUB_LOG" ]] && grep -qF "/lib/$asset" "$work/err" \
+    && pass "refused embedded test asset $asset.js" || fail "test asset $asset.js rc=$rc $(cat "$work/err")"
+done
 selft="$work/selft/Tetituts.app"; mkdir -p "$selft/Contents/MacOS"
 printf 'clean\n' >"$selft/Contents/MacOS/tetituts-desktop"; printf 'clean\n' >"$selft/Contents/MacOS/tetituts-selftest"
 run_clean "APPLE_SIGNING_IDENTITY=$idv" APPLE_API_KEY=KID APPLE_API_ISSUER=ISS "APPLE_API_KEY_PATH=$key" -- "$selft"; rc=$?

@@ -368,38 +368,62 @@ impl Router {
         }
     }
 
-    pub(super) fn on_peer_offline(
+    /// A live connection that withdrew input still needs explicit lease
+    /// cleanup. Other destinations, including Broadcast members, stay usable.
+    pub(super) fn on_target_unavailable(
         &mut self,
         peer: DeviceId,
         now: Instant,
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
     ) {
-        self.peers.remove(&peer);
+        let connected = self.peers.contains_key(&peer);
         match self.take() {
             State::Switching(mut sw) => {
                 self.state = if !sw.phase.retain_destinations(peer) {
+                    if connected {
+                        if let Phase::Granting(pending) = &sw.phase {
+                            out.push(RouterOut::EndLease {
+                                peer,
+                                req: pending.req,
+                            });
+                        }
+                    }
                     // The request was already accepted, so losing its
                     // destination before the grant must not fail silently.
                     if let Some(to) = sw.phase.requested_focus() {
                         out.push(RouterOut::Unavailable {
                             action: UnavailableAction::Focus(FocusTarget::Peer(to)),
-                            reason: UnavailableReason::PeerOffline,
+                            reason: if connected {
+                                UnavailableReason::TargetNotReady
+                            } else {
+                                UnavailableReason::PeerOffline
+                            },
                         });
                     }
                     self.fail_switch(out)
                 } else {
                     match sw.phase {
-                        Phase::Ending { old, action, .. } if old == peer => {
+                        Phase::Ending { old, action, .. } if old == peer && !connected => {
                             self.advance_after_end(action, now, held, out)
                         }
                         _ => State::Switching(sw),
                     }
                 };
             }
-            State::Remote(r) if r.peer == peer => self.leave_remote(r, Leave::LeaseEnded, out),
+            State::Remote(r) if r.peer == peer => {
+                self.leave_remote(
+                    r,
+                    if connected {
+                        Leave::Release
+                    } else {
+                        Leave::LeaseEnded
+                    },
+                    out,
+                );
+            }
             State::Broadcast(mut b) => {
-                self.bcast_remove(&mut b, peer, false, out);
+                self.bcast_remove(&mut b, peer, connected, out);
                 self.state = self.bcast_settle(b, out);
             }
             other => self.state = other,
@@ -459,8 +483,12 @@ impl Router {
             out.push(unavailable(reason));
             return;
         }
-        if !self.peers.contains_key(&to) {
+        let Some(params) = self.peers.get(&to) else {
             out.push(unavailable(UnavailableReason::PeerOffline));
+            return;
+        };
+        if !params.input_ready {
+            out.push(unavailable(UnavailableReason::TargetNotReady));
             return;
         }
         // Pengendali mati: ke peer non-bersama sama seperti tanpa sumber.
@@ -530,7 +558,12 @@ impl Router {
             State::Remote(r) if r.peer != to => {}
             State::Remote(_) | State::Switching(_) | State::Broadcast(_) => return,
         }
-        if self.source_unavailable().is_some() || !self.peers.get(&to).is_some_and(|p| p.shared) {
+        if self.source_unavailable().is_some()
+            || !self
+                .peers
+                .get(&to)
+                .is_some_and(|p| p.shared && p.input_ready)
+        {
             return;
         }
         // Kursor virtual tidak dipakai pada `follow`.

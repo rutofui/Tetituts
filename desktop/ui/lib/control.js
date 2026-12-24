@@ -1,8 +1,10 @@
 import { globalRects } from "./geometry.js";
-import { localOs } from "./support.js";
+import { sessionOs } from "./support.js";
 import { sessionView, sharedPointerEnabled } from "./session.js";
 import { deviceLabel } from "./device-label.js";
 import { displayIndex } from "./displays.js";
+
+export const WAYLAND_REMOTE_UNAVAILABLE = "To receive mouse and keyboard input, update your desktop and its RemoteDesktop portal for EIS support, or sign in to an X11 session.";
 
 const idOf = (s, id) => id === "self" ? s.me.id : id;
 // Only the applied layout can supply edge hints. Manual control can still
@@ -78,9 +80,20 @@ export function macInputNeeds(perms, { source, target }) {
   return { accessibility, monitoring, label };
 }
 
-export function missingControlPermission(state, os = localOs()) {
-  if (os !== "macos" || !state?.me?.controller) return "";
+export function missingControlPermission(state, os) {
+  if (sessionOs(state?.backends, os) !== "macos" || !state?.me?.controller) return "";
   return macInputNeeds(state.os_permissions, { source: true, target: false }).label;
+}
+
+export function captureFailed(state) {
+  return ["permission_denied", "failed"].includes(state?.capture);
+}
+
+export function captureIssue(state) {
+  if (state?.capture === "starting") return "Waiting for input capture. Complete any system prompt on this computer.";
+  if (state?.capture === "permission_denied") return "Input capture needs permission. Retry in Settings → Mouse and keyboard.";
+  if (captureFailed(state)) return "Input capture stopped. Retry in Settings → Mouse and keyboard.";
+  return "";
 }
 
 // Wayland InputCapture starts at a compositor barrier. A remote session has
@@ -92,7 +105,7 @@ export function needsWaylandEdge(state) {
 export function waylandCaptureReason(state) {
   if (!needsWaylandEdge(state)) return "";
   const { wayland, caps } = state.backends;
-  if (wayland === false) return "Wayland input capture is off. Check Wayland in Settings → Experimental features.";
+  if (wayland === false) return "Wayland input capture is off. Enable Wayland in Settings → General → Device integrations, then save and restart.";
   if (Array.isArray(caps) && !caps.includes("control_source"))
     return "Wayland input capture is unavailable. Check the InputCapture portal and desktop permissions.";
   return "";
@@ -106,9 +119,11 @@ export function waylandEdgeHint(state, target) {
 
 export const SHARED_START = "Move a mouse on either computer to choose the starting screen.";
 
-export function sharedInputReason(state, os = localOs()) {
-  const missing = os === "macos" && macInputNeeds(state.os_permissions, { source: true, target: true }).label;
+export function sharedInputReason(state, os) {
+  const missing = sessionOs(state?.backends, os) === "macos" && macInputNeeds(state.os_permissions, { source: true, target: true }).label;
   if (missing) return `Allow ${missing} on this Mac to share a pointer.`;
+  const issue = captureIssue(state);
+  if (issue) return issue;
   const caps = state.backends?.caps;
   if (Array.isArray(caps) && !caps.includes("shared_pointer"))
     return "Shared pointer needs input access on this computer. Check system permissions.";
@@ -129,18 +144,28 @@ export function controlReason(state, peer, os) {
   if (!state?.me?.controller) return "Turn on “Control other devices” in Settings.";
   const permission = missingControlPermission(state, os);
   if (permission) return `Allow ${permission} on this Mac to control other devices.`;
+  const issue = captureIssue(state);
+  if (issue) return issue;
   const wayland = waylandCaptureReason(state);
   if (wayland) return wayland;
+  const caps = state?.backends?.caps;
+  if (Array.isArray(caps) && !caps.includes("control_source"))
+    return "This computer cannot capture input. Check system permissions.";
   const name = deviceLabel(state, peer.id, peer.name);
   if (!peer.their_perms?.control) return `Allow this computer to control ${name} in that device’s permissions.`;
-  if (peer.caps?.length && !peer.caps.includes("control_target")) return `${name} cannot receive input in this session.`;
+  if (Array.isArray(peer.caps) && !peer.caps.includes("control_target")) {
+    const help = peer.os === "macos" ? "Check Accessibility in System Settings on that Mac."
+      : peer.os === "linux" ? "Check input access in Settings on that computer. On Wayland, choose Request remote input access if available."
+      : "Check input access in Settings on that computer.";
+    return `${name} cannot receive input right now. ${help}`;
+  }
   if (!hasDisplay(state, peer)) return `Place a display for ${name} in Arrange displays.`;
   return "";
 }
 
 // A shared pointer needs both grants, but does not require classic controller
 // mode. Only suggest crossing from the screen that actually holds the pointer.
-export function sharedCrossingReason(s, peer, os = localOs()) {
+export function sharedCrossingReason(s, peer, os) {
   if (!peer.my_perms?.control || !peer.their_perms?.control)
     return "Shared pointer needs control in both directions. Review permissions on both computers.";
   if (peer.os === "linux") return "Shared pointer isn’t supported on Linux.";
@@ -148,6 +173,7 @@ export function sharedCrossingReason(s, peer, os = localOs()) {
   if (local) return local;
   if (!peer.caps?.includes("shared_pointer"))
     return `Check Shared pointer and input permissions on ${deviceLabel(s, peer.id)}.`;
+  if (!hasDisplay(s, peer)) return `Place a display for ${deviceLabel(s, peer.id)} in Arrange displays.`;
   return "";
 }
 
@@ -167,7 +193,8 @@ export function controlRequests(ctx, render) {
   // Taking back shared input can leave both focus and pointer unchanged.
   // Keep the action pending until the last shared controller leaves.
   const key = s => JSON.stringify([!!s?.session_blocked, !!s?.shared_controllers?.length,
-    s?.controlled_by?.peer, s?.pointer_on, s?.focus?.mode, s?.focus?.peer]);
+    s?.controlled_by?.peer, s?.pointer_on, s?.focus?.mode, s?.focus?.peer,
+    s?.focus?.mode === "broadcast" ? s.broadcast_finished ?? 0 : null]);
   function clear() {
     clearTimeout(timer);
     pending = null;
@@ -176,7 +203,13 @@ export function controlRequests(ctx, render) {
     if (!command || (pending && (!recovering || pending.recovering && !pending.expired))) return false;
     clear();
     const req = pending = { label, recovering, before: key(ctx.state.get()), id: command[1]?.request_id };
-    timer = setTimeout(() => { req.expired = true; render(); }, 4500);
+    const broadcast = command[0] === "broadcast_stop";
+    timer = setTimeout(() => {
+      req.expired = true;
+      render();
+      // Fallback when the Broadcast panel is unavailable. Never repeat Stop.
+      if (broadcast) ctx.state.refresh().catch(() => {});
+    }, broadcast ? 5000 : 4500);
     timer.unref?.();
     render();
     try {

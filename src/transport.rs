@@ -326,6 +326,30 @@ impl Connection {
         }
     }
 
+    /// TLS 1.3 can complete on the client before the server rejects pairing.
+    /// If the event loop was delayed, writing first can reset TCP and discard
+    /// the queued alert. Let rustls process available bytes without waiting for
+    /// a response from an open window. It retains partial records and frames.
+    pub(crate) fn check_pairing_rejection(&mut self) -> io::Result<()> {
+        debug_assert_eq!(self.channel, Channel::Pair);
+        let IoKind::Tcp(socket) = &mut self.io.kind else {
+            return Ok(());
+        };
+        socket.set_nonblocking(true)?;
+        let pending = self.tls.read_tls(socket);
+        socket.set_nonblocking(false)?;
+        match pending {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => self
+                .tls
+                .process_new_packets()
+                .map(|_| ())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
         self.require_ready()?;
         let result = self.write_raw(payload);

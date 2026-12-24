@@ -4,15 +4,15 @@ export const LABEL_NOT_BUILT = "No verified build for this operating system";
 export const LABEL_NOT_DONE = "Unavailable on this operating system";
 export const LABEL_NOT_IN_BUILD = "Unavailable in this build";
 
-// The visible badge is short. Its full status is available on focus, hover and
-// through aria-describedby on the corresponding settings switch.
+// Availability messages belong next to their control. The QA status is
+// shared by the Settings panel, where many controls can have the same status.
 export function renderSupportLabel(node, label) {
-  const experimental = label === LABEL_UNVERIFIED;
-  const text = experimental ? "Experimental" : label || "";
+  const pending = label === LABEL_UNVERIFIED;
+  const text = pending ? "Hardware checks pending" : label || "";
   if (node.textContent !== text) node.textContent = text;
   node.hidden = !label;
-  if (experimental) {
-    const explanation = `Experimental. ${LABEL_UNVERIFIED}.`;
+  if (pending) {
+    const explanation = `${LABEL_UNVERIFIED}. Check this feature on both computers before relying on it.`;
     node.setAttribute("role", "note");
     node.setAttribute("tabindex", "0");
     node.setAttribute("aria-label", explanation);
@@ -45,7 +45,7 @@ export function supportFor(support, match) {
       (match.feature != null || c.feature !== "drag_native"),
   );
   const cells = matched.filter(c => c.status !== STATUS_NOT_IN_BUILD);
-  if (matched.length && !cells.length && match.route) return LABEL_NOT_IN_BUILD;
+  if (matched.length && !cells.length && (match.route || match.feature)) return LABEL_NOT_IN_BUILD;
   if (cells.length === 0) return LABEL_UNVERIFIED;
   let worst = null;
   for (const c of cells) {
@@ -70,16 +70,24 @@ export function matrixOs(backends, fallback = localOs()) {
   return ({ x11: "linux", wayland: "linux_wayland", headless: "linux", macos: "macos", windows: "windows" })[backends?.session] ?? fallback;
 }
 
+export function sessionOs(backends, fallback) {
+  const os = matrixOs(backends, fallback);
+  return os === "linux_wayland" ? "linux" : os;
+}
+
 export function availableBackends(support = [], os = localOs(), backends) {
   const cells = support ?? [];
   const local = matrixOs(backends, os);
+  const built = c => ["passed", "pending-validation", "adapter-compiled"].includes(c.status);
   const radio = cells.filter(c => c.route === "ble" && (!local || c.os === local));
+  const drop = cells.filter(c => c.os === local && c.feature === "drop_zone" && c.route === "lan");
   return {
-    drag: ["macos", "windows", "x11", "wayland"].includes(backends?.session),
-    ble: radio.length ? radio.some(c => c.status !== STATUS_NOT_IN_BUILD) : !backends,
+    drag: ["macos", "windows", "x11", "wayland"].includes(backends?.session) &&
+      (!drop.length || drop.some(built)),
+    ble: radio.length ? radio.some(built) : !backends,
     wayland: (backends ? backends.session === "wayland" : os === "linux") && cells.some(c => c.os === "linux_wayland" &&
       c.route === "lan" && c.feature === "capture" &&
-      ["passed", "pending-validation", "adapter-compiled"].includes(c.status)),
+      built(c)),
   };
 }
 
@@ -100,7 +108,7 @@ export function bleProblem(status, incoming = false) {
 // Advertising and scanning are independent. Never suggest switching roles
 // when the adapter has just reported that both operations are unavailable.
 export function bluetoothHint(radio) {
-  if (!radio) return "The Bluetooth adapter did not start. Check the adapter and restart Tetituts.";
+  if (!radio) return "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find devices in Network to retry.";
   const incoming = bleProblem(radio.advertising, true);
   const search = bleProblem(radio.scan);
   if (incoming && search) {

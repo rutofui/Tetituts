@@ -19,7 +19,9 @@ pub struct Session {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Control {
+    /// Physical key, HID usage page 0x07.
     Key(u16),
+    /// 1 left, 2 right, 3 middle, 4 and 5 side buttons. Wheel motion uses `Scroll`.
     Button(u16),
 }
 

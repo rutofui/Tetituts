@@ -1,9 +1,9 @@
 import { deviceLabel } from "./device-label.js";
-import { localOs } from "./support.js";
+import { sessionOs } from "./support.js";
 
 // Mirror engine::settings::shared_mode for profiles moved between platforms.
-export function sharedPointerEnabled(state, os = localOs()) {
-  return os !== "linux" && !!state?.settings?.shared_pointer;
+export function sharedPointerEnabled(state, os) {
+  return sessionOs(state?.backends, os) !== "linux" && !!state?.settings?.shared_pointer;
 }
 
 function inputName(mode) {
@@ -37,7 +37,7 @@ export function sessionView(state, os) {
     if (id && (id === here || !state?.peers?.some(p => p.id === id && p.online === false))) receivers.add(id);
   };
   const local = ["focus_set", { target: { type: "local" } }];
-  if (state?.session_blocked) return view("blocked", "Remote input paused until the system confirms this desktop is unlocked.");
+  if (state?.session_blocked) return view("blocked", "Remote input and clipboard sharing paused until the system confirms this desktop is active and unlocked.");
   const owner = state?.controlled_by;
   if (state?.shared_controllers?.length) {
     mark(here);

@@ -2,20 +2,37 @@
 //! build. Release builds never read files left behind by a dev-hooks build.
 use std::{fs, path::Path};
 
-/// Salin `from` ke `to` (rekursif) kecuali halaman self-test (`selftest.*` di akar ui/).
-fn copy_ui_without_selftest(from: &Path, to: &Path, root: bool) {
-    fs::create_dir_all(to).expect("direktori aset rilis");
-    for entry in fs::read_dir(from).expect("ui/ terbaca").flatten() {
-        let (path, name) = (entry.path(), entry.file_name());
-        if root && name.to_string_lossy().starts_with("selftest.") {
+/// Package only runtime assets. Source and self-test pages use lib/ipc.js
+/// to record calls and feed fixtures. Release pages import the same URL
+/// and receive the native implementation directly.
+fn copy_release_ui(from: &Path, out: &Path, relative: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(out.join(relative))?;
+    for entry in fs::read_dir(from.join(relative))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let path = relative.join(&name);
+        if path == Path::new("lib/fixtures.js")
+            || path == Path::new("lib/ipc.js")
+            || path == Path::new("package.json")
+            || (relative.as_os_str().is_empty() && name.to_string_lossy().starts_with("selftest."))
+        {
             continue;
         }
-        if path.is_dir() {
-            copy_ui_without_selftest(&path, &to.join(&name), false);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_release_ui(from, out, &path)?;
+        } else if kind.is_file() {
+            let target = if path == Path::new("lib/native-ipc.js") {
+                out.join("lib/ipc.js")
+            } else {
+                out.join(path)
+            };
+            fs::copy(entry.path(), target)?;
         } else {
-            fs::copy(&path, to.join(&name)).expect("salin aset ui");
+            return Err(std::io::Error::other("Unexpected non-file in desktop/ui"));
         }
     }
+    Ok(())
 }
 
 /// `TAURI_CONFIG` yang sudah dipasang pemanggil (mis. `tauri build --config ...`) digabung,
@@ -110,8 +127,12 @@ commands.{rule} = [\"{command}\"]
     println!("cargo:rerun-if-changed=ui");
     if !dev {
         let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui-release");
-        let _ = fs::remove_dir_all(&out);
-        copy_ui_without_selftest(Path::new("ui"), &out, true);
+        if let Err(error) = fs::remove_dir_all(&out) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                panic!("Could not clear release UI directory: {error}");
+            }
+        }
+        copy_release_ui(Path::new("ui"), &out, Path::new("")).expect("prepare production UI");
         let dist = out.to_str().expect("OUT_DIR UTF-8");
         let config = with_frontend_dist(std::env::var("TAURI_CONFIG").ok().as_deref(), dist);
         println!("cargo:rustc-env=TAURI_CONFIG={config}");

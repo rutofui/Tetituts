@@ -1,5 +1,6 @@
 import { parseManual } from "./addresses.js";
-import { element } from "./dom.js";
+import { element, liveStatus } from "./dom.js";
+import { onTextKey } from "./keyboard.js";
 
 // Perangkat dan Koneksi mengamati satu pencarian LAN milik shell.
 export function lanDiscovery(ctx) {
@@ -72,5 +73,78 @@ export function createAddressPicker(doc, onChange) {
       select,
       current: () => addresses.includes(select.value) ? select.value : saved() ?? addresses[0],
     };
+  };
+}
+
+// The same computer can appear on several transports. A search narrows
+// the original rows without guessing which address or device to pair.
+export function candidatePages(doc, scope, label, render) {
+  const pageSize = 10;
+  const make = element.bind(null, doc);
+  const tools = make("div", { class: "discovery-search" });
+  const input = make("input", {
+    type: "search", "aria-label": `Search ${label} by name or address`,
+    placeholder: "Name or address", "data-action": `search-${scope}`,
+    spellcheck: "false", autocomplete: "off", autocapitalize: "none",
+  });
+  const nav = make("div", { class: "discovery-pages" });
+  const count = make("span", { ...liveStatus, "data-range": scope });
+  let candidates = [], offset = 0, total = 0, signature;
+  function button(name, step) {
+    const button = make("button", {
+      type: "button", "aria-label": `${name} ${label}`, "data-action": `${name.toLowerCase()}-${scope}`,
+    }, name);
+    button.addEventListener("click", () => {
+      if (offset + step < 0 || offset + step >= total) return;
+      offset += step;
+      draw();
+    });
+    return button;
+  }
+  const prev = button("Previous", -pageSize);
+  const next = button("Next", pageSize);
+  nav.append(prev, count, next);
+  tools.append(input, nav);
+  tools.hidden = true;
+  function draw() {
+    const query = (input.value || "").trim().toLowerCase();
+    const matches = [];
+    candidates.forEach((candidate, index) => {
+      if (!query || [candidate.name, candidate.ble_id, ...(candidate.addresses ?? [])]
+        .some(value => typeof value === "string" && value.toLowerCase().includes(query))) matches.push({ candidate, index });
+    });
+    total = matches.length;
+    const last = Math.floor(Math.max(0, total - 1) / pageSize) * pageSize;
+    offset = Math.min(offset, last);
+    const end = Math.min(total, offset + pageSize);
+    tools.hidden = candidates.length <= pageSize && !input.value && !tools.contains(doc.activeElement);
+    const text = total ? `${offset + 1}–${end} of ${total}` : "No matches";
+    if (text !== count.textContent) count.textContent = text;
+    prev.setAttribute("aria-disabled", String(offset === 0));
+    next.setAttribute("aria-disabled", String(end >= total));
+    // Preserve a keyboard selection or an open address picker when a
+    // device outside this page changes.
+    const rows = matches.slice(offset, end);
+    const nextSignature = JSON.stringify(rows);
+    if (signature === nextSignature) return;
+    signature = nextSignature;
+    render(rows);
+  }
+  function search() { offset = 0; draw(); }
+  input.addEventListener("input", search);
+  onTextKey(input, "Escape", e => {
+    if (!input.value) return;
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    input.value = "";
+    search();
+  });
+  return {
+    tools,
+    update(rows) {
+      candidates = rows;
+      if (!rows.length && !tools.contains(doc.activeElement)) input.value = "";
+      draw();
+    },
   };
 }

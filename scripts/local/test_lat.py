@@ -109,3 +109,77 @@ class LatencyReports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(_lat.cmd_latency(self.a, self.b, self.report, 1), 0)
         self.assertIn("count_vs_expected=1/1", output.getvalue())
+
+
+class LoopbackEvidence(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name)
+        self.a = self.path / "a.lat"
+        self.b = self.path / "b.lat"
+        self.rec = self.path / "b.rec"
+        self.a.write_text("1 0a granted 1\n3 - input_in 1\n6 - input_in 2\n")
+        self.b.write_text("2 0a dispatched 1\n4 0a dispatched 2\n7 0a dispatched 3\n")
+        self.rows = [dict(seq=1, kind="move_to"), dict(seq=2, kind="key_down"), dict(seq=3, kind="key_up")]
+
+    def keyboard(self, rows, n=2):
+        self.rec.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = _lat.cmd_keyboard(self.a, self.b, self.rec, n)
+        return result, output.getvalue()
+
+    def test_every_press_has_the_right_release(self):
+        status, report = self.keyboard(self.rows)
+        self.assertEqual(status, 0)
+        self.assertIn("keyboard_order=complete", report)
+        self.assertIn("input_in_span_ns=3", report)
+
+    def test_missing_duplicate_reordered_or_wrong_record_fails(self):
+        for bad in (self.rows[:2], self.rows + self.rows[-1:], self.rows[::-1],
+                    self.rows[:2]+[dict(seq=3, kind="key_down")],
+                    self.rows[:2]+[dict(seq=4, kind="key_up")],
+                    self.rows[:2]+[dict(seq=3, kind="button_up")]):
+            with self.subTest(rows=bad):
+                self.assertNotEqual(self.keyboard(bad)[0], 0)
+        self.assertNotEqual(self.keyboard(self.rows, n=4)[0], 0)
+
+    def test_missing_grant_or_mismatched_lease_fails(self):
+        self.a.write_text("3 - input_in 1\n6 - input_in 2\n")
+        self.assertNotEqual(self.keyboard(self.rows)[0], 0)
+        self.a.write_text("1 0b granted 1\n3 - input_in 1\n6 - input_in 2\n")
+        self.assertNotEqual(self.keyboard(self.rows)[0], 0)
+
+    def test_live_counter_ignores_partial_lines_and_resets_on_truncation(self):
+        p = self.path / "growing.lat"
+        counter = _lat.EventCounter(p, "dispatched")
+        self.assertEqual(counter.read(), 0)
+        p.write_bytes(b"1 ab dispatched 1\n2 ab dispat")
+        self.assertEqual(counter.read(), 1)
+        self.assertEqual(counter.read(), 1)
+        with p.open("ab") as f:
+            f.write(b"ched 2\nv2 2 3 ab dispatch 2 0 0 0\n3 ab ended 4\n5 ab dispatched x\n")
+        self.assertEqual(counter.read(), 2)
+        p.write_bytes(b"42 ab dispatched 1\n")
+        self.assertEqual(counter.read(), 1)
+        p.unlink()
+        self.assertEqual(counter.read(), 0)
+
+    def test_verify_transfer_requires_a_published_identical_file(self):
+        source = self.path / "big.bin"
+        source.write_bytes(b"abc")
+        folder = self.path / "cache" / "clip-files" / "id"
+        staged = folder / ".tetituts-s2-id"
+        staged.mkdir(parents=True)
+        copy = staged / source.name
+        copy.write_bytes(b"abc")
+        def verified():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return _lat.cmd_verify_copy(source, self.path / "cache", self.path / "received") == 0
+        self.assertFalse(verified())
+        published = copy.rename(folder / source.name)
+        self.assertTrue(verified())
+        published.write_bytes(b"abd")
+        self.assertFalse(verified())
+        published.write_bytes(b"ab")
+        self.assertFalse(verified())

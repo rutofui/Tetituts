@@ -12,6 +12,16 @@
   flex-wrap: wrap;
 }
 .layout-head h2 { margin: 0; }
+.layout-history, .layout-check-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.layout-history button { padding: 5px 10px; }
+.layout-history [aria-disabled="true"] { opacity: .55; }
+.layout-check-error { gap: 8px 14px; }
+.layout-check-error p { margin: 0; color: var(--danger); }
 .layout-hint { margin: 0; color: var(--muted); font-size: var(--caption); }
 .layout-map {
   position: relative;

@@ -78,13 +78,16 @@ impl Engine {
         }
         let now = self.now();
         let e = self.entry_mut(peer);
-        e.dial.inflight = false;
         e.dial.forced = false;
         if e.dial.hold {
             self.core.net.reject_incoming(conn, ByeReason::Shutdown);
             return;
         }
         if let Message::Bye { why } = first {
+            if e.live.is_some() {
+                // This was the discarded dial, not the live connection.
+                return;
+            }
             let note = match why {
                 ByeReason::VersionMismatch => {
                     self.notice(
@@ -115,12 +118,20 @@ impl Engine {
         let Some(e) = self.core.peers.get_mut(&peer) else {
             return;
         };
-        e.dial.inflight = false;
         e.dial.forced = false;
         if e.dial.hold || e.live.is_some() {
             // `PeerView.connecting` ikut berubah walau tidak ada galat baru.
             self.dirty();
             return;
+        }
+        // Avoid filling the local log when a peer stays offline for hours.
+        if e.dial.backoff.failures() == 0 {
+            if let Some((_, error)) = errors.last() {
+                self.core.cfg.diagnostics.record(Diagnostic::Connection {
+                    peer,
+                    event: ConnectionEvent::DialFailed(error.kind),
+                });
+            }
         }
         self.core.net.note_dial_failed(peer, &errors);
         if errors.iter().any(|(_, e)| e.unknown_ca) {
@@ -144,7 +155,10 @@ impl Engine {
                 .unwrap_or_else(|| "no reachable addresses".to_string());
             self.entry_mut(peer).last_error = Some(text);
         }
-        self.entry_mut(peer).dial.backoff.on_failure(now);
+        self.entry_mut(peer)
+            .dial
+            .backoff
+            .after_dial_failure(now, &errors);
         self.dirty();
     }
 
@@ -174,17 +188,21 @@ impl Engine {
         preread: Option<Message>,
     ) {
         let now = self.now();
-        self.core.net.note_connected(
-            peer,
-            dialed.as_ref(),
-            if dialed.is_none() { remote } else { None },
-        );
-        let class = self.core.net.route_class(peer).unwrap_or(RouteClass::Fast);
+        self.core.net.note_connected(peer, dialed.as_ref(), remote);
+        let route = self.core.net.socket_route(peer, remote);
+        let class = route.map_or(RouteClass::Fast, |r| r.class);
         // Generasi `ControlBinding` berasal dari penghitung global monoton di
         // `into_nonblocking`, jadi tiap sesi baru per peer otomatis lebih tinggi (K30-06).
         let spawned = conn.into_nonblocking().and_then(|nb| {
             let gen = nb.binding.generation();
-            Mux::spawn(nb, MuxConfig::for_route(class)).map(|(mux, inbound)| (gen, mux, inbound))
+            let mut config = MuxConfig::for_route(class);
+            if route.is_some_and(|r| r.kind == RouteKind::Ble) {
+                // A sealed TLS record cannot be preempted. Leave room for
+                // Part framing and TLS within two typical GATT payloads
+                // (244 B each), or about 40 writes at the minimum MTU.
+                config.part_bytes = 384;
+            }
+            Mux::spawn(nb, config).map(|(mux, inbound)| (gen, mux, inbound))
         });
         let (gen, mux, inbound) = match spawned {
             Ok(t) => t,
@@ -219,11 +237,7 @@ impl Engine {
                 return;
             }
         };
-        let lease_class = lease_class(
-            self.core.net.active_route(peer).map(|r| r.kind),
-            class,
-            remote,
-        );
+        let lease_class = lease_class(route.map(|r| r.kind), class, remote);
         self.core.cfg.diagnostics.record(Diagnostic::Session {
             peer,
             up: true,
@@ -283,7 +297,13 @@ impl Engine {
             up: false,
             class: live.lease_class,
         });
-        self.core.drags.revoke(peer);
+        if let CloseWhy::Transport(kind) = why {
+            self.core.cfg.diagnostics.record(Diagnostic::Connection {
+                peer,
+                event: ConnectionEvent::TransportLost(kind),
+            });
+        }
+        self.core.revoke_drags(peer);
         if let Some(b) = bye {
             let _ = live.mux.send_msg(Message::Bye { why: b });
         }
@@ -322,6 +342,13 @@ impl Engine {
             CloseWhy::Local | CloseWhy::PeerBye(ByeReason::Shutdown | ByeReason::Duplicate)
         );
         let failed = live.dialed.as_ref().filter(|_| !graceful);
+        let lan_timeout = live.exposed
+            && matches!(why, CloseWhy::Transport(io::ErrorKind::TimedOut))
+            && self
+                .core
+                .net
+                .socket_route(peer, live.remote)
+                .is_some_and(|r| r.kind == RouteKind::Lan);
         self.core.net.note_disconnected(peer, failed);
         if matches!(
             why,
@@ -335,13 +362,7 @@ impl Engine {
         let lived = now.saturating_duration_since(live.started);
         if let Some(e) = self.core.peers.get_mut(&peer) {
             e.last_error = close_error(&why);
-            // Sambung ulang segera bila sesi sempat stabil; selain itu backoff
-            // (cegah putaran sambung-putus dengan lawan yang menolak terus).
-            if lived >= Duration::from_secs(10) {
-                e.dial.backoff.reset();
-            } else {
-                e.dial.backoff.on_failure(now);
-            }
+            e.dial.backoff.after_session(now, lived, lan_timeout);
             e.roster_sent = None;
         }
         self.refresh_target_roster();
@@ -390,6 +411,9 @@ impl Engine {
                 return;
             }
             live.exposed = true;
+            // An older outbound search must not open a second connection
+            // on its next address after this session is already in use.
+            e.dial.stop_retries();
             // Monitor berubah antara `Hello` terkirim dan sesi terbuka: `handle_os`
             // melewatkan sesi ini, jadi susulkan daftar terbaru sekarang.
             if live.sent_monitors != self.core.local_monitors {
@@ -418,11 +442,17 @@ impl Engine {
         }
         // Entri BARU: bawaan `swap_ctrl_cmd` baru bisa dihitung sekarang (OS lawan
         // ada di `Hello`). Entri lama dan pilihan pengguna tidak pernah disentuh.
-        if self.core.swap_default.remove(&peer) && swap_default(self.core.os, peer_os) {
-            let _ = self
-                .core
-                .trust
-                .update(&peer, |p| p.options.swap_ctrl_cmd = true);
+        if self
+            .core
+            .trust
+            .get(&peer)
+            .is_some_and(|t| t.awaiting_peer_os)
+        {
+            let swap = swap_default(self.core.os, peer_os);
+            let _ = self.core.trust.update(&peer, |p| {
+                p.options.swap_ctrl_cmd = swap;
+                p.awaiting_peer_os = false;
+            });
             changed = true;
         }
         if changed && self.commit_peers(None, None).is_err() {
@@ -439,6 +469,7 @@ impl Engine {
                 mux: mux.clone(),
                 class,
                 timing,
+                input_ready: h.caps.contains(Caps::CONTROL_TARGET),
                 pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
                 swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
                 broadcast_approved: h.perms.broadcast && h.perms.control,
@@ -472,6 +503,36 @@ impl Engine {
     fn on_peer_msg(&mut self, peer: DeviceId, msg: Message) {
         match msg {
             Message::FolderDrag { offer, event } => self.receive_gesture(peer, offer, event),
+            Message::AvailabilityChanged { caps } => {
+                let Some(e) = self.core.peers.get_mut(&peer) else {
+                    return;
+                };
+                let (Some(h), Some(live)) = (&mut e.last_hello, &e.live) else {
+                    return;
+                };
+                let Some(next) = h.caps.with_availability(live.sent_caps, caps) else {
+                    return;
+                };
+                let changed = h.caps ^ next;
+                if changed.is_empty() {
+                    return;
+                }
+                h.caps = next;
+                if changed.contains(Caps::CONTROL_TARGET) {
+                    e.roster_sent = None;
+                }
+                if changed.intersects(
+                    Caps::CONTROL_TARGET | Caps::POINTER_ABSOLUTE | Caps::BROADCAST_TARGET,
+                ) {
+                    self.push_peer_params(peer);
+                }
+                if changed.contains(Caps::LAYOUT_SYNC) && next.contains(Caps::LAYOUT_SYNC) {
+                    self.send_layout_sync_to(peer);
+                }
+                self.call_hooks(|hooks, cx| hooks.on_message(cx, peer, &msg));
+                self.core.peers_dirty = true;
+                self.dirty();
+            }
             Message::PeerMetadata {
                 ref name,
                 ref receive_label,
@@ -500,7 +561,10 @@ impl Engine {
                     .get_mut(&peer)
                     .and_then(|e| e.last_hello.as_mut())
                 {
-                    h.monitors = monitors;
+                    if h.monitors != monitors {
+                        h.monitors = monitors;
+                        self.core.cancel_previews(Some(peer));
+                    }
                 }
                 self.push_peer_params(peer);
                 // A sync-capable peer normally sends its own reflow. Recall
@@ -526,7 +590,12 @@ impl Engine {
                     .and_then(|e| e.last_hello.as_mut())
                 {
                     let control_changed = h.perms.control != perms.control;
+                    let files_changed = h.perms.files_send != perms.files_send
+                        || h.perms.files_receive != perms.files_receive;
                     h.perms = perms;
+                    if files_changed {
+                        self.core.revoke_drags(peer);
+                    }
                     if control_changed {
                         self.entry_mut(peer).roster_sent = None;
                     }
@@ -624,6 +693,7 @@ impl Engine {
                             "Could not save the layout and display profiles.",
                         );
                     }
+                    self.core.cancel_previews(None);
                     self.core.layout = merged;
                     if new_rank == in_rank {
                         if let Some(live) =
@@ -703,11 +773,7 @@ impl Engine {
             .core
             .peers
             .values()
-            .filter(|e| {
-                self.dial_candidate(e)
-                    && (e.dial.forced
-                        || (e.dial.backoff.due(now) && self.lan_ready_at(e.id, now) <= now))
-            })
+            .filter(|e| self.next_dial_at(e, now).is_some_and(|at| at <= now))
             .map(|e| e.id)
             .collect();
         for id in due {
@@ -715,16 +781,20 @@ impl Engine {
                 continue;
             }
             if let Some(e) = self.core.peers.get_mut(&id) {
+                if e.dial.forced || e.dial.backoff.failures() == 0 {
+                    self.core.cfg.diagnostics.record(Diagnostic::Connection {
+                        peer: id,
+                        event: ConnectionEvent::Dialing,
+                    });
+                }
                 e.dial.forced = false;
             }
-            if self.core.net.dial_control(id) {
-                if let Some(e) = self.core.peers.get_mut(&id) {
-                    e.dial.inflight = true;
+            if let Some(e) = self.core.peers.get_mut(&id) {
+                e.dial.inflight = self.core.net.dial_control(id);
+                if e.dial.inflight.is_none() {
+                    e.dial.backoff.on_failure(now);
+                    self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah
                 }
-            } else if let Some(e) = self.core.peers.get_mut(&id) {
-                e.dial.inflight = false;
-                e.dial.backoff.on_failure(now);
-                self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah
             }
         }
     }

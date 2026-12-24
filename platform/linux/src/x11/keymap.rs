@@ -59,7 +59,23 @@ pub fn key_name(key: u16) -> Option<&'static [u8; 4]> {
             ],
         ),
         0x64 => b"LSGT",
+        0x65 => b"COMP",
         0x67 => b"KPEQ",
+        0x68..=0x73 => indexed(
+            0x68,
+            &[
+                b"FK13", b"FK14", b"FK15", b"FK16", b"FK17", b"FK18", b"FK19", b"FK20", b"FK21",
+                b"FK22", b"FK23", b"FK24",
+            ],
+        ),
+        // XKB evdev physical names. The active layout interprets the
+        // character or input mode on the receiving computer.
+        0x85 => b"I129",
+        0x87..=0x8c => indexed(
+            0x87,
+            &[b"AB11", b"HKTG", b"AE13", b"HENK", b"MUHE", b"JPCM"],
+        ),
+        0x90..=0x93 => indexed(0x90, &[b"HNGL", b"HJCV", b"KATA", b"HIRA"]),
         0xe0..=0xe7 => indexed(
             0xe0,
             &[
@@ -76,6 +92,8 @@ pub fn logical_button(button: u16) -> Option<u8> {
         1 => Some(1),
         2 => Some(3),
         3 => Some(2),
+        4 => Some(8),
+        5 => Some(9),
         _ => None,
     }
 }
@@ -101,12 +119,14 @@ pub fn usage_by_keycode(
 }
 
 /// Kebalikan [`logical_button`]: tombol X11 (1 kiri, 2 tengah, 3 kanan) -> nomor tombol K-1
-/// (1 kiri, 2 kanan, 3 tengah). Tombol 4..7 (scroll) dan 8+ (tambahan) tidak dipetakan.
+/// (1 kiri, 2 kanan, 3 tengah, 4 dan 5 samping). X11 memakai 4..7 untuk gulir.
 pub fn button_from_logical(button: u8) -> Option<u16> {
     match button {
         1 => Some(1),
         2 => Some(3),
         3 => Some(2),
+        8 => Some(4),
+        9 => Some(5),
         _ => None,
     }
 }
@@ -127,7 +147,7 @@ mod tests {
 
     #[test]
     fn unmapped_usages() {
-        for u in [0x00, 0x03, 0x32, 0x65, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
+        for u in [0x00, 0x03, 0x32, 0x66, 0x74, 0x8d, 0xdf, 0xe8, 0xffff] {
             assert_eq!(key_name(u), None, "{u:#x}");
         }
     }
@@ -140,7 +160,10 @@ mod tests {
                 assert!(seen.insert(*n), "nama ganda untuk {u:#x}");
             }
         }
-        assert_eq!(seen.len(), 26 + 10 + 10 + 7 + 12 + 13 + 6 + 11 + 1 + 1 + 8);
+        assert_eq!(
+            seen.len(),
+            26 + 10 + 10 + 7 + 12 + 13 + 6 + 11 + 3 + 12 + 1 + 6 + 4 + 8
+        );
     }
 
     #[test]
@@ -155,7 +178,9 @@ mod tests {
         assert_eq!(logical_button(2), Some(3));
         assert_eq!(logical_button(3), Some(2));
         assert_eq!(logical_button(0), None);
-        assert_eq!(logical_button(4), None);
+        assert_eq!(logical_button(4), Some(8));
+        assert_eq!(logical_button(5), Some(9));
+        assert_eq!(logical_button(6), None);
     }
 
     #[test]
@@ -185,10 +210,10 @@ mod tests {
 
     #[test]
     fn buttons_reverse_is_inverse_of_logical() {
-        for k in 1u16..=3 {
+        for k in 1u16..=5 {
             assert_eq!(button_from_logical(logical_button(k).unwrap()), Some(k));
         }
-        for x in [0u8, 4, 5, 6, 7, 8, 9] {
+        for x in [0u8, 4, 5, 6, 7, 10, 11] {
             assert_eq!(button_from_logical(x), None);
         }
     }

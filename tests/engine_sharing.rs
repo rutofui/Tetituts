@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tetituts::broadcast::Mode;
 use tetituts::engine::api::{
-    ClipboardStatus, EngineCommand as Cmd, EngineEvent, EntryAction, EntryOutcomeView, EntryResult,
-    FocusMode, FocusTarget, FocusView, HookCtx, LayoutDoc, Reply, SettingEdit, Settings,
-    SettingsPatch, TransferDirection, TransferState, TransferView,
+    AppState, ClipboardStatus, EngineCommand as Cmd, EngineEvent, EntryAction, EntryOutcomeView,
+    EntryResult, FocusMode, FocusTarget, FocusView, HookCtx, LayoutDoc, Reply, SettingEdit,
+    Settings, SettingsPatch, TransferDirection, TransferState, TransferView,
 };
 use tetituts::identity::Identity;
 use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
@@ -289,7 +289,10 @@ fn assert_clean(p: &TestPeer) {
 fn is_final(s: &TransferState) -> bool {
     matches!(
         s,
-        TransferState::Done { .. } | TransferState::Failed { .. } | TransferState::Cancelled
+        TransferState::Done { .. }
+            | TransferState::Failed { .. }
+            | TransferState::Cancelled
+            | TransferState::Declined
     )
 }
 
@@ -570,8 +573,9 @@ fn explicit_send_of_a_copy_made_while_paused_reaches_only_the_chosen_peer() {
     r.broadcast_b_and_c();
     // Salinan selama jeda tidak disebar otomatis; hanya Kirim eksplisit yang membawanya.
     r.a.call_ok(Cmd::ClipboardPause(true));
+    let peeks = r.a.clipboard.peek_count();
     r.a.clipboard.external_set_text("khusus C");
-    settle(&r.a);
+    assert!(never(QUIET, || r.a.clipboard.peek_count() != peeks));
     r.a.call_ok(Cmd::ClipboardPause(false));
     r.a.call_ok(Cmd::ClipboardSend { peer: r.c.id });
     wait_clip(&r.c, text("khusus C"));
@@ -790,7 +794,7 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
     source.os = Some(from);
     target.os = Some(to);
     source.folder_drag = Some(ta);
-    target.folder_drag = Some(tb);
+    target.folder_drag = Some(tb.clone());
     let a = TestPeer::start(source);
     let b = TestPeer::start(target);
     pair_with(
@@ -854,8 +858,27 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
             ..Default::default()
         },
     });
+    // A full native preview queue is a rejection. It must leave the next
+    // gesture usable without a timeout, even if the user is still dragging.
+    let queued = tetituts::engine::api::DragNotice {
+        peer: a.id,
+        session: 0,
+        offer: [0; 16],
+        event: G::Cancel,
+    };
+    while tb.try_send(queued.clone()).is_ok() {}
+    send([4; 16], enter.clone());
+    assert_eq!(
+        ra.recv_timeout(wait)
+            .expect("busy receiver must reply")
+            .event,
+        G::Rejected
+    );
+    assert!(rb.try_iter().all(|n| n == queued));
     send([6; 16], enter.clone());
     let n = rb.recv_timeout(wait).unwrap();
+    assert!(a.call(Cmd::AcquireLifecycle).is_err());
+    assert!(b.call(Cmd::AcquireLifecycle).is_err());
     assert!(b
         .call(Cmd::AnswerGesture {
             notice: Box::new(n),
@@ -974,6 +997,8 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
         peer: a.id,
         files: Default::default(),
     });
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Rejected);
+    assert_eq!(rb.recv_timeout(wait).unwrap().event, G::Cancel);
     assert!(b
         .call(Cmd::AnswerGesture {
             notice: Box::new(revoked),
@@ -988,6 +1013,29 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
             ..Default::default()
         },
     });
+    // A file may disappear after the other computer picks a folder. Failed
+    // scans must free that placement before the next gesture, even if the
+    // user retries more times than the receiver's pending-folder limit.
+    if from == to {
+        for _ in 0..17 {
+            let missing = edge.new_gesture().unwrap();
+            let release = begin(missing);
+            b.call_ok(Cmd::AnswerGesture {
+                notice: Box::new(release),
+                folder: Some(dest.clone()),
+            });
+            assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Placed);
+            a.call_ok(Cmd::SendDroppedFiles {
+                edge: edge.clone(),
+                offer: missing,
+                paths: vec![scratch.path().join("moved.bin")],
+            });
+            wait_transfer(&a, missing, "source unavailable", |v| {
+                matches!(v.state, TransferState::Failed { .. })
+            });
+        }
+    }
+
     let accepted = edge.new_gesture().unwrap();
     let n = begin(accepted);
     // A duplicate cancellation belongs only to its original gesture.
@@ -1000,13 +1048,33 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
     });
     assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Placed);
     a.call_ok(Cmd::SendDroppedFiles {
-        edge,
+        edge: edge.clone(),
         offer: accepted,
         paths: vec![src.clone()],
     });
     wait_done(&a, accepted);
     assert_same_file(&src, &second.join("dragged.bin"));
     assert!(!recv_dir(&b).join("dragged.bin").exists());
+
+    // A release waiting for the file manager cannot land on a display
+    // that replaced the one the user saw.
+    let pending = begin(edge.new_gesture().unwrap());
+    b.monitors.set(vec![tetituts::testkit::misc::monitor(
+        "another-screen",
+        0,
+        0,
+        1280,
+        720,
+        true,
+    )]);
+    assert_eq!(rb.recv_timeout(wait).unwrap().event, G::Cancel);
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Rejected);
+    assert!(b
+        .call(Cmd::AnswerGesture {
+            notice: Box::new(pending),
+            folder: Some(dest)
+        })
+        .is_err());
 }
 
 #[test]
@@ -1181,6 +1249,13 @@ fn edge_send_is_bound_to_one_direct_peer_and_requires_current_consent() {
     r.a.call_ok(cmd.clone());
     let first = wait_incoming(&r.b, &[], "edge offer", offered);
     answer(&r.b, first.offer, false);
+    for device in [&r.a, &r.b] {
+        let result = wait_transfer(device, first.offer, "edge offer declined", |t| {
+            is_final(&t.state)
+        });
+        assert_eq!(result.state, TransferState::Declined);
+        assert!(result.review.is_none() && result.answer_in_ms.is_none());
+    }
     r.b.call_ok(Cmd::SetFileOptions {
         peer: r.a.id,
         files: FileOptions {
@@ -1235,7 +1310,73 @@ fn accepting_direct_files_from_the_hub_does_not_approve_relayed_files() {
     let incoming = wait_incoming(&r.c, &[], "relay needs approval", offered);
     assert_eq!(incoming.origin.as_ref().unwrap().device, r.b.id);
     answer(&r.c, incoming.offer, false);
+    for device in [&r.a, &r.b, &r.c] {
+        let result = wait_transfer(device, incoming.offer, "relayed offer declined", |t| {
+            is_final(&t.state)
+        });
+        assert_eq!(result.state, TransferState::Declined);
+    }
     assert!(!recv_dir(&r.c).join("forwarded.bin").exists());
+}
+
+#[test]
+fn crossed_dials_transfer_in_both_directions_on_the_surviving_route() {
+    let a = TestPeer::start(PeerOpts::new("A").sharing());
+    let b = TestPeer::start(PeerOpts::new("B").sharing());
+    let relay_a = TcpRelay::in_front_of(&a);
+    let relay_b = TcpRelay::in_front_of(&b);
+    for (host, guest, relay) in [(&a, &b, &relay_a), (&b, &a, &relay_b)] {
+        pair_with(
+            host,
+            guest,
+            PairOpts {
+                via: Some(relay.endpoint()),
+                host_perms: all_perms(),
+                guest_perms: all_perms(),
+                make_controller: true,
+            },
+        );
+        update_settings(host, |s| s.auto_accept_files = true);
+    }
+    let (count_a, count_b) = hold_crossed_dials(&a, &b, &relay_a, &relay_b);
+    let (winner, loser, winning_count, losing_count) = if a.id < b.id {
+        (&relay_b, &relay_a, count_b, count_a)
+    } else {
+        (&relay_a, &relay_b, count_a, count_b)
+    };
+    loser.thaw(Dir::ToTarget);
+    wait_session(&a, &b);
+    let previous_a = a.peer_view(b.id).unwrap().session.unwrap();
+    let previous_b = b.peer_view(a.id).unwrap().session.unwrap();
+    winner.thaw(Dir::ToTarget);
+    assert!(poll_until(WAIT, || winner.open_connections() == 1
+        && loser.open_connections() == 0));
+    // The losing socket can close before both engines validate the new Hello.
+    // An online snapshot for the old session cannot authorize these transfers.
+    for (local, peer, previous) in [(&a, b.id, previous_a), (&b, a.id, previous_b)] {
+        local.expect_state("surviving session ready for files", |s| {
+            s.peers.iter().any(|p| {
+                p.id == peer && p.online && p.session.as_ref().is_some_and(|id| id != &previous)
+            })
+        });
+    }
+
+    let scratch = TempDir::new("crossed-dials");
+    let first = write_file(scratch.path(), "from-a.bin", 300_000, 17);
+    let second = write_file(scratch.path(), "from-b.bin", 310_000, 23);
+    let from_a = send(&a, b.id, std::slice::from_ref(&first));
+    let from_b = send(&b, a.id, std::slice::from_ref(&second));
+    for p in [&a, &b] {
+        assert!(!wait_done(p, from_a).relay);
+        assert!(!wait_done(p, from_b).relay);
+        assert_clean(p);
+    }
+    assert_same_file(&first, &recv_dir(&b).join("from-a.bin"));
+    assert_same_file(&second, &recv_dir(&a).join("from-b.bin"));
+    // A single control connection plus two data channels, all opened by
+    // the smaller device ID. The other direction never redials.
+    assert_eq!(winner.accepted(), winning_count + 3);
+    assert_eq!(loser.accepted(), losing_count + 1);
 }
 
 #[test]
@@ -1253,15 +1394,19 @@ fn file_hub_to_target_is_byte_exact() {
     answer(&r.b, inc.offer, true);
     let got = wait_done(&r.b, inc.offer);
     assert_eq!(got.answer_in_ms, None, "sudah dijawab");
+    assert_eq!(got.counterparty, Some(r.a.id));
     let saved = got
         .saved_dir
         .clone()
         .expect("folder terbit aktual dilaporkan");
     assert!(saved.join("a.bin").is_file(), "{saved:?}");
-    // Linux tidak menyediakan "Tampilkan berkas" (xdg-open hanya menerima nama jalur).
     assert_eq!(
         got.can_reveal,
-        cfg!(any(target_os = "macos", target_os = "windows"))
+        cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))
     );
     let json = serde_json::to_value(&got).unwrap();
     assert!(json.get("saved_dir").is_none(), "jalur tidak dikirim ke UI");
@@ -1274,6 +1419,7 @@ fn file_hub_to_target_is_byte_exact() {
     let sent = wait_done(&r.a, offer);
     assert_eq!(sent.direction, TransferDirection::Send);
     assert_eq!(sent.peer, r.b.id);
+    assert_eq!(sent.counterparty, Some(r.b.id));
     assert_eq!(sent.saved_dir, None, "pengirim tidak punya folder terbit");
     assert!(!sent.can_reveal);
     assert_eq!(sent.answer_in_ms, None);
@@ -1324,6 +1470,48 @@ fn reviewed_file_routes_cannot_silently_change_in_either_direction() {
 }
 
 #[test]
+fn a_folder_spanning_multiple_checkpoints_arrives_directly_and_through_a_hub() {
+    use tetituts::proto::Caps;
+
+    let r = Rig::new();
+    r.auto_accept_all();
+    for (local, remote) in [(&r.a, &r.b), (&r.b, &r.a), (&r.a, &r.c), (&r.c, &r.a)] {
+        assert!(local.state().peers.iter().any(|p| {
+            p.id == remote.id
+                && p.online
+                && p.caps
+                    .contains(Caps::TRANSFER_CHECKPOINTS | Caps::TRANSFER_PREPARATION)
+        }));
+    }
+    let dir = r.scratch.path().join("photos");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("album")).unwrap();
+    fs::write(dir.join("empty"), []).unwrap();
+    for i in 0..129 {
+        write_file(&dir, &format!("photo-{i:03}"), 1 + i as usize, i);
+    }
+    let at_b = recv_dir(&r.b).join("photos");
+    for (from, to, source) in [(&r.a, &r.b, &dir), (&r.b, &r.c, &at_b)] {
+        let offer = send(from, to.id, std::slice::from_ref(source));
+        let incoming = wait_incoming(to, &[], "folder offer", |_| true);
+        let received = wait_done(to, incoming.offer);
+        let sent = wait_done(from, offer);
+        assert_eq!(received.counterparty, Some(from.id));
+        assert_eq!(sent.counterparty, Some(to.id));
+        let saved = recv_dir(to).join("photos");
+        assert_eq!(names(&saved), names(&dir));
+        assert!(saved.join("album").is_dir());
+        for name in names(&dir).into_iter().filter(|n| n != "album") {
+            assert_same_file(&dir.join(&name), &saved.join(&name));
+        }
+    }
+    assert!(names(&recv_dir(&r.a)).is_empty());
+    for peer in [&r.a, &r.b, &r.c] {
+        assert_clean(peer);
+    }
+}
+
+#[test]
 fn file_target_to_target_is_relayed_by_the_hub() {
     let r = Rig::new();
     r.auto_accept_all();
@@ -1342,13 +1530,17 @@ fn file_target_to_target_is_relayed_by_the_hub() {
         "C melihat asal = B"
     );
     assert_eq!(at_c.peer, r.a.id, "peer koneksi C adalah hub");
+    assert_eq!(at_c.counterparty, Some(r.b.id));
     wait_done(&r.c, at_c.offer);
-    wait_done(&r.b, offer);
+    let sent = wait_done(&r.b, offer);
+    assert_eq!(sent.peer, r.a.id);
+    assert_eq!(sent.counterparty, Some(r.c.id));
     let relayed = r.a.expect_sharing("hub menandai relay", |v| {
         v.transfers.iter().any(|t| t.relay && is_done(&t.state))
     });
     let rel = relayed.transfers.iter().find(|t| t.relay).unwrap();
     assert_eq!(rel.origin.as_ref().map(|o| o.device), Some(r.b.id));
+    assert_eq!(rel.counterparty, Some(r.c.id));
     assert_same_file(&src, &recv_dir(&r.c).join("relay.bin"));
     assert_eq!(
         names(&recv_dir(&r.a)),
@@ -1394,6 +1586,23 @@ fn two_simultaneous_offers_to_one_peer_with_data_connections_arriving_reversed()
 }
 
 #[test]
+fn a_receiving_dialer_recovers_from_one_refused_socket_without_a_second_approval() {
+    let r = Rig::new();
+    let src = write_file(r.scratch.path(), "retry.bin", 300_000, 44);
+    let offer = send(&r.b, r.a.id, std::slice::from_ref(&src));
+    let incoming = wait_incoming(&r.a, &[], "incoming file", offered);
+    let session = r.a.peer_view(r.b.id).unwrap().session;
+    r.rb.refuse_next();
+    answer(&r.a, incoming.offer, true);
+    wait_done(&r.a, incoming.offer);
+    wait_done(&r.b, offer);
+    assert_eq!(r.a.peer_view(r.b.id).unwrap().session, session);
+    assert_same_file(&src, &recv_dir(&r.a).join("retry.bin"));
+    assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+#[test]
 fn data_connection_arriving_before_transfer_answer_is_parked_then_used() {
     // B mengirim ke hub: hub (penerima, pendial) menjawab lalu men-dial; jawaban ke B
     // ditahan di penerus sehingga koneksi data tiba di B SEBELUM jawaban diproses.
@@ -1419,6 +1628,58 @@ fn data_connection_arriving_before_transfer_answer_is_parked_then_used() {
     wait_done(&r.a, inc.offer);
     assert_same_file(&src, &recv_dir(&r.a).join("balapan.bin"));
     assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+#[test]
+fn live_availability_clipboard_access_change_keeps_an_active_transfer_and_does_not_replay() {
+    use tetituts::{ports::ClipCaps, proto::Caps};
+    let r = Rig::new();
+    r.auto_accept_all();
+    let session = r.a.peer_view(r.b.id).unwrap().session.unwrap();
+    let available = |on| {
+        r.a.expect_state("live clipboard availability", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == r.b.id && p.online && p.caps.contains(Caps::CLIP_TEXT) == on)
+        });
+        assert_eq!(
+            r.a.peer_view(r.b.id).unwrap().session.as_deref(),
+            Some(session.as_str())
+        );
+    };
+    r.a.clipboard.external_set_text("before access change");
+    wait_clip(&r.b, text("before access change"));
+    let src = write_file(r.scratch.path(), "held.bin", 6 * MIB, 17);
+    r.rb.throttle(Some(MIB as u64));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_transfer(&r.b, offer, "file in transit", running_with_progress);
+    r.b.clipboard.set_caps(ClipCaps::default());
+    available(false);
+    r.a.clipboard.external_set_text("copied while unavailable");
+    wait_clip(&r.c, text("copied while unavailable"));
+    r.b.clipboard.set_caps(ClipCaps {
+        text: true,
+        files: true,
+    });
+    available(true);
+    assert!(never(QUIET, || r.b.clipboard.writes().len() != 1));
+    r.a.clipboard.external_set_text("after new consent");
+    wait_clip(&r.b, text("after new consent"));
+    assert_eq!(
+        r.b.clipboard.writes(),
+        [text("before access change"), text("after new consent")]
+    );
+    r.rb.throttle(None);
+    wait_done(&r.a, offer);
+    wait_done(&r.b, offer);
+    for p in [&r.a, &r.b] {
+        assert!(!p
+            .transfer_history(offer)
+            .iter()
+            .any(|t| t.state == TransferState::Suspended));
+    }
+    assert_same_file(&src, &recv_dir(&r.b).join("held.bin"));
     assert_clean(&r.b);
 }
 
@@ -1647,7 +1908,11 @@ fn conflict_after_first_entry_cancel_ends_both_sides_without_touching_the_old_fi
     );
     assert_eq!(
         vb.can_reveal,
-        cfg!(any(target_os = "macos", target_os = "windows"))
+        cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))
     );
     assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
     let va = wait_transfer(&r.a, offer, "A berakhir tanpa Done", |t| is_final(&t.state));
@@ -2510,13 +2775,41 @@ fn one_gib_transfer_hash_matches_source() {
         let mut f = fs::File::create(&src).expect("buat berkas 1 GiB");
         write_pseudo(&mut f, 1024 * MIB, 20);
     }
+    let started = Instant::now();
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
     let long = Duration::from_secs(900);
+    let mut first_progress = None;
+    let mut checked = 0;
     r.a.wait_sharing(
-        |v| v.transfer(offer).is_some_and(|t| is_done(&t.state)),
+        |v| {
+            v.transfer(offer).is_some_and(|t| {
+                if let Some(progress) = t.preparation {
+                    assert_eq!(t.done, 0);
+                    assert!(progress.checked >= checked);
+                    checked = progress.checked;
+                    if let Some(total) = progress.total {
+                        assert_eq!(total, 1 << 30);
+                        assert!(checked <= total);
+                    }
+                }
+                if t.done > 0 && first_progress.is_none() {
+                    first_progress = Some(started.elapsed());
+                }
+                assert!(
+                    !matches!(
+                        t.state,
+                        TransferState::Failed { .. } | TransferState::Cancelled
+                    ),
+                    "large transfer stopped: {:?}",
+                    t.state
+                );
+                is_done(&t.state)
+            })
+        },
         long,
     )
     .expect("1 GiB selesai di pengirim");
+    eprintln!("1 GiB loopback, first observed network progress {first_progress:?}, finished in {:?}, last preparation sample {checked} bytes", started.elapsed());
     let dst = recv_dir(&r.b).join("satu-gib.bin");
     assert_eq!(fs::metadata(&dst).unwrap().len(), 1024 * MIB as u64);
     assert_eq!(sha(&src), sha(&dst), "hash sumber != tujuan");
@@ -2713,14 +3006,16 @@ fn target_without_clip_write_for_hub_never_receives_text_on_focus_move() {
         "B menerima teks tanpa izin: {:?}",
         r.b.clipboard.writes()
     );
-    // Kontrol positif: izin dipulihkan, fokus pergi lalu kembali, teks tiba.
+    // A restored grant and another focus change must not replay a private copy.
     r.b.call_ok(Cmd::SetPerms {
         peer: r.a.id,
         perms: all_perms(),
     });
     r.focus(&r.c);
     r.focus(&r.b);
-    wait_clip(&r.b, text("terlarang untuk B"));
+    assert!(never(QUIET, || !r.b.clipboard.writes().is_empty()));
+    r.a.clipboard.external_set_text("baru untuk B");
+    wait_clip(&r.b, text("baru untuk B"));
 }
 
 /// Teks pengumuman B tidak boleh sampai ke hub selama `deny` aktif; setelah `allow` ia sampai.
@@ -2730,7 +3025,13 @@ fn announcement_blocked_until_restored(
     label: &str,
 ) {
     let r = Rig::new();
+    let permitted = |s: &AppState| {
+        s.peers
+            .iter()
+            .any(|p| p.id == r.a.id && p.my_perms.clip_read && p.their_perms.clip_write)
+    };
     deny(&r);
+    r.b.expect_state("sender sees the denial", |s| !permitted(s));
     r.b.clipboard.external_set_text("pengumuman B");
     settle(&r.b);
     assert!(
@@ -2740,6 +3041,8 @@ fn announcement_blocked_until_restored(
     );
     // Kontrol positif: izin dipulihkan, salinan baru dari B sampai ke hub.
     allow(&r);
+    r.b.expect_state("sender sees restored permissions", permitted);
+    assert!(never(QUIET, || !r.a.clipboard.writes().is_empty()));
     r.b.clipboard.external_set_text("pengumuman B kedua");
     settle(&r.b);
     wait_clip(&r.a, text("pengumuman B kedua"));
@@ -3049,4 +3352,159 @@ fn relay_uses_only_the_advertising_controller_session() {
     });
     assert!(b.call(request(route)).is_err());
     assert!(small.sharing_view().transfers.is_empty());
+}
+
+#[test]
+fn reviewed_files_require_the_visible_folder_and_session_on_both_routes() {
+    use tetituts::engine::api::FileReview;
+    let r = Rig::new();
+    let direct =
+        r.a.state()
+            .peers
+            .into_iter()
+            .find(|p| p.id == r.c.id)
+            .unwrap();
+    let relay =
+        r.b.state()
+            .roster
+            .into_iter()
+            .find(|p| p.id == r.c.id)
+            .unwrap();
+    let next = r.scratch.path().join("changed");
+    fs::create_dir(&next).unwrap();
+    update_settings(&r.c, |s| {
+        s.receive_dir = next.clone();
+        s.auto_accept_files = true;
+    });
+    r.c.expect_state("receiver ready", |s| {
+        s.settings.receive_dir == next && s.settings.auto_accept_files
+    });
+    r.a.expect_state("direct recipient changed folder", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == r.c.id && p.receive_label == "changed")
+    });
+    r.b.expect_state("controller advertised changed folder", |s| {
+        s.roster
+            .iter()
+            .any(|p| p.id == r.c.id && p.receive_label == "changed")
+    });
+    for (sender, via, session, label, file) in [
+        (
+            &r.a,
+            None,
+            direct.session.unwrap(),
+            direct.receive_label,
+            "direct.bin",
+        ),
+        (
+            &r.b,
+            relay.via.clone(),
+            relay.via.unwrap().session,
+            relay.receive_label,
+            "relay.bin",
+        ),
+    ] {
+        let src = write_file(r.scratch.path(), file, 2048, 21);
+        let submit = |session, receive_label| {
+            sender.call(Cmd::SendReviewedFiles {
+                peer: r.c.id,
+                paths: vec![src.clone()],
+                via: via.clone(),
+                review: FileReview {
+                    session,
+                    receive_label,
+                },
+            })
+        };
+        assert!(submit(session.clone(), label).is_err());
+        assert!(submit(format!("{session}0"), "changed".into()).is_err());
+        assert!(!next.join(file).exists());
+        let Reply::Offer { offer } = submit(session, "changed".into()).unwrap() else {
+            panic!("expected an offer after a fresh review");
+        };
+        wait_done(sender, offer);
+        assert_same_file(&src, &next.join(file));
+    }
+}
+
+#[test]
+fn lock_and_sleep_suspend_clipboard_without_changing_user_preferences_or_replaying_copies() {
+    use tetituts::ports::SessionEvent;
+    let r = Rig::new();
+    let a = &r.a;
+    a.clipboard.external_set_text("visible before lock");
+    wait_clip(&r.b, text("visible before lock"));
+    wait_clip(&r.c, text("visible before lock"));
+    a.session.emit(SessionEvent::Locked);
+    a.expect_state("desktop locked", |s| s.session_blocked);
+    let peeks = a.clipboard.peek_count();
+    a.clipboard.external_set_text("private while locked");
+    r.b.clipboard
+        .external_set_text("other computer while locked");
+    settle(&r.b);
+    assert!(never(QUIET, || a.clipboard.peek_count() != peeks));
+    assert_eq!(a.clipboard.content(), text("private while locked"));
+    assert_eq!(r.c.clipboard.content(), text("visible before lock"));
+    assert!(a.call(Cmd::ClipboardSend { peer: r.c.id }).is_err());
+    assert!(a.call(Cmd::ClipboardPause(false)).is_err());
+    update_settings(a, |s| s.name = "Renamed while locked".into());
+    let state = a.expect_state("temporary pause despite unrelated edit", |s| {
+        s.settings.name == "Renamed while locked" && s.clipboard.paused
+    });
+    assert!(!state.settings.clipboard_paused);
+    assert!(!a.store.persisted().settings.unwrap().clipboard_paused);
+    a.session.emit(SessionEvent::WillSleep);
+    a.session.emit(SessionEvent::DidWake);
+    assert!(never(QUIET, || !a.state().clipboard.paused
+        || a.clipboard.peek_count() != peeks));
+    a.session.emit(SessionEvent::Unlocked);
+    a.expect_state("unlocked", |s| !s.session_blocked && !s.clipboard.paused);
+    settle(a);
+    assert!(never(QUIET, || r.c.clipboard.content()
+        != text("visible before lock")));
+    a.clipboard.external_set_text("copied after unlock");
+    wait_clip(&r.c, text("copied after unlock"));
+
+    a.call_ok(Cmd::ClipboardPause(true));
+    a.expect_state("user pause", |s| s.settings.clipboard_paused);
+    a.session.emit(SessionEvent::WillSleep);
+    a.expect_state("sleep", |s| s.session_blocked);
+    a.session.emit(SessionEvent::DidWake);
+    a.expect_state("user pause survives wake", |s| {
+        !s.session_blocked && s.clipboard.paused
+    });
+    a.clipboard.external_set_text("still paused");
+    assert!(never(QUIET, || r.c.clipboard.content()
+        != text("copied after unlock")));
+}
+
+#[test]
+fn manual_clipboard_send_requires_the_reviewed_session_and_an_active_clipboard() {
+    let r = Rig::new();
+    let a = &r.a;
+    let session = a
+        .state()
+        .peers
+        .iter()
+        .find(|p| p.id == r.c.id)
+        .unwrap()
+        .session
+        .as_ref()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let request = |session| Cmd::ClipboardSendOnSession {
+        peer: r.c.id,
+        session,
+    };
+    a.call_ok(Cmd::ClipboardPause(true));
+    a.clipboard.external_set_text("selected computer only");
+    assert!(a.call(request(session)).is_err());
+    a.call_ok(Cmd::ClipboardPause(false));
+    assert!(a.call(request(session.wrapping_add(1))).is_err());
+    assert!(never(QUIET, || !r.c.clipboard.writes().is_empty()));
+    a.call_ok(request(session));
+    wait_clip(&r.c, text("selected computer only"));
+    assert!(r.b.clipboard.writes().is_empty());
 }

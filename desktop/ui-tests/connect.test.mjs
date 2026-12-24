@@ -13,6 +13,21 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const sec = (m, name) => m.root.querySelector(`[data-section="${name}"]`);
 const txt = (el) => el?.textContent;
 const cmds = (m, cmd) => m.ipc.calls().filter((c) => c.cmd === cmd);
+// Successful identity claims need all four native steps in order.
+// A transport-only reply can still describe reachability.
+const pairedSteps = () => ["resolve", "tcp", "tls", "trust"].map(name =>
+  ({ name, status: "ok", detail: "", elapsed_ms: 1 }));
+
+function sendDiagnosis(m, event) {
+  const request_id = cmds(m, "diagnose").at(-1)?.args.request_id;
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { ...event, request_id });
+}
+function expectCheck(m, endpoint) {
+  const calls = cmds(m, "diagnose");
+  const request_id = calls[0]?.args.request_id;
+  assert.ok(Number.isSafeInteger(request_id) && request_id > 0);
+  assert.deepEqual(calls, [{ cmd: "diagnose", args: { endpoint, request_id } }]);
+}
 const completePair = m => m.ipc.emit(m.ipc.EVENTS.pairing, {
   type: "pairing_result", attempt: m.raw.events.reply_attempt.attempt, ok: true,
 });
@@ -133,7 +148,7 @@ test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan meng
   man.querySelector('[data-field="host"]').value = " Mac.Local ";
   man.querySelector('[data-action="check"]').click();
   await tick();
-  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "mac.local:24832" } }]);
+  expectCheck(m, "mac.local:24832");
   assert.equal(typeof cmds(m, "diagnose")[0].args.endpoint, "string");
   man.querySelector('[data-field="host"]').value = "fe80::1";
   man.querySelector('[data-action="pair"]').click();
@@ -161,6 +176,45 @@ test("manual: nama host 253 byte tetap utuh saat kedua perintah menambahkan port
 });
 
 // ---- galat invoke ----
+for (const source of ["manual", "lan", "tailscale", "ble"]) {
+  for (const result of ["rejected", "error"]) {
+    test("holding Enter cannot pair again after " + result + " on " + source, async t => {
+      const m = await mountVis({ pair_with() {
+        if (result === "error") throw new Error("Command failed");
+        return { attempt: 9 };
+      } });
+      t.after(() => m.panel.unmount());
+      const state = structuredClone(m.s);
+      state.candidates.push(
+        { name: "Lab", addresses: ["100.64.0.9:24832"], source: "tailscale", paired_hint: false, ble_id: null },
+        { name: "Lab", addresses: [], source: "ble", paired_hint: false, ble_id: "AA:BB:CC:DD:EE:FF" },
+      );
+      m.panel.update(state);
+      const manual = sec(m, "manual");
+      manual.querySelector('[data-field="host"]').value = "192.168.1.21";
+      const pair = sec(m, source).querySelector('[data-action="pair"]');
+      assert.ok(pair);
+      const enter = repeat => {
+        let prevented = false;
+        pair.dispatch("keydown", { key: "Enter", repeat, preventDefault() { prevented = true; } });
+        if (!prevented) pair.click(); // Simulate the button's default action.
+        return prevented;
+      };
+      assert.equal(enter(false), false);
+      await tick();
+      assert.equal(cmds(m, "pair_with").length, 1);
+      if (result === "rejected") m.ipc.emit(m.ipc.EVENTS.pairing,
+        { type: "pairing_result", attempt: 9, ok: false, why: "rejected" });
+      assert.equal(enter(true), true);
+      await tick();
+      assert.equal(cmds(m, "pair_with").length, 1);
+      assert.equal(enter(false), false);
+      await tick();
+      assert.equal(cmds(m, "pair_with").length, 2);
+    });
+  }
+}
+
 test("galat invoke: peta code, tidak melempar", async () => {
   const m = await mountWith({ diagnose: () => { throw { code: "belum_tersedia", message: "x" }; }, pair_with: () => { throw { code: "lain", message: "pesan engine" }; } });
   const man = sec(m, "manual");
@@ -177,13 +231,13 @@ test("galat invoke: peta code, tidak melempar", async () => {
 // ---- diagnosis bertahap ----
 test("diagnosis: UI memakai kode, pesan, dan saran terstruktur dari IPC", async () => {
   const m = await mountWith({ diagnose: () => ({}) });
-  await diagStart(m);
   const failure = m.raw.events.diagnosis_failed;
   for (const step of [
     failure,
     { ...failure, code: "future_code", message: "Gagal. Coba lagi.", advice: "Periksa koneksi. Buka jaringan." },
   ]) {
-    m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [step] });
+    await diagStart(m);
+    sendDiagnosis(m, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [step] });
     const row = m.root.querySelector(`[data-step="${step.name}"]`);
     assert.equal(row.getAttribute("data-status"), "failed");
     assert.equal(row.getAttribute("data-code"), step.code);
@@ -197,7 +251,7 @@ test("diagnosis: detail lama dengan beberapa kalimat tetap utuh", async () => {
   const m = await mountWith({ diagnose: () => ({}) });
   await diagStart(m);
   const { name, status, detail, elapsed_ms } = m.raw.events.diagnosis_failed;
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, {
+  sendDiagnosis(m, {
     type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name, status, detail, elapsed_ms }],
   });
   assert.equal(txt(role(m, "message")), detail);
@@ -208,15 +262,15 @@ test("diagnosis: detail lama dengan beberapa kalimat tetap utuh", async () => {
 test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain diabaikan", async () => {
   const m = await mountWith({ diagnose: () => ({}) }); // diagnose berhasil dimulai; hasil lewat event
   // sebelum ada permintaan: diabaikan
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  sendDiagnosis(m, m.raw.events.event_diagnosis);
   assert.equal(m.root.querySelector('[data-role="diagnosis"]').hidden, true);
   const man = sec(m, "manual");
   man.querySelector('[data-field="host"]').value = "192.168.1.20";
   man.querySelector('[data-action="check"]').click();
   await tick();
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "10.9.9.9:1", steps: [{ name: "tcp", status: "ok", detail: "asing", elapsed_ms: 1 }] });
+  sendDiagnosis(m, { type: "diagnosis", endpoint: "10.9.9.9:1", steps: [{ name: "tcp", status: "ok", detail: "asing", elapsed_ms: 1 }] });
   assert.equal(m.root.querySelector('[data-step="tcp"]'), null);
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis); // fixture: tcp ok, tls failed, trust skipped
+  sendDiagnosis(m, m.raw.events.event_diagnosis); // fixture: tcp ok, tls failed, trust skipped
   assert.match(txt(role(m, "verdict")), /responded.*secure connection failed/);
   assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
   assert.equal(txt(m.root.querySelector('[data-step="tcp"]').querySelector('[data-role="detail"]')).trim(), "connected");
@@ -225,7 +279,8 @@ test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain
   assert.equal(tls.querySelector('[data-role="advice"]'), null); // fixture lama tanpa saran terpisah
   assert.equal(m.root.querySelector('[data-step="trust"]').getAttribute("data-status"), "skipped");
   // nama langkah tak dikenal tetap tampil
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name: "baru", status: "ok", detail: "", elapsed_ms: 0 }] });
+  await diagStart(m);
+  sendDiagnosis(m, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name: "baru", status: "ok", detail: "", elapsed_ms: 0 }] });
   assert.equal(txt(m.root.querySelector('[data-step="baru"]').querySelector('[data-role="label"]')), "baru");
   assert.equal(m.root.querySelector('[data-step="tcp"]'), null); // diganti hasil terbaru
 });
@@ -235,11 +290,11 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   m.panel.update(m.raw.state);
   const lbl = (n) => txt(sec(m, n).querySelector('[data-role="support"]'));
-  assert.equal(lbl("lan"), "Experimental"); // macos/lan menunggu-gerbang
-  assert.equal(lbl("manual"), "Experimental");
-  assert.equal(lbl("tailscale"), "Experimental"); // tanpa sel
+  assert.equal(lbl("lan"), "Hardware checks pending"); // macos/lan menunggu-gerbang
+  assert.equal(lbl("manual"), "Hardware checks pending");
+  assert.equal(lbl("tailscale"), "Hardware checks pending"); // tanpa sel
   const shared = m.root.querySelector('[data-role="common-support"]');
-  assert.ok(!shared.hidden && txt(shared) === "Experimental");
+  assert.ok(!shared.hidden && txt(shared) === "Hardware checks pending");
   assert.equal(shared.getAttribute("tabindex"), "0");
   assert.ok(shared.getAttribute("data-tooltip").includes(LABEL_UNVERIFIED));
   assert.ok(shared.getAttribute("aria-label").includes(LABEL_UNVERIFIED));
@@ -261,7 +316,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   // OS lain tidak ikut
   const w = await mountPanel("connect", { ctx: { os: "windows" } });
   w.panel.update(s);
-  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), "Experimental");
+  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), "Hardware checks pending");
 });
 
 // sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
@@ -282,7 +337,7 @@ test("desktop builds cover IP and Bluetooth on Windows, macOS, X11 and Wayland p
     s.settings.experimental.ble = true;
     m.panel.update(s);
     for (const route of ["lan", "tailscale", "ble"]) {
-      assert.equal(txt(sec(m, route).querySelector('[data-role="support"]')), "Experimental", session);
+      assert.equal(txt(sec(m, route).querySelector('[data-role="support"]')), "Hardware checks pending", session);
     }
     m.panel.unmount();
   }
@@ -330,7 +385,7 @@ test("LAN: lan_browse on/off; Pasangkan memakai alamat pertama; unmount melepas 
   // unmount
   m.panel.unmount();
   assert.deepEqual(cmds(m, "lan_browse").at(-1), { cmd: "lan_browse", args: { on: false } });
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  sendDiagnosis(m, m.raw.events.event_diagnosis);
   m.panel.update(m.raw.state);
   assert.equal(m.root.children.length, 0);
   m.panel.unmount(); // aman dua kali
@@ -388,7 +443,7 @@ test("Perangkat dan Koneksi berbagi galat penemuan, percobaan ulang, dan alamat 
     devices.update(s);
     connection.update(s);
     await tick();
-    assert.match(deviceRoot.querySelector('[role="alert"]').textContent, /Jaringan tidak tersedia/);
+    assert.match(deviceRoot.querySelector('[aria-live="assertive"]').textContent, /Jaringan tidak tersedia/);
     deviceRoot.querySelector('[data-action="lan-retry"]').click();
     await tick();
     assert.equal(attempts, 2);
@@ -424,9 +479,19 @@ test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak",
   m.panel.update(s);
   assert.equal(st(), "Tailscale is stopped or signed out");
   assert.equal(ts.querySelector('[data-role="ts-detail"]').hidden, true);
-  s.me.tailscale = { state: "stopped", addresses: [], detail: "Belum login ke tailnet" };
+  for (const detail of ["Sign in to Tailscale to connect.", "Tailscale is waiting for device approval.",
+    "Tailscale is starting.", "Tailscale is stopped."]) {
+    s.me.tailscale = { state: "stopped", addresses: [], detail };
+    m.panel.update(s);
+    assert.equal(st(), detail);
+    assert.equal(ts.querySelector('[data-role="ts-detail"]').hidden, true);
+    assert.equal(ts.querySelector('[data-role="ts-ips"]').hidden, true);
+    assert.equal(ts.querySelector('[data-role="ts-name"]').hidden, true);
+  }
+  s.me.tailscale = { state: "unknown", addresses: [], detail: "Could not parse status" };
   m.panel.update(s);
-  assert.equal(txt(ts.querySelector('[data-role="ts-detail"]')), "Belum login ke tailnet");
+  assert.equal(st(), "Tailscale status is unknown");
+  assert.equal(txt(ts.querySelector('[data-role="ts-detail"]')), "Could not parse status");
   s.me.tailscale = { state: "absent", addresses: [] };
   m.panel.update(s);
   assert.equal(st(), "Tailscale was not found");
@@ -456,9 +521,9 @@ test("Tailscale: Periksa Tailscale, Coba (diagnose) dan Pasangkan (pair_with) sa
   const row = ts.querySelector('[data-candidate="Mac Mini"]');
   row.querySelector('[data-action="try"]').click();
   await tick();
-  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "100.64.0.9:24832" } }]);
+  expectCheck(m, "100.64.0.9:24832");
   // hasil diagnosis lewat event
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "100.64.0.9:24832", steps: [{ name: "tcp", status: "ok", detail: "connected", elapsed_ms: 4 }] });
+  sendDiagnosis(m, { type: "diagnosis", endpoint: "100.64.0.9:24832", steps: [{ name: "tcp", status: "ok", detail: "connected", elapsed_ms: 4 }] });
   assert.equal(role(m, "verdict").getAttribute("data-state"), "unknown");
   assert.doesNotMatch(txt(role(m, "verdict")), /can pair/);
   assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
@@ -497,7 +562,7 @@ test("manual: port kustom host:port sampai ke diagnose dan pair_with", async () 
   man.querySelector('[data-field="host"]').value = "10.0.0.2:30000";
   man.querySelector('[data-action="check"]').click();
   await tick();
-  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "10.0.0.2:30000" } }]);
+  expectCheck(m, "10.0.0.2:30000");
   man.querySelector('[data-action="pair"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "10.0.0.2:30000" } } }]);
@@ -539,7 +604,7 @@ test("diagnose gagal: blok diagnosis tersembunyi, galat tampil, event susulan di
   assert.equal(diag.hidden, true);
   assert.ok(!txt(diag).includes("Checking"));
   assert.match(txt(m.root.querySelector('[data-role="error"]')), /unavailable/);
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "10.0.0.2:24832", steps: [{ name: "tcp", status: "ok", detail: "", elapsed_ms: 1 }] });
+  sendDiagnosis(m, { type: "diagnosis", endpoint: "10.0.0.2:24832", steps: [{ name: "tcp", status: "ok", detail: "", elapsed_ms: 1 }] });
   assert.equal(diag.hidden, true);
   assert.equal(m.root.querySelector('[data-step="tcp"]'), null);
 });
@@ -574,8 +639,8 @@ async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
 const bleSec = (m) => sec(m, "ble");
 const bleOnOff = (m) => cmds(m, "ble_browse").map((c) => c.args.on);
 
-test("Bluetooth handles a pending restart, independent roles, retries and stale scan errors", async () => {
-  const m = await mountVis({ set_listening: () => ({}) });
+test("Bluetooth handles an unplugged adapter, independent roles, retries and stale scan errors", async () => {
+  const m = await mountVis({ retry_listening: () => ({}) });
   const { s } = m;
   const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
   const retry = bleSec(m).querySelector('[data-action="ble-retry"]');
@@ -585,8 +650,8 @@ test("Bluetooth handles a pending restart, independent roles, retries and stale 
   s.me.listening = s.settings.listening = true;
   s.backends = { session: "windows", ble: false, radio: null };
   m.panel.update(s);
-  assert.match(txt(incoming), /Restart/);
-  assert.ok(scan.disabled);
+  assert.match(txt(incoming), /Find devices.*retry/);
+  assert.ok(!scan.disabled);
   s.backends.ble = true;
   const radio = s.backends.radio = { scan_id: 4, scan: "unavailable", advertising: "unsupported" };
   m.panel.update(s);
@@ -602,7 +667,7 @@ test("Bluetooth handles a pending restart, independent roles, retries and stale 
   assert.ok(!scan.disabled && !retry.hidden);
   retry.click();
   await tick();
-  assert.deepEqual(cmds(m, "set_listening").map(c => c.args), [{ on: true }]);
+  assert.deepEqual(cmds(m, "retry_listening").map(c => c.args), [{ target: "bluetooth" }]);
   scan.click();
   await tick();
   m.panel.update(s);
@@ -671,12 +736,12 @@ test("BLE: daftar kandidat hanya menawarkan ID yang diterima parser rute", async
   }
 });
 
-test("BLE: tersembunyi saat experimental.ble mati, terlihat dan berlabel Eksperimental saat hidup", async () => {
+test("Bluetooth pairing guidance is available only after opting in", async () => {
   const off = await mountVis({}, { ble: false });
   assert.equal(bleSec(off).hidden, true);
   const on = await mountVis();
   assert.equal(bleSec(on).hidden, false);
-  assert.match(txt(bleSec(on).querySelector('[data-role="experimental"]')), /experimental/i);
+  assert.match(txt(bleSec(on).querySelector('[data-role="ble-help"]')), /compare the six digits/i);
   assert.equal(bleSec(on).querySelector('[data-role="ble-status"]').getAttribute("aria-live"), "polite");
 });
 
@@ -715,7 +780,7 @@ test("BLE: kandidat ble dirender (nama, rssi bila ada) dan Pasangkan mengirim en
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } } }]);
 });
 
-const BLE_OFF_TEXT = "Bluetooth is unavailable. Turn it on in Settings, then restart Tetituts.";
+const BLE_OFF_TEXT = "Check Bluetooth in Settings and allow access on this computer, then try Find devices again.";
 test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap menyala", async () => {
   const m = await mountVis({
     ble_browse: () => { throw { code: "belum_tersedia", message: "x" }; },
@@ -928,6 +993,24 @@ test("urutan: langkah, lalu LAN -> terpasang -> diagnosis -> manual; kanan: komp
   assert.ok(sec(m, "me").querySelector('[aria-label="This computer’s LAN address"]'));
 });
 
+test("manual address and diagnosis disclosures expose their native open state", async t => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  await diagStart(m);
+  sendDiagnosis(m, m.raw.events.event_diagnosis);
+  for (const root of [sec(m, "manual"), role(m, "diagnosis")]) {
+    const box = root.querySelector("details");
+    const toggle = box.querySelector("summary");
+    assert.equal(toggle.getAttribute("role"), "button");
+    for (const open of [true, false, true]) {
+      if (open) box.setAttribute("open", "");
+      else box.removeAttribute("open");
+      box.dispatch("toggle");
+      assert.equal(toggle.getAttribute("aria-expanded"), String(open));
+    }
+  }
+});
+
 test("LAN kosong: Enter address instead membuka formulir manual dan memfokus kolom alamat", async () => {
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); };
@@ -982,12 +1065,33 @@ test("a missing connection result offers a retry and repeated clicks start only 
   role(m, "diagnosis").querySelector('[data-action="recheck"]').click();
   assert.equal(cmds(m, "diagnose").length, 2);
   for (const steps of [[], [{ name: "resolve", status: "ok" }], [{ name: "tcp", status: "skipped" }]]) {
-    m.ipc.emit(m.ipc.EVENTS.diagnosis, { endpoint: "office.local:24832", steps });
+    sendDiagnosis(m, { endpoint: "office.local:24832", steps });
     assert.doesNotMatch(txt(role(m, "verdict")), /reachable|can pair/);
+    role(m, "diagnosis").querySelector('[data-action="recheck"]').click();
   }
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { endpoint: "office.local:24832", steps: [{ name: "tls", status: "ok" }] });
+  sendDiagnosis(m, { endpoint: "office.local:24832", steps: [{ name: "tls", status: "ok" }] });
   t.mock.timers.tick(30000);
   assert.match(txt(role(m, "verdict")), /reachable/);
+});
+
+test("successful TLS never substitutes for checking the local pairing", async t => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  await diagStart(m);
+  const endpoint = "192.168.1.20:24832";
+  const result = (status, extra) => {
+    const steps = pairedSteps();
+    Object.assign(steps[3], { status, ...extra });
+    sendDiagnosis(m, { type: "diagnosis", endpoint, steps });
+  };
+  result("failed", { code: "untrusted_peer", advice: "Check the address and compare the codes." });
+  assert.equal(txt(role(m, "verdict")), `A computer at ${endpoint} responded. Its identity is unconfirmed.`);
+  assert.match(txt(role(m, "verdict-advice")), /compare the codes/);
+  role(m, "diagnosis").querySelector('[data-action="recheck"]').click();
+  await tick();
+  result("ok", {});
+  assert.equal(txt(role(m, "verdict")), `A paired computer responded at ${endpoint}.`);
+  assert.equal(role(m, "verdict-advice"), null);
 });
 
 test("a diagnosis event wins over a delayed command error", async t => {
@@ -995,7 +1099,7 @@ test("a diagnosis event wins over a delayed command error", async t => {
   const m = await mountWith({ diagnose: () => new Promise((_, fail) => { reject = fail; }) });
   t.after(() => m.panel.unmount());
   await diagStart(m);
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  sendDiagnosis(m, m.raw.events.event_diagnosis);
   reject({ message: "Late error" });
   await tick();
   assert.equal(role(m, "verdict")?.getAttribute("data-state"), "failed");
@@ -1007,7 +1111,7 @@ test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa 
   await diagStart(m);
   const ep = "192.168.1.20:24832";
   const { advice } = m.raw.events.diagnosis_failed;
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: ep, steps: [
+  sendDiagnosis(m, { type: "diagnosis", endpoint: ep, steps: [
     { name: "resolve", status: "ok", detail: "1 address", elapsed_ms: 1 },
     m.raw.events.diagnosis_failed,
     { name: "tls", status: "skipped", detail: "Skipped because the TCP connection failed", elapsed_ms: 0 },
@@ -1026,11 +1130,11 @@ test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa 
   diag.querySelector('[data-action="recheck"]').click();
   await tick();
   assert.deepEqual(cmds(m, "diagnose").map((c) => c.args.endpoint), [ep, ep]);
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: ep, steps: [
+  sendDiagnosis(m, { type: "diagnosis", endpoint: ep, steps: [
     { name: "tcp", status: "ok", detail: "connected", elapsed_ms: 1 },
     { name: "tls", status: "ok", detail: "", elapsed_ms: 1 },
   ] });
-  assert.equal(txt(role(m, "verdict")), `${ep} is reachable. You can pair.`);
+  assert.equal(txt(role(m, "verdict")), `${ep} is reachable. Device identity was not checked.`);
   assert.notEqual(role(m, "verdict").getAttribute("data-state"), "failed");
   assert.equal(role(m, "verdict-advice"), null);
 });
@@ -1054,7 +1158,7 @@ test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection 
   assert.deepEqual(cmds(m, "peer_connect"), [{ cmd: "peer_connect", args: { peer: mini.id } }]);
   row.querySelector('[data-action="try"]').click();
   await tick();
-  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "100.64.0.9:24832" } }]);
+  expectCheck(m, "100.64.0.9:24832");
   // baris yang tidak berubah tidak dibangun ulang
   m.panel.update(structuredClone(s));
   assert.ok(sec(m, "paired").querySelector("li") === row);
@@ -1110,8 +1214,595 @@ test("Devices and Network share one pairing window request until the engine conf
   failClose(new Error("Old close failure"));
   await tick();
   assert.ok(buttons("open").every(b => !b.hasAttribute("aria-disabled")));
-  assert.equal(doc.querySelector('[role="status"]').textContent, "");
+  assert.equal(doc.querySelector('[data-device-status]').textContent, "");
 });
+
+async function retryAcrossPanels(t) {
+  const env = await setupFake();
+  let attempt = 0;
+  const address = "192.168.1.20:24832";
+  const other = "192.168.1.25:24832";
+  const result = (ok, why, id = attempt) => env.ipc.emit(env.ipc.EVENTS.pairing,
+    { type: "pairing_result", attempt: id, ok, why });
+  let early;
+  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, diagnose() {},
+    pairing_open() { throw new Error("Pairing is temporarily unavailable."); }, pair_with() {
+    attempt++;
+    early?.();
+    return { attempt };
+  } } });
+  const doc = createDocument(["devices", "connect"]);
+  const notices = new Map();
+  let seq = 0;
+  const ctx = { ipc: env.ipc, state: env.state, os: "windows",
+    notify(text) { notices.set(++seq, text); return seq; },
+    dismiss_notice(id) { notices.delete(id); },
+  };
+  const devices = doc.querySelector('[data-panel="devices"]');
+  const panel = (await import("../ui/panels/devices.js")).mount(devices, ctx);
+  const root = doc.querySelector('[data-panel="connect"]');
+  const network = connect.mount(root, ctx);
+  t.after(() => { panel.unmount(); network.unmount(); });
+  const s = { ...env.raw.state, pairing: {}, peers: [], candidates: [
+    { source: "lan", name: "Desk", addresses: [address] },
+    { source: "lan", name: "Laptop", addresses: [other] },
+  ] };
+  panel.update(s);
+  network.update(s);
+  const at = name => role({ root }, name);
+  const manual = sec({ root }, "manual");
+  const host = manual.querySelector('[data-field="host"]');
+  host.value = "192.168.1.20";
+  const timeout = async () => {
+    manual.querySelector('[data-action="pair"]').click();
+    await tick();
+    result(false, "connection_timeout");
+    assert.match(at("error").textContent, /timed out/);
+    assert.ok(at("diag-pending"));
+  };
+  const late = () => sendDiagnosis(env,
+    { endpoint: address, steps: [{ name: "tcp", status: "failed", code: "timeout" }] });
+  const retry = async (index = 0, beforeReply) => {
+    early = beforeReply;
+    devices.querySelector(`[data-candidate="${index}"]`).querySelector('[data-action="pair"]').click();
+    await tick();
+    early = null;
+    assert.deepEqual(cmds(env, "pair_with").at(-1).args.endpoint, { type: "ip", value: index ? other : address });
+  };
+  return { env, at, host, timeout, late, retry, result, devices, network, manual, notices };
+}
+
+async function mountWithPendingCheckListener(t) {
+  const env = await setupFake();
+  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, diagnose() {} } });
+  let ready, fail;
+  const waiting = new Promise((resolve, reject) => { ready = resolve; fail = reject; });
+  let first = true;
+  const ipc = { ...env.ipc, listen(event, callback, required) {
+    const stop = env.ipc.listen(event, callback, required);
+    if (event === env.ipc.EVENTS.diagnosis) {
+      assert.equal(required, true);
+      if (first) stop.ready = waiting;
+      first = false;
+    }
+    return stop;
+  } };
+  const root = createDocument(["connect"]).querySelector('[data-panel="connect"]');
+  const panel = connect.mount(root, { ipc, state: env.state, os: "windows" });
+  t.after(() => panel.unmount());
+  return { ...env, panel, root, ready, fail };
+}
+
+test("the checks listener is ready before dispatch and superseded checks never leave the panel", async t => {
+  const m = await mountWithPendingCheckListener(t);
+  await diagStart(m);
+  assert.ok(role(m, "diag-pending"));
+  await diagStart(m, "other.local");
+  assert.equal(cmds(m, "diagnose").length, 0);
+  m.ready();
+  await tick();
+  expectCheck(m, "other.local:24832");
+});
+
+test("a failed checks subscription clears the spinner and explains how to retry", async t => {
+  const m = await mountWithPendingCheckListener(t);
+  await diagStart(m);
+  m.fail(new Error("private ipc details"));
+  await tick();
+  assert.equal(cmds(m, "diagnose").length, 0);
+  assert.equal(role(m, "diag-pending"), null);
+  assert.equal(txt(role(m, "error")), "Connection checks are unavailable. Select Check connection to try again.");
+});
+
+test("a stalled diagnostic listener is retired before a retry, even if it resolves later", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const m = await mountWithPendingCheckListener(t);
+  const check = async host => {
+    const manual = sec(m, "manual");
+    manual.querySelector('[data-field="host"]').value = host;
+    manual.querySelector('[data-action="check"]').click();
+    await new Promise(setImmediate);
+  };
+  await check("192.168.1.20");
+  t.mock.timers.tick(6000);
+  await new Promise(setImmediate);
+  assert.equal(role(m, "diag-pending"), null);
+  assert.equal(cmds(m, "diagnose").length, 0);
+  await check("other.local");
+  m.ready();
+  await new Promise(setImmediate);
+  expectCheck(m, "other.local:24832");
+  sendDiagnosis(m, { endpoint: "other.local:24832", steps: [{ name: "tcp", status: "ok" }] });
+  assert.match(txt(role(m, "verdict")), /is reachable/);
+});
+
+test("a new connection check recovers after a registration failure without replaying the command", async t => {
+  const m = await mountWithPendingCheckListener(t);
+  await diagStart(m);
+  m.fail(new Error("private ipc details"));
+  await tick();
+  assert.equal(cmds(m, "diagnose").length, 0);
+  await diagStart(m, "other.local");
+  expectCheck(m, "other.local:24832");
+  sendDiagnosis(m, { endpoint: "other.local:24832", steps: [{ name: "tcp", status: "ok" }] });
+  assert.match(txt(role(m, "verdict")), /is reachable/);
+});
+
+test("a paired verdict requires complete and consistent native diagnostic steps", async t => {
+  const m = await mountWith({ diagnose() {} });
+  t.after(() => m.panel.unmount());
+  const endpoint = "192.168.1.20:24832";
+  for (const breakReply of [
+    steps => { steps[1].elapsed_ms = "2"; },
+    steps => { steps[1].elapsed_ms = -1; },
+    steps => { steps[1].elapsed_ms = 1.5; },
+    steps => { steps[1].elapsed_ms = null; },
+    steps => { delete steps[2].elapsed_ms; },
+    steps => { delete steps[1].detail; },
+    steps => { steps[1].detail = null; },
+    steps => { steps[3].code = "untrusted_peer"; },
+    steps => { steps[2].advice = "Try again."; },
+    steps => { steps.splice(1, 1); },
+    steps => { steps[1].status = "skipped"; },
+    steps => { steps[0].status = "skipped"; },
+    steps => { steps.push({ ...steps[3], status: "skipped" }); },
+    steps => { steps.push({ ...steps[1] }); },
+    steps => { steps.reverse(); },
+  ]) {
+    await diagStart(m);
+    const steps = pairedSteps();
+    breakReply(steps);
+    sendDiagnosis(m, { endpoint, steps });
+    assert.equal(role(m, "diag-pending"), null);
+    assert.doesNotMatch(txt(role(m, "verdict")), /paired computer/i);
+    assert.equal(role(m, "verdict").getAttribute("data-state"), "unknown");
+    assert.ok(role(m, "diagnosis").querySelector('[data-action="recheck"]'));
+  }
+  await diagStart(m);
+  sendDiagnosis(m, { endpoint, steps: pairedSteps() });
+  assert.equal(txt(role(m, "verdict")), `A paired computer responded at ${endpoint}.`);
+  assert.equal(cmds(m, "pair_with").length, 0);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+});
+
+test("a previous pairing timeout in Devices identifies its address after a newer check", async t => {
+  const { env, devices, timeout, at, host, manual } = await retryAcrossPanels(t);
+  devices.hidden = true;
+  await timeout();
+  const error = devices.querySelector("[data-device-status]");
+  for (const address of ["192.168.1.20:24832", "192.168.1.20:24850", "192.168.1.25:24832"]) {
+    host.value = address;
+    host.dispatch("input");
+    manual.querySelector('[data-action="check"]').click();
+    await tick();
+    sendDiagnosis(env, { endpoint: address, steps: pairedSteps() });
+    assert.match(at("verdict").textContent, /paired computer/i);
+    assert.match(error.textContent, /192\.168\.1\.20:24832 timed out/);
+  }
+});
+
+test("a malformed diagnostic step never leaves the check pending or confirms a paired device", async t => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  for (const step of [null, {}, { name: "tcp", status: "unknown" }, { name: "tcp", status: "ok", detail: {} }]) {
+    await diagStart(m);
+    const { endpoint } = cmds(m, "diagnose").at(-1).args;
+    sendDiagnosis(m, { endpoint, steps: [{ name: "tls", status: "ok" }, step, { name: "trust", status: "ok" }] });
+    assert.equal(role(m, "diag-pending"), null);
+    assert.match(txt(role(m, "verdict")), /not confirmed/);
+    assert.ok(role(m, "diagnosis").querySelector('[data-action="recheck"]'));
+  }
+});
+
+test("a closed panel never issues a check after its listener becomes ready", async t => {
+  const m = await mountWithPendingCheckListener(t);
+  await diagStart(m);
+  m.panel.unmount();
+  m.ready();
+  await tick();
+  assert.equal(cmds(m, "diagnose").length, 0);
+});
+
+for (const oldFirst of [true, false]) {
+  test("overlapping checks for the same address keep the newest result, old first=" + oldFirst, async t => {
+    const { env, at, timeout, retry, result, manual } = await retryAcrossPanels(t);
+    await timeout();
+    const previous = cmds(env, "diagnose").at(-1).args;
+    await retry();
+    result(true);
+    manual.querySelector('[data-action="check"]').click();
+    await tick();
+    const current = cmds(env, "diagnose").at(-1).args;
+    assert.equal(current.endpoint, previous.endpoint);
+    const answer = (args, steps) => env.ipc.emit(env.ipc.EVENTS.diagnosis, { type: "diagnosis", ...args, steps });
+    const failure = [{ name: "tcp", status: "failed" }];
+    const success = pairedSteps();
+    if (oldFirst) {
+      answer(previous, failure);
+      assert.ok(at("diag-pending"));
+      assert.equal(at("verdict"), null);
+    }
+    answer(current, success);
+    if (!oldFirst) answer(previous, failure);
+    assert.match(txt(at("verdict")), /paired computer responded/i);
+    assert.ok(Number.isSafeInteger(current.request_id) && current.request_id > 0);
+    assert.notEqual(current.request_id, previous.request_id);
+    answer(current, failure);
+    assert.match(txt(at("verdict")), /paired computer responded/i);
+  });
+}
+
+test("a connection check accepts only its own ID, endpoint and first result", async t => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  await diagStart(m);
+  const { endpoint, request_id } = cmds(m, "diagnose").at(-1).args;
+  const failure = { type: "diagnosis", endpoint, steps: [{ name: "tcp", status: "failed" }] };
+  for (const wrong of [{}, { request_id: null }, { request_id: String(request_id) },
+    { request_id: request_id + 1 }, { request_id, endpoint: "other.local:24832" }]) {
+    m.ipc.emit(m.ipc.EVENTS.diagnosis, { ...failure, ...wrong });
+    assert.ok(role(m, "diag-pending"));
+  }
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { ...failure, request_id, steps: [{ name: "tcp", status: "ok" }] });
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { ...failure, request_id });
+  assert.match(txt(role(m, "verdict")), /is reachable/);
+});
+
+test("a timed out connection check stays closed when its late result arrives", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  const manual = sec(m, "manual");
+  manual.querySelector('[data-field="host"]').value = "desktop.local";
+  manual.querySelector('[data-action="check"]').click();
+  await new Promise(setImmediate);
+  const request = cmds(m, "diagnose").at(-1).args;
+  t.mock.timers.tick(30000);
+  const retry = role(m, "diagnosis").querySelector('[data-action="recheck"]');
+  const late = { ...request, steps: [{ name: "tls", status: "ok" }] };
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, late);
+  assert.match(txt(role(m, "verdict")), /not confirmed/);
+  assert.equal(role(m, "diagnosis").querySelector('[data-action="recheck"]'), retry);
+  retry.click();
+  await new Promise(setImmediate);
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, late);
+  assert.ok(role(m, "diag-pending"));
+});
+
+async function pairingRegistration(t, readiness) {
+  const { pairingRequests } = await lib("pairing");
+  const env = await setupFake();
+  env.ipc.useFake({ ...env.fake, handlers: {
+    pairing_open() {}, pairing_close() {}, pair_with: () => ({ attempt: 11 }),
+  } });
+  const ctx = { ipc: { ...env.ipc, listen(name, callback, required) {
+    const stop = env.ipc.listen(name, callback, required);
+    stop.ready = readiness(required);
+    return stop;
+  } } };
+  const doc = createDocument(["devices"]);
+  const pair = pairingRequests(ctx, doc.querySelector('[data-panel="devices"]'));
+  t.after(() => pair.stop());
+  const start = () => pair.start({ type: "ip", value: "desk.local:24832" });
+  return { env, pair, start };
+}
+
+test("pairing registration failure prevents a blind request and a retry resubscribes", async t => {
+  let first = true;
+  const { env, pair, start } = await pairingRegistration(t, required => {
+    if (!required || !first) return Promise.resolve();
+    first = false;
+    return Promise.reject(new Error("internal listener failure"));
+  });
+  await assert.rejects(start(), /Pairing status is unavailable/);
+  assert.equal(pair.pending(), false);
+  assert.equal(cmds(env, "pair_with").length, 0);
+  await start();
+  assert.equal(cmds(env, "pair_with").length, 1);
+  env.ipc.emit(env.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 11, ok: true });
+  assert.equal(pair.pending(), false);
+});
+
+test("pairing registration waits before opening a window and aborts after unmount", async t => {
+  let ready;
+  const { env, pair } = await pairingRegistration(t, () => new Promise(resolve => { ready = resolve; }));
+  const open = pair.setWindow(true);
+  await tick();
+  assert.equal(cmds(env, "pairing_open").length, 0);
+  pair.stop();
+  ready();
+  await open;
+  assert.equal(cmds(env, "pairing_open").length, 0);
+});
+
+test("pairing registration timeout unlocks retry and never blocks closing a window", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ready;
+  const { env, pair, start } = await pairingRegistration(t, () => new Promise(resolve => { ready = resolve; }));
+  await pair.setWindow(false);
+  pair.syncWindow(false);
+  assert.equal(cmds(env, "pairing_close").length, 1);
+  const pending = start().then(() => null, e => e);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(8000);
+  await new Promise(setImmediate);
+  const unlocked = !pair.pending();
+  ready();
+  assert.match((await pending)?.message ?? "", /Pairing status is unavailable/);
+  assert.ok(unlocked);
+  assert.equal(cmds(env, "pair_with").length, 0);
+});
+
+test("a remounted pairing panel never receives the old owner's callbacks", async t => {
+  const { pairingRequests } = await lib("pairing");
+  const env = await setupFake();
+  let release;
+  env.ipc.useFake({ ...env.fake, handlers: { pair_with: () => new Promise(r => { release = r; }) } });
+  const ctx = { ipc: env.ipc };
+  const doc = createDocument(["connect", "devices"]);
+  const root = doc.querySelector('[data-panel="connect"]');
+  const devices = pairingRequests(ctx, doc.querySelector('[data-panel="devices"]'));
+  const old = pairingRequests(ctx, root);
+  const calls = [];
+  const pending = old.start({ type: "ip", value: "mac.local:24832" },
+    () => calls.push("sent"), () => calls.push("finished"));
+  await tick();
+  old.stop();
+  const active = pairingRequests(ctx, root, { onOtherPair: () => calls.push("cleared") });
+  t.after(() => { active.stop(); devices.stop(); });
+  release({ attempt: 8 });
+  await pending;
+  env.ipc.emit(env.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 8, ok: false, why: "connection_timeout" });
+  assert.deepEqual(calls, ["cleared"]);
+  assert.equal(active.pending(), false);
+});
+
+test("a remounted pairing panel keeps its listener when the old instance stops twice", async t => {
+  const { pairingRequests } = await lib("pairing");
+  const env = await setupFake();
+  env.ipc.useFake({ ...env.fake, handlers: { pair_with: () => ({ attempt: 9 }) } });
+  const ctx = { ipc: env.ipc };
+  const doc = createDocument(["connect", "devices"]);
+  const root = doc.querySelector('[data-panel="connect"]');
+  const devices = pairingRequests(ctx, doc.querySelector('[data-panel="devices"]'));
+  const old = pairingRequests(ctx, root);
+  old.stop();
+  const active = pairingRequests(ctx, root);
+  t.after(() => { active.stop(); devices.stop(); });
+  old.stop();
+  await old.start({ type: "ip", value: "old.local:24832" });
+  await active.start({ type: "ip", value: "new.local:24832" });
+  assert.deepEqual(cmds(env, "pair_with").map(c => c.args.endpoint.value), ["new.local:24832"]);
+});
+
+test("Network clears its last check while retrying and after the new command fails", async t => {
+  let reject;
+  let first = true;
+  const m = await mountWith({ diagnose() {}, pair_with() {
+    if (first) { first = false; return { attempt: 1 }; }
+    return new Promise((_, fail) => { reject = fail; });
+  } });
+  t.after(() => m.panel.unmount());
+  const manual = sec(m, "manual");
+  manual.querySelector('[data-field="host"]').value = "192.168.1.20";
+  const pair = manual.querySelector('[data-action="pair"]');
+  pair.click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 1, ok: false, why: "connection_timeout" });
+  await tick();
+  const old = { ...cmds(m, "diagnose").at(-1).args, steps: [{ name: "tcp", status: "failed" }] };
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, old);
+  assert.match(txt(role(m, "verdict")), /Could not reach/);
+  pair.click();
+  await tick();
+  assert.ok(role(m, "diagnosis").hidden);
+  assert.match(txt(role(m, "status")), /Sending pairing request/);
+  reject({ message: "Try a different address." });
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, old);
+  assert.ok(role(m, "diagnosis").hidden);
+  assert.equal(txt(role(m, "error")), "Try a different address.");
+});
+
+test("a retry from Network clears the matching Devices alert and leaves unrelated messages alone", async t => {
+  const { env, devices, manual, host, at, result, notices } = await retryAcrossPanels(t);
+  devices.hidden = true;
+  const status = devices.querySelector("[data-device-status]");
+  const pair = manual.querySelector('[data-action="pair"]');
+  pair.click();
+  await tick();
+  result(false, "target_window_closed");
+  assert.match(status.textContent, /Allow pairing/);
+  assert.ok([...notices.values()].some(text => /Allow pairing/.test(text)));
+  host.value = "192.168.1.25";
+  host.dispatch("input");
+  pair.click();
+  assert.match(status.textContent, /Allow pairing/);
+  await tick();
+  result(false, "connection_timeout");
+  assert.match(status.textContent, /timed out/);
+  assert.ok([...notices.values()].some(text => /timed out/.test(text)));
+  pair.click();
+  assert.match(at("status").textContent, /Sending pairing request/);
+  assert.equal(status.textContent, "");
+  assert.equal(notices.size, 0);
+  await tick();
+  assert.equal(cmds(env, "pair_with").length, 3);
+  result(true, null);
+  assert.equal(status.textContent, "Pairing succeeded");
+});
+
+test("a retry from Network preserves a newer Devices connection error", async t => {
+  const { devices, manual, timeout, notices } = await retryAcrossPanels(t);
+  devices.hidden = true;
+  await timeout();
+  devices.querySelector('[data-action="pairing-open"]').click();
+  await tick();
+  const status = devices.querySelector("[data-device-status]");
+  assert.match(status.textContent, /temporarily unavailable/);
+  manual.querySelector('[data-action="pair"]').click();
+  assert.match(status.textContent, /temporarily unavailable/);
+  assert.equal(notices.size, 1);
+});
+
+test("retry from Devices clears Network's matching message and diagnosis, including late replies", async t => {
+  const { env, at, timeout, late, retry, result } = await retryAcrossPanels(t);
+  for (const [ok, why] of [[true, null], [false, "rejected"], [false, "target_window_closed"],
+    [false, "expired"], [false, "access_changed"]]) {
+    await timeout();
+    if (!ok) late();
+    const count = cmds(env, "diagnose").length;
+    await retry();
+    assert.ok(at("error").hidden);
+    result(ok, why);
+    late();
+    assert.equal(at("diagnosis").hidden, true);
+    assert.ok(at("error").hidden && at("status").hidden);
+    assert.equal(cmds(env, "diagnose").length, count);
+  }
+});
+
+test("retry from Devices preserves another address and clears the matching one even before the IPC reply", async t => {
+  const { at, timeout, late, retry, result, devices } = await retryAcrossPanels(t);
+  await timeout();
+  late();
+  await retry(1);
+  result(true);
+  assert.ok(!at("diagnosis").hidden);
+  assert.match(at("error").textContent, /timed out/);
+  await retry(0, () => result(false, "rejected"));
+  late();
+  assert.equal(at("diagnosis").hidden, true);
+  assert.ok(at("error").hidden);
+  assert.match(devices.querySelector("[data-device-status]").textContent, /declined/);
+});
+
+test("retry from Devices preserves a new validation error in the manual form", async t => {
+  const { at, host, timeout, retry, result } = await retryAcrossPanels(t);
+  await timeout();
+  host.value = "not a valid address";
+  host.dispatch("input");
+  host.closest("details").querySelector('[data-action="check"]').click();
+  await tick();
+  const error = at("error").textContent;
+  assert.ok(error && !error.includes("timed out"));
+  await retry();
+  result(true);
+  assert.equal(at("error").textContent, error);
+});
+
+test("a late check during a Devices retry cannot contradict its decision", async t => {
+  const { env, at, timeout, retry, result, host, late } = await retryAcrossPanels(t);
+  await timeout();
+  await retry();
+  host.closest("details").querySelector('[data-action="check"]').click();
+  await tick();
+  assert.ok(at("diag-pending"));
+  assert.equal(cmds(env, "diagnose").length, 2);
+  result(false, "rejected");
+  late();
+  assert.ok(at("diagnosis").hidden);
+});
+
+test("an unknown pairing reason cannot trigger a network check or leak details", async t => {
+  let attempt = 0;
+  const m = await mountWith({ pair_with: () => ({ attempt: ++attempt }), diagnose() {} });
+  t.after(() => m.panel.unmount());
+  const manual = sec(m, "manual");
+  manual.querySelector('[data-field="host"]').value = "192.168.1.20";
+  for (const why of [null, undefined, "private_detail", "constructor", { code: "failed" }, ["failed"]]) {
+    manual.querySelector('[data-action="pair"]').click();
+    await tick();
+    m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, why });
+    assert.match(role(m, "error").textContent, /^Could not pair with 192\.168\.1\.20:24832\..*Check.*connection/);
+    assert.equal(cmds(m, "diagnose").length, 0);
+    assert.ok(role(m, "diagnosis").hidden);
+  }
+});
+
+test("the first result before pair_with returns remains final on both panels", async t => {
+  const { at, devices, result, retry } = await retryAcrossPanels(t);
+  await retry(0, () => { result(false, "rejected"); result(true); });
+  assert.equal(devices.querySelector("[data-device-status]").textContent, "Pairing was declined.");
+  assert.ok(at("diagnosis").hidden && at("error").hidden);
+});
+
+test("a duplicate terminal event cannot replace a newer pairing decision", async t => {
+  const { timeout, retry, result, devices } = await retryAcrossPanels(t);
+  await timeout();
+  await retry();
+  result(true);
+  result(false, "connection_timeout", 1);
+  assert.equal(devices.querySelector('[data-device-status]').textContent, "Pairing succeeded");
+});
+
+for (const open of [true, false]) {
+  for (const outcome of ["success", "failure"]) {
+    test("an unanswered pairing window command permits one explicit retry " + open + " late " + outcome, async t => {
+      const cmd = open ? "pairing_open" : "pairing_close";
+      const notices = [], replies = [];
+      const m = await mountWith({
+        [cmd]: () => new Promise((resolve, reject) => replies.push({ resolve, reject })),
+      }, { notify: message => notices.push(message) });
+      t.after(() => m.panel.unmount());
+      const update = available => m.panel.update({ ...m.raw.state,
+        pairing: { open_until: available ? Date.now() + 60000 : null, attempts_left: 3 } });
+      update(!open);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const button = sec(m, "me").querySelector(open ? '[data-action="pairing-open"]' : '[data-action="pairing-close"]');
+      button.click();
+      await new Promise(setImmediate);
+      t.mock.timers.tick(4999);
+      button.click();
+      await new Promise(setImmediate);
+      assert.equal(replies.length, 1);
+      assert.equal(button.getAttribute("aria-disabled"), "true");
+      t.mock.timers.tick(1);
+      await new Promise(setImmediate);
+      assert.equal(replies.length, 1);
+      assert.match(notices[0] ?? "", /not confirmed/);
+      assert.ok(!button.hasAttribute("aria-disabled"));
+      button.click();
+      button.click();
+      await new Promise(setImmediate);
+      assert.equal(replies.length, 2);
+      if (outcome === "success") replies[0].resolve();
+      else replies[0].reject(new Error("private stale failure"));
+      await new Promise(setImmediate);
+      assert.equal(button.getAttribute("aria-disabled"), "true");
+      assert.equal(notices.length, 1);
+      update(open);
+      replies[1].resolve();
+      await new Promise(setImmediate);
+      t.mock.timers.tick(6000);
+      assert.equal(notices.length, 1);
+      assert.equal(cmds(m, cmd).length, 2);
+      assert.equal(cmds(m, open ? "pairing_close" : "pairing_open").length, 0);
+      assert.doesNotMatch(m.root.textContent, /private stale/);
+      assert.ok(!button.hasAttribute("aria-disabled"));
+    });
+  }
+}
 
 test("an unconfirmed pairing window can be retried without automatically opening it again", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -1206,14 +1897,50 @@ test("pairing timeout diagnoses the endpoint and a successful retry clears the s
   assert.match(txt(role(m, "error")), /timed out before a code appeared/);
   assert.deepEqual(cmds(m, "diagnose").map(c => c.args.endpoint), [endpoint]);
   const failure = { endpoint, steps: [{ name: "tcp", status: "failed", code: "timeout" }] };
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, failure);
+  sendDiagnosis(m, failure);
   assert.equal(role(m, "verdict").getAttribute("data-state"), "failed");
   pair.click();
   await tick();
   m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: true });
-  m.ipc.emit(m.ipc.EVENTS.diagnosis, failure);
+  sendDiagnosis(m, failure);
   assert.equal(role(m, "diagnosis").hidden, true);
   assert.equal(txt(role(m, "status")), "Paired.");
+});
+
+test("a new pairing decision clears an earlier network failure without starting another check", async t => {
+  let attempt = 0;
+  const m = await mountWith({ diagnose: () => ({}), pair_with: () => ({ attempt: ++attempt }) });
+  t.after(() => m.panel.unmount());
+  const man = sec(m, "manual");
+  const endpoint = "192.168.1.20:24832";
+  man.querySelector('[data-field="host"]').value = endpoint;
+  const failure = { endpoint, steps: [{ name: "tcp", status: "failed", code: "timeout" }] };
+  const tryPair = async why => {
+    man.querySelector('[data-action="pair"]').click();
+    await tick();
+    m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, why });
+  };
+  for (const [why, message] of [["rejected", /declined/], ["closed", /window closed.*Allow pairing/],
+    ["attempts_exhausted", /No pairing attempts left.*Allow pairing/], ["target_window_closed", /Allow pairing/],
+    ["expired", /code expired/], ["access_changed", /changed access/], ["gagal_simpan", /save the pairing/]]) {
+    await tryPair("connection_timeout");
+    sendDiagnosis(m, failure);
+    assert.equal(role(m, "verdict").getAttribute("data-state"), "failed");
+    const checks = cmds(m, "diagnose").length;
+    await tryPair(why);
+    sendDiagnosis(m, failure);
+    assert.match(txt(role(m, "error")), message, why);
+    assert.equal(role(m, "diagnosis").hidden, true, why);
+    assert.equal(cmds(m, "diagnose").length, checks, why);
+  }
+});
+
+test("connection errors do not look up inherited names or stringify structured details", () => {
+  for (const code of ["constructor", "__proto__", "toString", ["alamat_manual_penuh"], null]) {
+    assert.equal(connect.errorText({ code, message: "Try another address." }), "Try another address.");
+    assert.equal(connect.errorText({ code }), "Could not complete the request. Try again.");
+  }
+  assert.equal(connect.errorText({ message: {} }), "Could not complete the request. Try again.");
 });
 
 test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu diagnosis", async () => {
@@ -1252,7 +1979,7 @@ test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu dia
   result({});
   assert.equal(txt(role(m, "error")), "Could not pair with 10.0.0.2:24832.");
   assert.equal(role(m, "status").hidden, true);
-  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "10.0.0.2:24832" } }]);
+  expectCheck(m, "10.0.0.2:24832");
   assert.equal(sec(m, "manual").querySelector("details").hasAttribute("open"), true);
   result({}); // hasil ganda untuk percobaan yang sama: tidak mendiagnosis lagi
   assert.equal(cmds(m, "diagnose").length, 1);
@@ -1299,12 +2026,61 @@ test("terpasang: peer terakhir daring saat fokus di barisnya -> fokus pindah ke 
   }
 });
 
+test("reconnect keeps focus and one pending request as addresses and connection states change", async t => {
+  let reject;
+  const m = await mountWith({
+    peer_connect: () => new Promise((_, fail) => { reject = fail; }),
+    peer_disconnect: () => ({}),
+  });
+  const doc = m.root.ownerDocument;
+  Element.prototype.focus = function () { doc.activeElement = this; };
+  t.after(() => { delete Element.prototype.focus; m.panel.unmount(); });
+  const s = structuredClone(m.raw.state);
+  const peer = s.peers.find(p => !p.online);
+  const update = () => m.panel.update(structuredClone(s));
+  const field = action => sec(m, "paired").querySelector(`[data-action="${action}"]`);
+  update();
+  const details = () => sec(m, "paired").querySelector("details");
+  details().setAttribute("open", "");
+  details().querySelector("summary").focus();
+  peer.addresses = ["last:192.168.0.27:24832"];
+  update();
+  assert.equal(doc.activeElement, details().querySelector("summary"));
+  assert.equal(details().hasAttribute("open"), true);
+  field("connect").focus();
+  field("connect").click();
+  peer.addresses.push("last:100.80.0.17:24832");
+  update();
+  assert.equal(doc.activeElement, field("connect"));
+  assert.equal(field("connect").getAttribute("aria-busy"), "true");
+  field("connect").click();
+  assert.equal(cmds(m, "peer_connect").length, 1);
+  peer.connecting = true;
+  update();
+  assert.equal(doc.activeElement, field("disconnect"));
+  let repeated = false;
+  field("disconnect").dispatch("keydown", { key: "Enter", repeat: true, preventDefault() { repeated = true; } });
+  assert.equal(repeated, true);
+  field("disconnect").click();
+  assert.equal(cmds(m, "peer_disconnect").length, 1);
+  reject(new Error("retired request"));
+  await tick();
+  assert.doesNotMatch(m.root.querySelector('[data-role="error"]').textContent, /retired request/);
+  peer.connecting = false;
+  update();
+  assert.equal(doc.activeElement, field("connect"));
+  assert.equal(field("connect").hasAttribute("aria-disabled"), false);
+  peer.online = true;
+  update();
+  assert.equal(doc.activeElement?.textContent, "Computers on this network");
+});
+
 test("Editing an address clears the verdict and ignores delayed results for the old address", async t => {
   let rejectFirst;
   const m = await mountWith({ diagnose: ({ endpoint }) => endpoint.startsWith("192.")
     ? new Promise((_, reject) => { rejectFirst = reject; }) : {} });
   t.after(() => m.panel.unmount());
-  const result = endpoint => m.ipc.emit(m.ipc.EVENTS.diagnosis, {
+  const result = endpoint => sendDiagnosis(m, {
     type: "diagnosis", endpoint, steps: [{ name: "tcp", status: "ok" }],
   });
   await diagStart(m);
@@ -1327,6 +2103,24 @@ test("Editing an address clears the verdict and ignores delayed results for the 
   assert.ok(role(m, "diagnosis").hidden);
 });
 
+test("a late Enter from the input method keeps the address until a fresh press", async t => {
+  const m = await mountVis({ pair_with: () => ({ attempt: 701 }) });
+  t.after(() => m.panel.unmount());
+  const host = sec(m, "manual").querySelector('[data-field="host"]');
+  host.value = "192.0.2.15";
+  host.dispatch("input");
+  host.dispatch("compositionend", { timeStamp: 306 });
+  host.dispatch("keydown", { key: "Enter", timeStamp: 281 });
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 0);
+  assert.equal(host.value, "192.0.2.15");
+  host.dispatch("blur");
+  host.dispatch("focus");
+  host.dispatch("keydown", { key: "Enter", timeStamp: 306 });
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with").map(c => c.args.endpoint.value), ["192.0.2.15:24832"]);
+});
+
 test("Pairing is guarded until the matching result across manual input, rediscovery and Devices", async t => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   const devices = await import("../ui/panels/devices.js");
@@ -1338,7 +2132,7 @@ test("Pairing is guarded until the matching result across manual input, rediscov
   panel.update(state);
   const host = sec(m, "manual").querySelector('[data-field="host"]');
   host.value = "10.0.0.2";
-  for (const event of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+  for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
     host.dispatch("keydown", { key: "Enter", ...event });
   }
   await tick();
@@ -1407,3 +2201,235 @@ test("pair_with menolak alamat_manual_penuh dari baris LAN -> LIMIT_MESSAGE", as
   await tick();
   assert.equal(txt(role(m, "error")), LIMIT_MESSAGE);
 });
+
+test("Find devices can retry an unavailable adapter without enabling it or reopening a hidden panel", async t => {
+  let calls = 0;
+  const m = await mountVis({ ble_browse: ({on}) => {
+    if (on && ++calls === 1) throw {code:"ble", message:"Check the adapter and Bluetooth access."};
+  } });
+  t.after(() => m.panel.unmount());
+  const s = structuredClone(m.s);
+  s.support = [{os:"windows", route:"ble", status:"pending-validation"}];
+  s.backends = {session:"windows", ble:false, radio:null};
+  m.panel.update(s);
+  const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
+  const error = bleSec(m).querySelector('[data-role="ble-error"]');
+  assert.deepEqual(bleOnOff(m), []);
+  scan.click();
+  await tick();
+  m.panel.update(s);
+  assert.equal(scan.getAttribute("aria-pressed"), "false");
+  assert.match(txt(error), /Check the adapter/);
+  scan.click();
+  await tick();
+  m.panel.update(s);
+  assert.equal(scan.getAttribute("aria-pressed"), "true");
+  s.backends = {...s.backends, ble:true, radio:{scan:"active", scan_id:1, advertising:"active"}};
+  m.panel.update(s);
+  m.root.setAttribute("hidden", "");
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, true, false]);
+  assert.ok(error.hidden);
+  assert.equal(cmds(m, "settings_set").length + cmds(m, "app_relaunch").length, 0);
+});
+
+test("Tailscale checks cannot overlap and acknowledge results even when the status is unchanged", async t => {
+  const m = await mountWith({ tailscale_probe: () => ({}) });
+  t.after(() => m.panel.unmount());
+  const s = structuredClone(m.raw.state);
+  const running = s.me.tailscale.state;
+  s.discovery = { tailscale_revision: 3, tailscale_checking: false };
+  m.panel.update(s);
+  const check = sec(m, "tailscale").querySelector('[data-action="ts-probe"]');
+  check.click();
+  check.click();
+  await tick();
+  assert.equal(cmds(m, "tailscale_probe").length, 1);
+  assert.equal(check.getAttribute("aria-disabled"), "true");
+  assert.match(txt(role(m, "ts-result")), /Checking/);
+  m.panel.update(s);
+  check.click();
+  assert.equal(cmds(m, "tailscale_probe").length, 1);
+  s.discovery = { tailscale_revision: 4, tailscale_checking: false };
+  m.panel.update(s);
+  assert.equal(s.me.tailscale.state, running);
+  assert.match(txt(role(m, "ts-result")), /Check complete/);
+  assert.equal(check.hasAttribute("aria-disabled"), false);
+  s.discovery = { tailscale_revision: 4, tailscale_checking: true };
+  m.panel.update(s);
+  check.click();
+  assert.equal(cmds(m, "tailscale_probe").length, 1);
+  s.discovery = { tailscale_revision: 5, tailscale_checking: false };
+  m.panel.update(s);
+  check.click();
+  assert.equal(cmds(m, "tailscale_probe").length, 2);
+});
+
+test("failed Tailscale checks can be retried in place", async t => {
+  const m = await mountWith({ tailscale_probe: () => { throw { message: "Could not run Tailscale." }; } });
+  t.after(() => m.panel.unmount());
+  const check = sec(m, "tailscale").querySelector('[data-action="ts-probe"]');
+  check.click();
+  await tick();
+  assert.match(txt(role(m, "ts-result")), /Could not run/);
+  assert.equal(check.hasAttribute("aria-disabled"), false);
+  check.click();
+  assert.equal(cmds(m, "tailscale_probe").length, 2);
+});
+
+test("interrupted discovery is visible and a new LAN search requests a fresh subscription", async t => {
+  const m = await mountWith({ lan_browse: () => ({}) });
+  t.after(() => m.panel.unmount());
+  await tick();
+  const empty = { ...m.raw.state, candidates: [], discovery: { lan_interrupted: true } };
+  m.panel.update(empty);
+  const retry = sec(m, "lan").querySelector('[data-action="lan-retry"]');
+  assert.equal(retry.hidden, false);
+  assert.match(txt(role(m, "lan-error")), /stopped/i);
+  assert.equal(role(m, "lan-empty").hidden, true);
+  retry.click();
+  await tick();
+  assert.deepEqual(cmds(m, "lan_browse").at(-1).args, { on: true, refresh: true });
+  m.panel.update({ ...empty, discovery: { lan_interrupted: false } });
+  assert.equal(retry.hidden, true);
+  assert.equal(role(m, "lan-empty").hidden, false);
+  m.panel.update(empty);
+  assert.equal(retry.hidden, false);
+  m.panel.update({ ...empty, discovery: { lan_interrupted: false } });
+  assert.equal(retry.hidden, true, "background recovery even without candidates");
+});
+
+test("large Tailscale results keep the chosen address across pages and exclude a stale row", async t => {
+  const m = await mountVis({ pair_with: () => ({ attempt: 801 }) });
+  t.after(() => m.panel.unmount());
+  const s = m.s;
+  s.candidates = Array.from({ length: 256 }, (_, i) => ({
+    source: "tailscale", name: i === 247 ? "Office" : "Studio",
+    addresses: [`100.64.${Math.floor(i / 128)}.${i % 128 + 1}`, `node-${i}.office.ts.net`],
+  }));
+  m.panel.update(s);
+  const rows = () => sec(m, "tailscale").querySelectorAll("[data-candidate]");
+  const search = sec(m, "tailscale").querySelector('[data-action="search-tailscale"]');
+  const next = sec(m, "tailscale").querySelector('[data-action="next-tailscale"]');
+  assert.equal(rows().length, 10);
+  const old = rows()[2].querySelector('[data-action="pair"]');
+  next.click();
+  assert.equal(txt(sec(m, "tailscale").querySelector('[data-range="tailscale"]')), "11–20 of 256");
+  old.click();
+  search.value = "NODE-247.";
+  search.dispatch("input");
+  assert.equal(rows().length, 1);
+  const selected = rows()[0].querySelector("select");
+  selected.value = "node-247.office.ts.net";
+  selected.dispatch("change");
+  s.candidates[254].name = "Updated";
+  m.panel.update(s);
+  assert.ok(rows()[0].querySelector("select") === selected, "a change off the page keeps the active picker");
+  search.value = "missing";
+  search.dispatch("input");
+  assert.equal(rows().length, 0);
+  assert.equal(txt(sec(m, "tailscale").querySelector('[data-range="tailscale"]')), "No matches");
+  for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+    search.dispatch("keydown", { key: "Escape", ...event });
+    assert.equal(search.value, "missing");
+    assert.equal(rows().length, 0);
+  }
+  search.dispatch("compositionend", { timeStamp: 405 });
+  search.dispatch("keydown", { key: "Escape", timeStamp: 390 });
+  assert.equal(search.value, "missing");
+  assert.equal(rows().length, 0);
+  search.dispatch("keyup", { key: "Escape", timeStamp: 400 });
+  search.dispatch("keydown", { key: "Escape", timeStamp: 403 });
+  assert.equal(rows().length, 10);
+  search.value = "Office";
+  search.dispatch("input");
+  search.value = "node-247.";
+  search.dispatch("input");
+  assert.equal(rows()[0].querySelector("select").value, "node-247.office.ts.net");
+  rows()[0].querySelector('[data-action="pair"]').click();
+  search.dispatch("keydown", { key: "Escape" });
+  assert.ok(rows().every(r => r.querySelector('[data-action="pair"]').getAttribute("aria-disabled") === "true"));
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with").map(c => c.args.endpoint.value), ["node-247.office.ts.net:24832"]);
+});
+
+test("Bluetooth ends an empty search and offers a retry without discarding visible results", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const m = await mountVis();
+  t.after(() => m.panel.unmount());
+  const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
+  m.s.candidates = [];
+  m.panel.update(m.s);
+  scan.click();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(60000);
+  await new Promise(setImmediate);
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  assert.match(txt(role(m, "ble-status")), /No Bluetooth devices/);
+  assert.equal(txt(scan), "Find devices");
+  scan.click();
+  await new Promise(setImmediate);
+  m.s.candidates = [{ name: "Studio", source: "ble", ble_id: "station-a", addresses: [] }];
+  m.panel.update(m.s);
+  t.mock.timers.tick(60000);
+  assert.equal(txt(scan), "Stop searching");
+  assert.deepEqual(bleOnOff(m), [true, false, true]);
+  m.root.setAttribute("hidden", "");
+  await new Promise(setImmediate);
+  t.mock.timers.tick(120000);
+  assert.deepEqual(bleOnOff(m), [true, false, true, false]);
+  assert.ok(role(m, "ble-status").hidden);
+});
+
+for (const ending of ["timeout", "off", "active", "stopped", "failed"]) {
+  test("Bluetooth incoming retry cannot switch on listening or change the port " + ending, async t => {
+    let release;
+    const m = await mountVis({ retry_listening: () => new Promise((_, reject) => { release = reject; }) });
+    const s = m.s;
+    s.support = [{ os: "macos", route: "ble", status: "pending-validation" }];
+    s.me.listening = s.settings.listening = true;
+    s.backends = { session: "macos", ble: true, radio: { scan_id: 3, scan: "idle", advertising: "unavailable" } };
+    m.panel.update(s);
+    const retry = bleSec(m).querySelector('[data-action="ble-retry"]');
+    const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
+    const note = bleSec(m).querySelector('[data-role="ble-incoming"]');
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    assert.equal(retry.hidden, false);
+    t.after(() => { if (ending !== "stopped") m.panel.unmount(); });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    retry.click();
+    retry.click();
+    await settle();
+    assert.equal(cmds(m, "set_listening").length, 0);
+    assert.deepEqual(cmds(m, "retry_listening").map(c => c.args), [{ target: "bluetooth" }]);
+    assert.equal(retry.getAttribute("aria-disabled"), "true");
+    assert.match(note.textContent, /Retrying/);
+    if (ending === "active") {
+      let focused = 0;
+      m.root.ownerDocument.activeElement = retry;
+      scan.focus = () => focused++;
+      s.backends.radio.advertising = "active";
+      m.panel.update(s);
+      assert.equal(focused, 1);
+      assert.ok(retry.hidden);
+      assert.match(note.textContent, /can find/);
+    } else if (ending === "off") {
+      s.settings.listening = false;
+      m.panel.update(s);
+      assert.ok(retry.hidden);
+    } else if (ending === "stopped") {
+      m.panel.unmount();
+    } else if (ending === "timeout") {
+      t.mock.timers.tick(5100);
+      await settle();
+      assert.match(note.textContent, /Could not confirm/);
+      assert.notEqual(retry.getAttribute("aria-disabled"), "true");
+    }
+    release({ code: "settings_conflict", message: "Old failure" });
+    await settle();
+    if (ending === "failed") assert.match(note.textContent, /changed|Settings/);
+    else assert.doesNotMatch(note.textContent, /Old failure/);
+    assert.equal(cmds(m, "retry_listening").length, 1);
+    assert.equal(cmds(m, "set_listening").length, 0);
+  });
+}

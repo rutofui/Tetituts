@@ -6,7 +6,7 @@ use super::*;
 /// Aturan: `send` -> `LiveSession.mux.send_msg` (hanya sesi `exposed`; selain itu
 /// `Err(Closed)`); `data_dialer` `Some` HANYA bila `dialer_is_local` (predikat arah,
 /// B-1) -> `net.data_dialer`; `binding` = `mux.binding()`; `route_class` =
-/// `net.route_class`; `emit` -> `Core::out` (dan, selama `on_command(SendFiles)`,
+/// `net.socket_route`; `emit` -> `Core::out` (dan, selama `on_command(SendFiles)`,
 /// menangkap `EngineEvent::Transfer.offer` pertama sebagai balasan `Reply::Offer`;
 /// lihat desain "Kesenjangan balasan SendFiles"); `perms` dari `TrustStore`
 /// (milik saya, milik lawan = `Hello.perms`); `peers` = peer `exposed`;
@@ -30,9 +30,8 @@ impl HookHost for HostView<'_> {
         if !live.dialer_is_local {
             return None;
         }
-        self.core
-            .net
-            .data_dialer(peer, live.mux.binding(), live.class)
+        let class = self.route_class(peer).unwrap_or(live.class);
+        self.core.net.data_dialer(peer, live.mux.binding(), class)
     }
     fn binding(&self, peer: DeviceId) -> Option<crate::link::ControlBinding> {
         self.core.exposed(&peer).map(|l| l.mux.binding())
@@ -50,9 +49,17 @@ impl HookHost for HostView<'_> {
             })
             .unwrap_or_default()
     }
+    fn last_clip_part(&self, peer: DeviceId, version: u64) -> Option<Instant> {
+        self.core.exposed(&peer)?.mux.last_clip_part(version)
+    }
     fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
         let live = self.core.exposed(&peer)?;
-        Some(self.core.net.route_class(peer).unwrap_or(live.class))
+        Some(
+            self.core
+                .net
+                .socket_route(peer, live.remote)
+                .map_or(live.class, |r| r.class),
+        )
     }
     fn emit(&mut self, ev: EngineEvent) {
         // T2: `State` dari kait = tampilan parsial; masuk snapshot engine, bukan ke UI.
@@ -141,6 +148,7 @@ impl Engine {
         paths: Vec<std::path::PathBuf>,
         relayed: Option<bool>,
         reviewed: Option<api::RelayRoute>,
+        destination: Option<api::FileReview>,
     ) -> Result<Reply, EngineError> {
         let changed = || {
             engine_err(
@@ -156,6 +164,21 @@ impl Engine {
             return Err(invalid("There are no files to send."));
         }
         let cmd = if direct {
+            if let Some(expected) = destination {
+                let same_session = self
+                    .core
+                    .exposed(&peer)
+                    .is_some_and(|l| l.gen.to_string() == expected.session);
+                let same_folder = self
+                    .core
+                    .peers
+                    .get(&peer)
+                    .and_then(|e| e.last_hello.as_ref())
+                    .is_some_and(|hello| hello.receive_label == expected.receive_label);
+                if !same_session || !same_folder {
+                    return Err(changed());
+                }
+            }
             Cmd::SendFiles { peer, paths }
         } else {
             let route = self
@@ -163,6 +186,14 @@ impl Engine {
                 .roster
                 .iter()
                 .find(|r| r.id == peer && r.files_receive)
+                .filter(|r| {
+                    destination.as_ref().is_none_or(|expected| {
+                        expected.receive_label == r.receive_label
+                            && r.via
+                                .as_ref()
+                                .is_some_and(|v| v.session == expected.session)
+                    })
+                })
                 .and_then(|r| r.via.as_ref());
             if relayed.is_none() && route.is_none() {
                 self.require_live(&peer)?;
@@ -197,8 +228,22 @@ impl Engine {
 
     pub(super) fn cmd_sharing(&mut self, cmd: Cmd) -> Result<Reply, EngineError> {
         match &cmd {
+            Cmd::ClipboardSend { .. } | Cmd::ClipboardPause(false)
+                if self.core.session_blocks.blocked() =>
+            {
+                return Err(engine_err(
+                    api::codes::NOT_AVAILABLE,
+                    "Clipboard sharing needs an active, unlocked desktop.",
+                ));
+            }
             Cmd::ClipboardSend { peer } => {
                 self.require_live(peer)?;
+                if self.core.settings.clipboard_paused {
+                    return Err(engine_err(
+                        api::codes::NOT_AVAILABLE,
+                        "Clipboard sharing is paused.",
+                    ));
+                }
             }
             Cmd::ClipboardPause(on) => {
                 let mut s = self.core.settings.clone();
@@ -211,6 +256,12 @@ impl Engine {
             _ => return Err(invalid("This is not a sharing command.")),
         }
         self.forward_to_hooks(&cmd);
+        if matches!(cmd, Cmd::ClipboardPause(_)) {
+            return Ok(Reply::SettingsPatched {
+                settings_rev: self.settings_rev(),
+                settings: self.core.settings.clone(),
+            });
+        }
         Ok(Reply::Done)
     }
 

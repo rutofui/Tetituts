@@ -1,4 +1,4 @@
-import { preventRepeatedEnter } from "../../lib/dom.js";
+import { element } from "../../lib/dom.js";
 
 export function errText(e) {
   return (e && typeof e.message === "string" && e.message) || "Something went wrong.";
@@ -17,7 +17,7 @@ export function setAriaFlag(el, attr, enabled) {
 
 export function transferElements(doc) {
   function h(tag, attrs, ...kids) {
-    const el = doc.createElement(tag);
+    const el = element(doc, tag);
     for (const [key, value] of Object.entries(attrs)) {
       if (value != null && value !== false) el.setAttribute(key, value === true ? "" : value);
     }
@@ -27,10 +27,9 @@ export function transferElements(doc) {
   function text(tag, attrs, t) { const el = h(tag, attrs); el.textContent = t; return el; }
   function btn(label, onClick, attrs) {
     const b = text("button", { type: "button", ...(attrs ?? {}) }, label);
-    b.addEventListener("keydown", preventRepeatedEnter);
     b.addEventListener("click", onClick);
     return b;
   }
-  const title = (id, icon, label, attrs) => text("h3", { id, class: "group-title", "data-icon": icon, ...attrs }, label);
+  const title = (id, icon, label, attrs) => text("h2", { id, class: "group-title", "data-icon": icon, ...attrs }, label);
   return { h, text, btn, title };
 }

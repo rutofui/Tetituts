@@ -47,6 +47,10 @@ pub(super) fn build(
     let (mut ev, ev_rx) = EvTx::channel();
     cfg.diagnostics.configure(&settings);
     ev.diagnostics = cfg.diagnostics.clone();
+    #[cfg(any(test, feature = "testkit"))]
+    {
+        ev.buffered_pair_confirms = env.buffered_pair_confirms;
+    }
     let clock = env.clock;
     {
         let waker = ev.waker();
@@ -127,7 +131,9 @@ pub(super) fn build(
     })?;
 
     let gate = PairAcceptGate::default();
-    let advert_name = advert_name(&settings.name, &cfg.profile);
+    // The initial desktop name already includes a profile suffix. An explicit
+    // rename controls exactly what other computers see on the network.
+    let advert_name = settings.name.clone();
     let backoff_cfg = env.net.backoff;
     let net_tuning = env.net;
     let mut net = Net::new(NetInit {
@@ -165,17 +171,14 @@ pub(super) fn build(
 
     // Pengikatan pendengar: kegagalan = Notice, bukan Err.
     if settings.listening {
-        match net.set_listening(true, settings.port) {
-            Ok(_) => net.refresh_local_addresses(),
-            Err(e) => {
-                let _ = out_tx.send(EngineEvent::Notice {
-                    code: notice::LISTEN_FAILED,
-                    message: format!(
-                        "Could not start listening on the configured port: {:?}",
-                        e.kind()
-                    ),
-                });
-            }
+        if let Err(e) = net.set_listening(true, settings.port) {
+            let _ = out_tx.send(EngineEvent::Notice {
+                code: notice::LISTEN_FAILED,
+                message: format!(
+                    "Could not start listening on the configured port: {:?}",
+                    e.kind()
+                ),
+            });
         }
     }
 
@@ -194,7 +197,6 @@ pub(super) fn build(
         cfg,
         env_takeover_pause: env.takeover_pause,
         os: env.os.unwrap_or_else(local_os),
-        swap_default: BTreeSet::new(),
         holder: None,
         id,
         clock,
@@ -202,6 +204,7 @@ pub(super) fn build(
         out: out_tx,
         store,
         trust,
+        capture: source_runs(&settings).then_some(api::CaptureStatus::Starting),
         settings,
         layout_profiles: layout_profiles::Profiles::load(persisted.layout_profiles, &layout),
         layout,
@@ -216,7 +219,6 @@ pub(super) fn build(
         power,
         power_guard: None,
         local_monitors,
-        local_addresses: Vec::new(),
         focus: FocusView::Local,
         pending_focus_request: None,
         focus_request_finished: None,
@@ -245,7 +247,6 @@ pub(super) fn build(
         gate,
         backoff_cfg,
         os_status,
-        source_perm_lost: false,
         source_recovering: false,
         outgoing: BTreeMap::new(),
         peers_dirty: true,
@@ -264,6 +265,7 @@ pub(super) fn build(
     };
     if awaiting_session {
         engine.ctl_cmd(CtlCmd::SetLocked(true));
+        engine.forward_to_hooks(&Cmd::ClipboardPause(true));
     }
     // The display configuration can change while the application is closed.
     if !engine.core.layout.devices.is_empty() && !engine.core.local_monitors.is_empty() {

@@ -179,8 +179,12 @@ fn lock_and_sleep_block_both_modes_and_a_denied_broadcast_releases_lifecycle() {
         f.controller.call_ok(Cmd::BroadcastStop);
         wait_local(&f);
         wait_idle(&f);
+        // Session events arrive on a separate channel from focus requests.
+        target.expect_state("remaining session block", |s| s.session_blocked);
         target.session.emit(last);
         target.session.emit(last);
+        let ready = target.expect_state("unlocked and awake", |s| !s.session_blocked);
+        assert!(ready.controlled_by.is_none());
         f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
         target.expect_state("fresh classic lease", |s| {
             s.controlled_by.is_some_and(|c| !c.broadcast)
@@ -475,4 +479,82 @@ fn a_member_whose_lease_expires_is_dropped_and_the_rest_continue() {
     wait_received(&f, 1, k);
     f.thaw(2, Dir::ToTarget);
     assert!(!received(&f, 2, k));
+}
+
+#[test]
+fn reviewed_broadcast_checks_all_connections_permissions_and_display_ids_before_start() {
+    use tetituts::engine::api::{BroadcastMember, DisplayReview};
+
+    let f = fleet(2);
+    let review = || {
+        let state = f.controller.state();
+        [f.id(0), f.id(1)].map(|peer| {
+            let view = state.peers.iter().find(|p| p.id == peer).unwrap();
+            (
+                BroadcastMember { peer, monitor: 0 },
+                DisplayReview {
+                    monitor_id: view.monitors[0].id.clone(),
+                    session: view.session.clone().unwrap(),
+                },
+            )
+        })
+    };
+    let submit = |members| {
+        f.controller.call(Cmd::BroadcastReviewed {
+            members,
+            mode: Mode::Both,
+        })
+    };
+    let initial = review();
+    let mut wrong = initial.clone();
+    wrong[1].1.session.push('0');
+    assert!(submit(wrong.to_vec()).is_err());
+    assert!(submit(vec![initial[0].clone(), initial[0].clone()]).is_err());
+
+    let target = &f.targets[1];
+    target
+        .monitors
+        .set(vec![monitor("external", 0, 0, 1920, 1080, true)]);
+    target.monitors.notify();
+    f.controller
+        .expect_state("a replacement screen now uses the same index", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == f.id(1) && p.monitors.first().is_some_and(|m| m.id == "external"))
+        });
+    assert!(submit(initial.to_vec()).is_err());
+    wait_idle(&f);
+    assert_eq!(members(&f), None);
+    assert!(f.targets.iter().all(|t| t.state().controlled_by.is_none()));
+    submit(review().to_vec()).unwrap();
+    f.controller
+        .expect_state("both reviewed computers joined", |s| {
+            s.focus.mode == FocusMode::Broadcast
+                && s.focus.members.as_ref().is_some_and(|m| m.len() == 2)
+        });
+    emit(&f, DOWN);
+    for i in [0, 1] {
+        wait_received(&f, i, DOWN);
+    }
+    f.controller.call_ok(Cmd::BroadcastStop);
+    wait_local(&f);
+    for i in [0, 1] {
+        wait_received(&f, i, UP);
+        wait_free(&f, i);
+    }
+    target.call_ok(Cmd::SetPerms {
+        peer: f.controller.id,
+        perms: Perms {
+            control: true,
+            ..Perms::default()
+        },
+    });
+    f.controller
+        .expect_state("the second device withdrew broadcast access", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == f.id(1) && p.online && !p.their_perms.broadcast)
+        });
+    assert!(submit(review().to_vec()).is_err());
+    wait_idle(&f);
 }

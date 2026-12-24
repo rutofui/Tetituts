@@ -5,6 +5,8 @@
 //! I/O. Recheck local authorization before publishing and never publish on cancellation.
 //!
 //! Frames: CHUNK `[1][u32 index][u64 offset][data]`, END `[2]`, ACK `[3]`.
+//! With TRANSFER_CHECKPOINTS the reverse direction also carries `[4][u32 index]`
+//! after each group of 64 non-empty files. All integers are big-endian.
 //!
 //! # Resume
 //! `resume` is `Receiver::position()` of the receiver as is. `None` means the
@@ -25,6 +27,7 @@
 //! [`relay`] forwards validated frames from sender to receiver without touching
 //! disk. A failure on either leg closes both connections; relays cannot be resumed.
 
+use crate::proto::Caps;
 use crate::transfer_manifest::{EntryKind, ManifestEntry, ValidatedManifest};
 use crate::transfer_storage::{ReceivePosition, Receiver, MAX_CHUNK_BYTES};
 use crate::transport::{Channel, Connection, MAX_FRAME_BYTES};
@@ -40,6 +43,68 @@ pub const PAYLOAD_LIMIT: usize = if MAX_CHUNK_BYTES < MAX_FRAME_BYTES - HEADER {
 const CHUNK: u8 = 1;
 const END: u8 = 2;
 const ACK: u8 = 3;
+const CHECKPOINT: u8 = 4;
+const FILES_PER_CHECKPOINT: usize = 64;
+
+/// Negotiation and counters belong to this attempt and this leg only. The
+/// receiver may spend longer syncing many small files than a single I/O
+/// deadline. Bound the backlog without extending deadlines on a stalled link.
+pub(crate) struct TransferLink {
+    connection: Connection,
+    checkpoints: bool,
+    in_batch: usize,
+}
+
+enum Direction {
+    Sent,
+    Received,
+}
+
+impl TransferLink {
+    pub(crate) fn new(connection: Connection, negotiated: Caps) -> Self {
+        Self {
+            connection,
+            checkpoints: negotiated.contains(Caps::TRANSFER_CHECKPOINTS),
+            in_batch: 0,
+        }
+    }
+
+    /// Count only the last chunk of a file, including a resumed suffix.
+    /// A checkpoint is flow control. Only the terminal ACK confirms verification.
+    fn file_finished(
+        &mut self,
+        index: usize,
+        direction: Direction,
+        authorize: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.checkpoints {
+            return Ok(());
+        }
+        self.in_batch += 1;
+        if self.in_batch < FILES_PER_CHECKPOINT {
+            return Ok(());
+        }
+        let index = u32::try_from(index).map_err(|_| invalid("invalid checkpoint index"))?;
+        let mut frame = [CHECKPOINT; 5];
+        frame[1..].copy_from_slice(&index.to_be_bytes());
+        authorize()?;
+        match direction {
+            Direction::Sent => {
+                let reply = self.connection.read_frame()?;
+                authorize()?;
+                if reply.as_slice() != frame {
+                    return Err(invalid("expected matching transfer checkpoint"));
+                }
+            }
+            Direction::Received => {
+                self.connection.write_frame(&frame)?;
+                authorize()?;
+            }
+        }
+        self.in_batch = 0;
+        Ok(())
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -75,9 +140,12 @@ fn decode(bytes: &[u8]) -> io::Result<Frame<'_>> {
     }
 }
 
-fn accept_frame(receiver: &mut Receiver, frame: Frame<'_>) -> io::Result<bool> {
+fn accept_frame(receiver: &mut Receiver, frame: Frame<'_>, _allow_batch: bool) -> io::Result<bool> {
     match frame {
         Frame::Chunk(position, data) => {
+            #[cfg(target_os = "linux")]
+            receiver.write_range(position, data, _allow_batch)?;
+            #[cfg(not(target_os = "linux"))]
             receiver.write_chunk(position, data)?;
             Ok(false)
         }
@@ -94,27 +162,57 @@ pub fn receive(
     receiver: &mut Receiver,
     authorize: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    receive_with_progress(connection, receiver, authorize, |_| {})
+    receive_with_progress(
+        TransferLink::new(connection, Caps::empty()),
+        receiver,
+        authorize,
+        |_| {},
+    )
 }
 
 pub(crate) fn receive_with_progress(
-    mut connection: Connection,
+    mut link: TransferLink,
     receiver: &mut Receiver,
     mut authorize: impl FnMut() -> io::Result<()>,
     mut progress: impl FnMut(u64),
 ) -> io::Result<()> {
-    require_data(&connection)?;
-    loop {
+    require_data(&link.connection)?;
+    let mut unreported = 0;
+    let result = (|| loop {
         authorize()?;
-        let bytes = connection.read_frame()?;
+        let bytes = link.connection.read_frame()?;
         authorize()?;
-        if accept_frame(receiver, decode(&bytes)?)? {
+        let before = receiver.position();
+        // The sender waits at each checkpoint. Finish every outstanding
+        // sync before the checkpoint, the final ACK or any resume.
+        // Legacy senders wait only for the final ACK and still benefit
+        // from local batching. No extra frames are sent on those links.
+        let allow_batch = !link.checkpoints || link.in_batch + 1 < FILES_PER_CHECKPOINT;
+        if accept_frame(receiver, decode(&bytes)?, allow_batch)? {
             authorize()?;
-            connection.write_frame(&[ACK])?;
+            link.connection.write_frame(&[ACK])?;
             return authorize();
         }
-        progress((bytes.len() - HEADER) as u64);
-    }
+        unreported += (bytes.len() - HEADER) as u64;
+        #[cfg(target_os = "linux")]
+        let ready = !receiver.sync_pending();
+        #[cfg(not(target_os = "linux"))]
+        let ready = true;
+        if ready {
+            progress(std::mem::take(&mut unreported));
+        }
+        if let Some(at) = before {
+            if receiver
+                .position()
+                .is_none_or(|next| next.file_index != at.file_index)
+            {
+                link.file_finished(at.file_index, Direction::Received, &mut authorize)?;
+            }
+        }
+    })();
+    #[cfg(target_os = "linux")]
+    receiver.flush_verified()?;
+    result
 }
 
 /// Wire form of a resume position (`TransferAnswer.resume`). An index beyond
@@ -207,14 +305,32 @@ fn send_file(
 /// (token bucket, D-21; may sleep). `resume`: see the module head.
 /// Success requires the receiver's terminal verification acknowledgement.
 pub fn send_with(
-    mut connection: Connection,
+    connection: Connection,
+    manifest: &ValidatedManifest,
+    open: impl FnMut(usize, &ManifestEntry) -> io::Result<File>,
+    resume: Option<ReceivePosition>,
+    authorize: impl FnMut() -> io::Result<()>,
+    pace: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    send_on(
+        TransferLink::new(connection, Caps::empty()),
+        manifest,
+        open,
+        resume,
+        authorize,
+        pace,
+    )
+}
+
+pub(crate) fn send_on(
+    mut link: TransferLink,
     manifest: &ValidatedManifest,
     mut open: impl FnMut(usize, &ManifestEntry) -> io::Result<File>,
     resume: Option<ReceivePosition>,
     mut authorize: impl FnMut() -> io::Result<()>,
     mut pace: impl FnMut(usize) -> io::Result<()>,
 ) -> io::Result<()> {
-    require_data(&connection)?;
+    require_data(&link.connection)?;
     validate_resume(manifest, resume)?;
     let entries = manifest.entries();
     if let Some(position) = resume {
@@ -230,7 +346,7 @@ pub fn send_with(
                 0
             };
             send_file(
-                &mut connection,
+                &mut link.connection,
                 &mut frame,
                 index,
                 entry,
@@ -239,12 +355,13 @@ pub fn send_with(
                 &mut authorize,
                 &mut pace,
             )?;
+            link.file_finished(index, Direction::Sent, &mut authorize)?;
         }
     }
     authorize()?;
-    connection.write_frame(&[END])?;
+    link.connection.write_frame(&[END])?;
     authorize()?;
-    let reply = connection.read_frame()?;
+    let reply = link.connection.read_frame()?;
     authorize()?;
     match decode(&reply)? {
         Frame::Ack => Ok(()),
@@ -299,8 +416,8 @@ fn advance(entries: &[ManifestEntry], at: ReceivePosition, length: u64) -> Optio
 }
 
 fn relay_frames(
-    incoming: &mut Connection,
-    outgoing: &mut Connection,
+    incoming: &mut TransferLink,
+    outgoing: &mut TransferLink,
     manifest: &ValidatedManifest,
     resume: Option<ReceivePosition>,
     authorize: &mut impl FnMut() -> io::Result<()>,
@@ -311,7 +428,7 @@ fn relay_frames(
     let mut forwarded = 0u64;
     loop {
         authorize()?;
-        let bytes = incoming.read_frame()?;
+        let bytes = incoming.connection.read_frame()?;
         authorize()?;
         match decode(&bytes)? {
             Frame::Chunk(position, data) => {
@@ -321,12 +438,18 @@ fn relay_frames(
                     return Err(invalid("chunk out of manifest order"));
                 }
                 pace(data.len())?;
-                outgoing.write_frame(&bytes)?;
+                outgoing.connection.write_frame(&bytes)?;
+                if data.len() as u64 == remaining {
+                    // Wait for downstream progress before releasing the next
+                    // group upstream. Either leg can be a legacy connection.
+                    outgoing.file_finished(at.file_index, Direction::Sent, authorize)?;
+                    incoming.file_finished(at.file_index, Direction::Received, authorize)?;
+                }
                 forwarded += data.len() as u64;
                 expected = advance(entries, at, data.len() as u64);
             }
             Frame::End if expected.is_none() => {
-                outgoing.write_frame(&[END])?;
+                outgoing.connection.write_frame(&[END])?;
                 break;
             }
             Frame::End => return Err(invalid("transfer ended before all bytes")),
@@ -334,13 +457,13 @@ fn relay_frames(
         }
     }
     authorize()?;
-    let reply = outgoing.read_frame()?;
+    let reply = outgoing.connection.read_frame()?;
     authorize()?;
     match decode(&reply)? {
         Frame::Ack => {}
         _ => return Err(invalid("expected verification acknowledgement")),
     }
-    incoming.write_frame(&[ACK])?;
+    incoming.connection.write_frame(&[ACK])?;
     Ok(forwarded)
 }
 
@@ -372,17 +495,38 @@ pub fn relay(
 /// the worker thread; pair it with I/O timeouts on both legs so a long sleep
 /// does not leave the peers hanging unnoticed.
 pub fn relay_with(
-    mut incoming: Connection,
-    mut outgoing: Connection,
+    incoming: Connection,
+    outgoing: Connection,
+    manifest: &ValidatedManifest,
+    resume: Option<ReceivePosition>,
+    authorize: impl FnMut() -> io::Result<()>,
+    pace: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<u64> {
+    relay_on(
+        TransferLink::new(incoming, Caps::empty()),
+        TransferLink::new(outgoing, Caps::empty()),
+        manifest,
+        resume,
+        authorize,
+        pace,
+    )
+}
+
+pub(crate) fn relay_on(
+    mut incoming: TransferLink,
+    mut outgoing: TransferLink,
     manifest: &ValidatedManifest,
     resume: Option<ReceivePosition>,
     mut authorize: impl FnMut() -> io::Result<()>,
     mut pace: impl FnMut(usize) -> io::Result<()>,
 ) -> io::Result<u64> {
-    require_data(&incoming)?;
-    require_data(&outgoing)?;
+    require_data(&incoming.connection)?;
+    require_data(&outgoing.connection)?;
     validate_resume(manifest, resume)?;
-    let handles = [incoming.shutdown_handle()?, outgoing.shutdown_handle()?];
+    let handles = [
+        incoming.connection.shutdown_handle()?,
+        outgoing.connection.shutdown_handle()?,
+    ];
     let result = relay_frames(
         &mut incoming,
         &mut outgoing,
@@ -421,16 +565,16 @@ mod tests {
         chunk[0] = CHUNK;
         assert!(decode(&chunk).is_err());
         chunk.push(b'a');
-        assert!(!accept_frame(&mut receiver, decode(&chunk).unwrap()).unwrap());
-        assert!(accept_frame(&mut receiver, decode(&chunk).unwrap()).is_err());
-        assert!(accept_frame(&mut receiver, decode(&[END]).unwrap()).is_err());
+        assert!(!accept_frame(&mut receiver, decode(&chunk).unwrap(), false).unwrap());
+        assert!(accept_frame(&mut receiver, decode(&chunk).unwrap(), false).is_err());
+        assert!(accept_frame(&mut receiver, decode(&[END]).unwrap(), false).is_err());
         chunk[HEADER - 1] = 1;
         chunk[HEADER] = b'b';
         chunk.push(b'c');
-        assert!(accept_frame(&mut receiver, decode(&chunk).unwrap()).is_err());
+        assert!(accept_frame(&mut receiver, decode(&chunk).unwrap(), false).is_err());
         chunk.pop();
-        assert!(!accept_frame(&mut receiver, decode(&chunk).unwrap()).unwrap());
-        assert!(accept_frame(&mut receiver, decode(&[END]).unwrap()).unwrap());
+        assert!(!accept_frame(&mut receiver, decode(&chunk).unwrap(), false).unwrap());
+        assert!(accept_frame(&mut receiver, decode(&[END]).unwrap(), false).unwrap());
         assert!(decode(&[END, 0]).is_err());
         assert!(decode(&vec![CHUNK; MAX_FRAME_BYTES + 1]).is_err());
     }
@@ -875,15 +1019,26 @@ mod tests {
         let manifest = tree.manifest();
         let opener = log.opener(tree.dir.path().to_path_buf());
         let (mut client, server) = link.data(1);
-        // Penerima memverifikasi dan fsync tiap berkas; ACK akhir bisa lama.
-        client.set_io_timeout(Duration::from_secs(120)).unwrap();
+        // Use the fast route's per-I/O deadline, even if syncing the entire
+        // manifest takes much longer.
+        client
+            .set_io_timeout(crate::routes::DATA_IO_TIMEOUT_FAST)
+            .unwrap();
+        let caps = Caps::TRANSFER_CHECKPOINTS;
         // Kunci RLIMIT bersama `testkit::ws15`: satu kunci
         // untuk semua penurun batas berkas terbuka, supaya pemulihan tidak saling silang.
         let (sent, received) = crate::testkit::ws15::with_nofile_limit(64, || {
             thread::scope(|scope| {
-                let receiving = scope.spawn(|| receive(server, &mut receiver, || Ok(())));
-                let sent = send_with(
-                    client,
+                let receiving = scope.spawn(|| {
+                    receive_with_progress(
+                        TransferLink::new(server, caps),
+                        &mut receiver,
+                        || Ok(()),
+                        |_| {},
+                    )
+                });
+                let sent = send_on(
+                    TransferLink::new(client, caps),
                     &manifest,
                     opener,
                     receiver_position(&manifest),
@@ -1071,6 +1226,288 @@ mod tests {
             hub_out,
             c,
         }
+    }
+
+    // Files 0 and 3..=66 carry data. File 3 needs two chunks even when
+    // resuming at byte 5. No record is sent for either empty file.
+    fn checkpoint_tree() -> Tree {
+        let mut items = vec![
+            ("first".into(), Some(vec![1])),
+            ("d".into(), None),
+            ("empty".into(), Some(vec![])),
+            ("d/large".into(), Some(pattern(PL + 17, 4))),
+        ];
+        items.extend((0..63).map(|n| (format!("d/file-{n}"), Some(vec![n]))));
+        items.push(("last".into(), Some(vec![])));
+        Tree::new(items)
+    }
+
+    #[test]
+    fn checkpoints_are_negotiated_independently_on_each_relay_leg() {
+        let _serial = serial();
+        let tree = checkpoint_tree();
+        let manifest = tree.manifest();
+        let start = receiver_position(&manifest);
+        let modes = [Caps::empty(), Caps::TRANSFER_CHECKPOINTS];
+        for upstream in modes {
+            for downstream in modes {
+                let rig = rig();
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().canonicalize().unwrap();
+                let mut receiver = tree.receiver(&root);
+                let mut progressed = 0;
+                let opener = OpenLog::default().opener(tree.dir.path().to_path_buf());
+                let forwarded = thread::scope(|scope| {
+                    let receiving = scope.spawn(|| {
+                        receive_with_progress(
+                            TransferLink::new(rig.c, downstream),
+                            &mut receiver,
+                            || Ok(()),
+                            |bytes| progressed += bytes,
+                        )
+                    });
+                    let relaying = scope.spawn(|| {
+                        relay_on(
+                            TransferLink::new(rig.hub_in, upstream),
+                            TransferLink::new(rig.hub_out, downstream),
+                            &manifest,
+                            start,
+                            || Ok(()),
+                            |_| Ok(()),
+                        )
+                    });
+                    send_on(
+                        TransferLink::new(rig.b, upstream),
+                        &manifest,
+                        opener,
+                        start,
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                    receiving.join().unwrap().unwrap();
+                    relaying.join().unwrap().unwrap()
+                });
+                assert_eq!(forwarded, manifest.total_file_bytes());
+                assert_eq!(progressed, forwarded);
+                receiver.publish("out").unwrap();
+                tree.assert_published(&root, "out");
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_batch_requires_the_exact_checkpoint_and_a_separate_final_ack() {
+        let _serial = serial();
+        let link = Link::new();
+        let tree = checkpoint_tree();
+        let manifest = tree.manifest();
+        let start = resume_from_wire(Some((3, 5)));
+        let correct: &[u8] = &[4, 0, 0, 0, 66];
+        let cases = [
+            (&[ACK][..], None),
+            (&[4, 0, 0, 0, 65], None),
+            (&[4, 0, 0, 0, 66, 0], None),
+            (correct, Some(correct)),
+            (correct, Some(&[ACK][..])),
+        ];
+        for (i, (checkpoint, last)) in cases.into_iter().enumerate() {
+            let (client, mut server) = link.data(i as u8 + 1);
+            let opener = OpenLog::default().opener(tree.dir.path().to_path_buf());
+            let sent = thread::scope(|scope| {
+                let peer = scope.spawn(move || {
+                    for file_index in std::iter::once(3).chain(3..=66) {
+                        let bytes = server.read_frame().unwrap();
+                        let Frame::Chunk(pos, _) = decode(&bytes).unwrap() else {
+                            panic!("expected chunk before checkpoint");
+                        };
+                        assert_eq!(pos.file_index, file_index);
+                    }
+                    server.write_frame(checkpoint).unwrap();
+                    if let Some(reply) = last {
+                        assert_eq!(server.read_frame().unwrap(), [END]);
+                        server.write_frame(reply).unwrap();
+                    }
+                });
+                let result = send_on(
+                    TransferLink::new(client, Caps::TRANSFER_CHECKPOINTS),
+                    &manifest,
+                    opener,
+                    start,
+                    || Ok(()),
+                    |_| Ok(()),
+                );
+                peer.join().unwrap();
+                result
+            });
+            if last == Some(&[ACK][..]) {
+                sent.unwrap();
+            } else {
+                assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_group_flushes_only_the_verified_prefix_before_resume() {
+        let _serial = serial();
+        for caps in [Caps::empty(), Caps::TRANSFER_CHECKPOINTS] {
+            resume_incomplete_group(caps);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resume_incomplete_group(caps: Caps) {
+        let link = Link::new();
+        let tree = Tree::new(
+            (0..5)
+                .map(|n| (format!("f{n}"), Some(vec![0xAB])))
+                .collect(),
+        );
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().canonicalize().unwrap();
+        let mut receiver = tree.receiver(&root);
+        let (mut client, server) = link.data(1);
+        for index in 0..3 {
+            client.write_frame(&chunk(index, 0, 1)).unwrap();
+        }
+        client.write_frame(&[END]).unwrap();
+        let mut reports = Vec::new();
+        let error = receive_with_progress(
+            TransferLink::new(server, caps),
+            &mut receiver,
+            || Ok(()),
+            |n| reports.push(n),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(reports.is_empty());
+        assert!(!receiver.sync_pending());
+        assert_eq!(resume_to_wire(receiver.position()), Some((3, 0)));
+        assert!(receiver.publish("out").is_err());
+        let (mut client, server) = link.data(2);
+        for index in 3..5 {
+            client.write_frame(&chunk(index, 0, 1)).unwrap();
+        }
+        client.write_frame(&[END]).unwrap();
+        receive_with_progress(
+            TransferLink::new(server, caps),
+            &mut receiver,
+            || Ok(()),
+            |n| reports.push(n),
+        )
+        .unwrap();
+        assert_eq!(client.read_frame().unwrap(), [ACK]);
+        assert_eq!(reports, vec![2]);
+        assert!(!receiver.sync_pending());
+        receiver.publish("out").unwrap();
+        tree.assert_published(&root, "out");
+    }
+
+    #[test]
+    fn cancelled_checkpoint_resumes_from_the_first_unverified_file() {
+        let _serial = serial();
+        let link = Link::new();
+        let tree = checkpoint_tree();
+        let manifest = tree.manifest();
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().canonicalize().unwrap();
+        let mut receiver = tree.receiver(&root);
+        let stop_after = manifest.total_file_bytes() - 1;
+        let caps = Caps::TRANSFER_CHECKPOINTS;
+        for attempt in 1..=2 {
+            let (client, server) = link.data(attempt);
+            let log = OpenLog::default();
+            let opener = log.opener(tree.dir.path().to_path_buf());
+            let start = receiver.position();
+            let (sent, received) = thread::scope(|scope| {
+                let receiving = scope.spawn(|| {
+                    let bytes = std::cell::Cell::new(0);
+                    receive_with_progress(
+                        TransferLink::new(server, caps),
+                        &mut receiver,
+                        || {
+                            if attempt == 1 && bytes.get() == stop_after {
+                                Err(io::ErrorKind::ConnectionAborted.into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |n| bytes.set(bytes.get() + n),
+                    )
+                });
+                let sent = send_on(
+                    TransferLink::new(client, caps),
+                    &manifest,
+                    opener,
+                    start,
+                    || Ok(()),
+                    |_| Ok(()),
+                );
+                (sent, receiving.join().unwrap())
+            });
+            if attempt == 1 {
+                assert!(sent.is_err());
+                assert_eq!(
+                    received.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionAborted
+                );
+                assert_eq!(resume_to_wire(receiver.position()), Some((66, 0)));
+                assert_eq!(log.opened().last(), Some(&65));
+            } else {
+                sent.unwrap();
+                received.unwrap();
+                assert_eq!(log.opened(), vec![66]);
+            }
+        }
+        receiver.publish("out").unwrap();
+        tree.assert_published(&root, "out");
+    }
+
+    #[test]
+    fn verification_failure_at_a_checkpoint_keeps_the_next_source_closed() {
+        let _serial = serial();
+        let link = Link::new();
+        let tree = checkpoint_tree();
+        let manifest = tree.manifest();
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().canonicalize().unwrap();
+        let mut hashes = tree.hashes();
+        // Index 65 is the 64th non-empty file. Directory 1 has no hash.
+        hashes[64][0] ^= 1;
+        let mut receiver =
+            Receiver::begin(&root, tree.manifest(), hashes, manifest.total_file_bytes()).unwrap();
+        let log = OpenLog::default();
+        let opener = log.opener(tree.dir.path().to_path_buf());
+        let (client, server) = link.data(1);
+        let caps = Caps::TRANSFER_CHECKPOINTS;
+        thread::scope(|scope| {
+            let receiving = scope.spawn(|| {
+                receive_with_progress(
+                    TransferLink::new(server, caps),
+                    &mut receiver,
+                    || Ok(()),
+                    |_| {},
+                )
+            });
+            let sent = send_on(
+                TransferLink::new(client, caps),
+                &manifest,
+                opener,
+                receiver_position(&manifest),
+                || Ok(()),
+                |_| Ok(()),
+            );
+            assert!(sent.is_err());
+            assert_eq!(
+                receiving.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        });
+        assert_eq!(log.opened().last(), Some(&65));
+        assert!(!receiver.is_complete());
+        no_stage_left(&root);
     }
 
     #[test]

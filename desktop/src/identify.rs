@@ -416,8 +416,7 @@ mod tests {
     }
 }
 
-/// Tes capability/ACL. Daftar perintah = `permissions/commands.rs`, berkas yang
-/// sama dengan yang dibaca `build.rs`; daftar handler diambil dari teks `app_handler!` di main.rs.
+/// Cocokkan manifest dan izin jendela utama dengan perintah rilis.
 #[cfg(test)]
 mod capability_tests {
     use serde_json::Value;
@@ -466,24 +465,13 @@ mod capability_tests {
 
     #[test]
     fn manifest_commands_equal_the_registered_handlers() {
-        let main = include_str!("main.rs");
-        let body = main
-            .split("generate_handler![")
-            .nth(1)
-            .and_then(|r| r.split(']').next())
-            .and_then(|r| r.split('$').next())
-            .expect("app_handler! di main.rs");
-        let mut handlers: BTreeSet<String> = body
-            .split(',')
-            .filter_map(|t| t.trim().strip_prefix("cmd_"))
-            .filter_map(|t| t.split("::").nth(1))
-            .map(|n| n.trim().to_string())
+        let paths = crate::release_command_paths();
+        let handlers: BTreeSet<_> = paths
+            .iter()
+            .map(|path| path.rsplit("::").next().unwrap().trim())
             .collect();
-        // identify_monitors didaftarkan lewat `$extra` di register().
-        assert!(main.contains("identify::identify_monitors"));
-        handlers.insert("identify_monitors".into());
-        let manifest: BTreeSet<String> = APP_COMMANDS.iter().map(|s| s.to_string()).collect();
-        assert_eq!(manifest, handlers);
+        assert_eq!(handlers.len(), paths.len(), "duplicate command name");
+        assert_eq!(handlers, APP_COMMANDS.iter().copied().collect());
     }
 
     #[test]
@@ -552,12 +540,7 @@ mod capability_tests {
             diagnostics: Default::default(),
             startup_notices: Default::default(),
         };
-        let app = mock_builder()
-            .invoke_handler(tauri::generate_handler![
-                crate::cmd_control::take_over,
-                crate::cmd_state::app_state,
-                crate::cmd_state::set_listening
-            ])
+        let app = crate::register_for_test(mock_builder())
             .manage(rt)
             .build(tauri::generate_context!(test = true))
             .expect("aplikasi tiruan");
@@ -575,7 +558,11 @@ mod capability_tests {
                     callback: tauri::ipc::CallbackFn(0),
                     error: tauri::ipc::CallbackFn(1),
                     url: webview.url().unwrap(),
-                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({ "on": true })),
+                    body: tauri::ipc::InvokeBody::Json(if cmd == "set_listening" {
+                        serde_json::json!({ "on": true })
+                    } else {
+                        serde_json::json!({})
+                    }),
                     headers: Default::default(),
                     invoke_key: tauri::test::INVOKE_KEY.to_string(),
                 },
@@ -587,6 +574,13 @@ mod capability_tests {
 
         assert!(passed(call("main", "take_over")));
         assert!(passed(call("main", "set_listening")));
+        // Status kosong harus menghasilkan galat dari handler, bukan penolakan izin.
+        assert_eq!(
+            call("main", "recover_control"),
+            Err(serde_json::to_value(crate::ipc::state_unavailable()).unwrap())
+        );
+        assert!(denied(call("identify-1", "recover_control")));
+        assert!(denied(call("lain", "recover_control")));
         assert!(denied(call("identify-1", "app_state")));
         assert!(denied(call("identify-1", "take_over")));
         assert!(denied(call("lain", "take_over")));

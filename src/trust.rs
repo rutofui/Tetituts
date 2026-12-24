@@ -25,6 +25,7 @@ pub struct TrustedPeer {
     pub name: String,
     pub perms: Perms,
     pub options: PeerOptions,
+    pub awaiting_peer_os: bool,
     pub addresses: Vec<String>,
     /// Pairing awaits confirmation. Control and data channels still accept `pending` peers.
     pub pending: bool,
@@ -70,6 +71,7 @@ impl TrustedPeer {
                 swap_ctrl_cmd: false,
                 files: Default::default(),
             },
+            awaiting_peer_os: false,
             addresses: Vec::new(),
             pending: false,
             added_at,
@@ -90,6 +92,11 @@ impl TrustedPeer {
                 "The peer ID does not match the certificate fingerprint",
             ));
         }
+        // Before release-to-send was added, a saved edge_send explicitly
+        // requested immediate contact. Preserve that choice on upgrade.
+        let mut files = record.files;
+        files.on_contact = files.edge_send && !record.release_at_edge;
+        files.edge_send |= record.release_at_edge;
         Ok(Self {
             id: record.id,
             cert,
@@ -100,8 +107,9 @@ impl TrustedPeer {
                 swap_ctrl_cmd: record.swap_ctrl_cmd,
                 // Older versions could retain options after pairing without
                 // file access. Discard those options before any later grant.
-                files: record.files.for_permissions(record.perms),
+                files: files.for_permissions(record.perms),
             },
+            awaiting_peer_os: record.awaiting_peer_os,
             addresses: record.addresses.clone(),
             pending: record.pending,
             added_at: record.added_at,
@@ -110,6 +118,10 @@ impl TrustedPeer {
 
     /// Convert to a `peers.json` entry with standard padded Base64 in `cert_b64`.
     pub fn to_record(&self) -> PeerRecord {
+        let mut files = self.options.files;
+        let release_at_edge = files.edge_send && !files.on_contact;
+        files.edge_send &= files.on_contact;
+        files.on_contact = false;
         PeerRecord {
             id: self.id,
             name: self.name.clone(),
@@ -118,7 +130,9 @@ impl TrustedPeer {
             addresses: self.addresses.clone(),
             auto_connect: self.options.auto_connect,
             swap_ctrl_cmd: self.options.swap_ctrl_cmd,
-            files: self.options.files,
+            awaiting_peer_os: self.awaiting_peer_os,
+            files,
+            release_at_edge,
             pending: self.pending,
             added_at: self.added_at,
         }
@@ -350,6 +364,25 @@ mod tests {
     }
 
     #[test]
+    fn release_at_edge_survives_restart_and_cannot_send_on_contact_after_rollback() {
+        let mut p = peer("laptop");
+        p.perms.files_send = true;
+        p.options.files.edge_send = true;
+        for on_contact in [false, true] {
+            p.options.files.on_contact = on_contact;
+            let json = serde_json::to_value(p.to_record()).unwrap();
+            let old_send = json["files"]["edge_send"].as_bool().unwrap_or(false);
+            assert_eq!(old_send, on_contact);
+            assert!(json["files"].get("on_contact").is_none());
+            let record = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                TrustedPeer::from_record(&record).unwrap().options,
+                p.options
+            );
+        }
+    }
+
+    #[test]
     fn loading_an_old_record_drops_file_options_without_corresponding_grants() {
         let mut record = peer("laptop").to_record();
         record.files.accept_direct = true;
@@ -357,7 +390,7 @@ mod tests {
         record.files.edge_send = true;
         record.perms.files_send = true;
         let p = TrustedPeer::from_record(&record).unwrap();
-        assert!(p.options.files.edge_send);
+        assert!(p.options.files.edge_send && p.options.files.on_contact);
         assert!(!p.options.files.accept_direct && !p.options.files.allow_drop);
         record.perms.files_send = false;
         let p = TrustedPeer::from_record(&record).unwrap();

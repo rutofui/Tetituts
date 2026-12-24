@@ -6,7 +6,7 @@ use super::{Kind, Parked, Start, XferPart, MAX_BINDS, MAX_PARKED_PER_PEER, MAX_P
 use crate::engine::api::{HookCtx, JobTx};
 use crate::link::ControlBinding;
 use crate::proto::{DeviceId, OfferId, RouteClass};
-use crate::transfer_channel;
+use crate::transfer_channel::{self, TransferLink};
 use crate::transfer_manifest::{EntryKind, ValidatedManifest};
 use crate::transfer_mgr::{DataFailure, DataReject, JobFlags, TokenBucket, PROGRESS_INTERVAL};
 use crate::transport::{Connection, ShutdownHandle};
@@ -142,12 +142,7 @@ impl XferPart {
         cx.spawn(
             "xfer-dial",
             Box::new(move |tx| {
-                // N-2: batal dicek tepat sebelum dial.
-                let res = if flags.is_cancelled() {
-                    Err(cancelled())
-                } else {
-                    dialer.open(offer)
-                };
+                let res = dialer.open_cancellable(offer, &flags.cancel);
                 tx.send(Box::new(Job::Dialed {
                     offer,
                     peer,
@@ -201,11 +196,12 @@ impl XferPart {
         let base = bytes_before(&manifest, resume);
         let bucket = self.bucket(peer);
         let auth = authorizer(vec![binding], flags.clone());
+        let conn = TransferLink::new(conn, cx.negotiated_caps(peer));
         cx.spawn(
             "xfer-send",
             Box::new(move |tx| {
                 let report = Reporter::new(tx.clone(), offer, peer, gen, attempt, base);
-                let res = transfer_channel::send_with(
+                let res = transfer_channel::send_on(
                     conn,
                     &manifest,
                     |i, _| source.open(i),
@@ -245,6 +241,7 @@ impl XferPart {
         let pos = transfer_channel::resume_to_wire(receiver.position());
         let base = run.manifest.as_ref().map_or(0, |m| bytes_before(m, pos));
         let auth = authorizer(vec![binding], flags);
+        let conn = TransferLink::new(conn, cx.negotiated_caps(peer));
         cx.spawn(
             "xfer-receive",
             Box::new(move |tx| {
@@ -298,11 +295,13 @@ impl XferPart {
         // The receiver's lease controls relay pacing. Progress belongs to the sender.
         let bucket = self.bucket(to);
         let auth = authorizer(vec![b1, b2], flags.clone());
+        let from_conn = TransferLink::new(from_conn, cx.negotiated_caps(peer));
+        let to_conn = TransferLink::new(to_conn, cx.negotiated_caps(to));
         cx.spawn(
             "xfer-relay",
             Box::new(move |tx| {
                 let report = Reporter::new(tx.clone(), offer, peer, gen, attempt, base);
-                let res = transfer_channel::relay_with(
+                let res = transfer_channel::relay_on(
                     from_conn,
                     to_conn,
                     &manifest,

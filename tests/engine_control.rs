@@ -31,6 +31,61 @@ fn key_up(n: u16) -> Input {
 }
 
 #[test]
+fn live_availability_permission_loss_returns_control_and_reapproval_keeps_the_connection() {
+    use tetituts::{ports::SinkCaps, proto::Caps};
+    let receiver = TestPeer::new("receiver");
+    let driver = TestPeer::new("driver");
+    pair_with(
+        &receiver,
+        &driver,
+        PairOpts {
+            host_perms: control(),
+            make_controller: true,
+            ..Default::default()
+        },
+    );
+    wait_session(&driver, &receiver);
+    apply_layout(&driver, &[receiver.id]);
+    driver.call_ok(Cmd::Focus(FocusTarget::Peer(receiver.id)));
+    driver.expect_state("initial focus", |s| s.focus.mode == FocusMode::Remote);
+    let session = driver.peer_view(receiver.id).unwrap().session.unwrap();
+    let expect = |ready: bool| {
+        driver.expect_state("live input availability", |s| {
+            s.peers.iter().any(|p| {
+                p.id == receiver.id && p.online && p.caps.contains(Caps::CONTROL_TARGET) == ready
+            })
+        });
+        let view = driver.peer_view(receiver.id).unwrap();
+        assert_eq!(view.session.as_deref(), Some(session.as_str()));
+        assert_eq!(
+            view.caps
+                .contains(Caps::POINTER_ABSOLUTE | Caps::BROADCAST_TARGET),
+            ready
+        );
+        assert!(view.their_perms.control);
+    };
+    receiver.sink.set_caps(SinkCaps::default());
+    driver.expect_state("control released on loss of access", |s| {
+        s.focus.mode == FocusMode::Local
+    });
+    expect(false);
+    receiver.sink.set_caps(SinkCaps {
+        keyboard: true,
+        buttons: true,
+        scroll: true,
+        pointer_absolute: true,
+    });
+    expect(true);
+    driver.call_ok(Cmd::Focus(FocusTarget::Peer(receiver.id)));
+    driver.expect_state("fresh focus after reapproval", |s| {
+        s.focus.mode == FocusMode::Remote
+    });
+    type_on(&driver, key(7));
+    type_on(&driver, key_up(7));
+    assert!(poll_until(WAIT, || got(&receiver.sink).ends_with(&[key(7), key_up(7)])));
+}
+
+#[test]
 fn changing_controller_role_retires_the_old_session_before_focus_is_available() {
     let target = TestPeer::new("target");
     let driver = TestPeer::start(PeerOpts::new("driver").manual_clock());
@@ -622,8 +677,12 @@ fn target_lock_ends_the_lease_and_needs_a_new_focus_after_unlock() {
     assert!(never_controlled(&f, 0, QUIET));
     release(&f.controller, &[12]);
 
-    f.targets[0].session.emit(SessionEvent::Unlocked);
-    // Lease lama tidak hidup lagi; fokus harus dipilih ulang.
+    let target = &f.targets[0];
+    target.expect_state("target locked", |s| s.session_blocked);
+    target.session.emit(SessionEvent::Unlocked);
+    // Tunggu tujuan memproses sinyal sebelum meminta fokus baru.
+    let ready = target.expect_state("target unlocked", |s| !s.session_blocked);
+    assert!(ready.controlled_by.is_none());
     assert!(is_local(&f.controller.state()));
     focus_on(&f, 0);
     type_on(&f.controller, key(13));
@@ -821,4 +880,67 @@ fn edge_history_is_available_through_the_engine_handle() {
             .last()
             .is_some_and(|entry| entry.outcome == EdgeOutcome::Entered)
     }));
+}
+
+#[test]
+fn capture_retry_requires_a_failed_enabled_source_and_unlocked_session() {
+    use tetituts::engine::api::CaptureStatus;
+    let f = fleet(1);
+    let c = &f.controller;
+    c.expect_state("capture ready", |s| {
+        s.capture == Some(CaptureStatus::Running)
+    });
+    assert!(f.targets[0].call(Cmd::RetryCapture).is_err());
+    assert!(c.call(Cmd::RetryCapture).is_err());
+    c.source
+        .emit(Captured::Stopped(tetituts::ports::StopReason::Fatal));
+    c.expect_state("failure visible", |s| {
+        s.capture == Some(CaptureStatus::Failed)
+    });
+    let count = c.source.start_count();
+    c.session.emit(SessionEvent::Locked);
+    c.expect_state("locked", |s| s.session_blocked);
+    assert!(c.call(Cmd::RetryCapture).is_err());
+    assert_eq!(c.source.start_count(), count);
+    c.session.emit(SessionEvent::Unlocked);
+    c.expect_state("unlocked", |s| !s.session_blocked);
+    c.call_ok(Cmd::RetryCapture);
+    assert!(c.call(Cmd::RetryCapture).is_err());
+    c.expect_state("restarted once", |s| {
+        s.capture == Some(CaptureStatus::Running)
+    });
+    assert_eq!(c.source.start_count(), count + 1);
+    assert!(is_local(&c.state()));
+    focus_on(&f, 0);
+    type_on(c, key(5));
+    assert!(wait_got(&f.targets[0].sink, WAIT, key(5)));
+    release(c, &[5]);
+}
+
+#[test]
+fn retrying_remote_input_requires_a_closed_session_and_a_local_user() {
+    use tetituts::ports::RemoteInputStatus as Status;
+    let f = fleet(1);
+    let t = &f.targets[0];
+    assert!(t.call(Cmd::RetryRemoteInput).is_err());
+    t.sink.set_remote_input(Status::PermissionDenied);
+    t.expect_state("denied", |s| {
+        s.remote_input == Some(Status::PermissionDenied)
+    });
+    t.session.emit(SessionEvent::Locked);
+    t.expect_state("locked", |s| s.session_blocked);
+    assert!(t.call(Cmd::RetryRemoteInput).is_err());
+    t.session.emit(SessionEvent::Unlocked);
+    t.expect_state("unlocked", |s| !s.session_blocked);
+    t.call_ok(Cmd::RetryRemoteInput);
+    assert!(t.call(Cmd::RetryRemoteInput).is_err());
+    t.expect_state("pending", |s| s.remote_input == Some(Status::Starting));
+    for status in [Status::Ready, Status::Paused, Status::Unsupported] {
+        t.sink.set_remote_input(status);
+        t.expect_state("retry unavailable", |s| s.remote_input == Some(status));
+        assert!(t.call(Cmd::RetryRemoteInput).is_err());
+    }
+    t.sink.set_remote_input(Status::Failed);
+    t.expect_state("closed", |s| s.remote_input == Some(Status::Failed));
+    t.call_ok(Cmd::RetryRemoteInput);
 }

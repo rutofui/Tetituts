@@ -301,6 +301,7 @@ fn pair_worker(
             });
         }
     };
+    let mut first_send = !inbound;
     let mut watching = false;
     // Frame non-Abort yang ditahan sampai `Read` (keputusan lokal). Pengamatan
     // berlanjut agar EOF/galat tetap tertangkap; antrean dibatasi.
@@ -346,6 +347,10 @@ fn pair_worker(
                         {
                             return;
                         }
+                        #[cfg(any(test, feature = "testkit"))]
+                        if held.is_empty() && msg == PairMsg::Confirm {
+                            ev.buffered_pair_confirms.fetch_add(1, Ordering::SeqCst);
+                        }
                         held.push_back(msg);
                     }
                     Err(e) => return fail(e),
@@ -355,6 +360,12 @@ fn pair_worker(
             Some(PairCmd::Close) => return conn.finish_pairing(),
             Some(PairCmd::Watch) => watching = true,
             Some(PairCmd::Send(msgs, request)) => {
+                if first_send {
+                    first_send = false;
+                    if let Err(e) = conn.check_pairing_rejection() {
+                        return fail(e);
+                    }
+                }
                 for msg in msgs {
                     if let Err(e) =
                         encode_pair_frame(&msg, request).and_then(|b| conn.write_frame(&b))

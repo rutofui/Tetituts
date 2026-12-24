@@ -147,14 +147,12 @@ impl tetituts::ports::InputSink for LazySink {
 pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
     // `SetSystemCursor` berlaku global dan bertahan setelah proses mati: pulihkan sisa proses
     // sebelumnya sekarang (bukan baru saat `Source::start`), dan saat panik bila tersembunyi.
-    cursor::restore_system_cursors();
+    cursor::recover_interrupted();
     static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
     PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if cursor::is_hidden() {
-                cursor::restore_system_cursors();
-            }
+            cursor::emergency_restore();
             prev(info);
         }));
     });

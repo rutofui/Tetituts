@@ -1,8 +1,13 @@
+import { element, liveStatus } from "../lib/dom.js";
+import { isComposingKey } from "../lib/keyboard.js";
+import { resultListener } from "../lib/state.js";
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
 import { displayIndex } from "../lib/displays.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
 
 const PREVIEW_DELAY_MS = 100;
+const PREVIEW_TIMEOUT_MS = 5000;
+const MAX_HISTORY = 50;
 const SNAP_VIEW_PX = 10; // ambang snap dalam piksel peta; dibagi skala jadi satuan logis
 const STEP = 10; // panah: 10 piksel logis
 const BIG_STEP = 100; // Shift+panah
@@ -10,10 +15,107 @@ const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDo
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const emptyDoc = () => ({ version: 2, devices: [], unplaced: [], unplaced_monitors: [] });
 
+// A preview response can outlive the panel that requested it.
+let lastPreviewId = Date.now();
+
+const int32 = n => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647;
+const uint32 = n => Number.isInteger(n) && n >= 0 && n <= 4294967295;
+const counter = n => Number.isSafeInteger(n) && n >= 0;
+const peerId = id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
+const deviceRef = id => id === "self" || peerId(id);
+const monitorRef = value => Array.isArray(value) && value.length === 2 && deviceRef(value[0]) && typeof value[1] === "string";
+const sizePair = value => Array.isArray(value) && value.length === 2 && value.every(uint32);
+function validConflict(c) {
+  switch (c?.type) {
+    case "overlap": return monitorRef(c.a) && monitorRef(c.b);
+    case "monitor_resized": return monitorRef(c.monitor) && sizePair(c.was) && sizePair(c.now);
+    case "monitor_unplaced": case "duplicate_monitor": case "invalid_rect": return monitorRef(c.monitor);
+    case "device_unplaced": case "duplicate_device": return deviceRef(c.device);
+    default: return typeof c?.type === "string" && c.type.length > 0;
+  }
+}
+
+// The engine can place a newly detected monitor relative to the first
+// matching screen on that computer. Resolve references without creating any
+// routes in the editor. Only a backend response may supply a crossing.
+function routeScreens(doc, detected, conflicts, deviceKey) {
+  const screens = new Map();
+  const key = (device, id) => deviceKey(device) + ":" + id;
+  const unplaced = new Set(doc.unplaced_monitors.map(m => key(m.device, m.id)));
+  const sizes = new Map(conflicts.filter(c => c.type === "monitor_resized").map(c => [key(...c.monitor), c.now]));
+  const live = new Map(detected.map(d => [deviceKey(d.device), d.monitors]));
+  for (const d of doc.devices) {
+    const current = live.get(deviceKey(d.device)) ?? [];
+    const byId = new Map(current.map(m => [m.id, m]));
+    let offset;
+    for (const m of d.monitors) {
+      const id = key(d.device, m.id);
+      if (!m.id || screens.has(id)) continue;
+      const [w, h] = sizes.get(id) ?? [m.w, m.h];
+      const x = d.x + m.x, y = d.y + m.y;
+      screens.set(id, { x, y, w, h });
+      const found = byId.get(m.id);
+      if (!offset && found?.w && found.h) offset = { x: x - found.x, y: y - found.y };
+    }
+    const origin = offset ?? d;
+    for (const m of current) {
+      const id = key(d.device, m.id);
+      if (m.id && !screens.has(id) && !unplaced.has(id)) {
+        screens.set(id, { x: origin.x + m.x, y: origin.y + m.y, w: m.w, h: m.h });
+      }
+    }
+  }
+  return ref => screens.get(key(...ref));
+}
+
+function validPreview({ routes, conflicts }, doc, detected, deviceKey) {
+  if (!Array.isArray(routes) || !Array.isArray(conflicts) || !conflicts.every(validConflict)) return false;
+  if (!routes.length) return true;
+  const screen = routeScreens(doc, detected, conflicts, deviceKey);
+  return routes.every(r => {
+    if (!monitorRef(r?.from) || !monitorRef(r.to) || deviceKey(r.from[0]) === deviceKey(r.to[0]) ||
+        !Number.isSafeInteger(r.start) || !Number.isSafeInteger(r.end) || r.start >= r.end) return false;
+    const a = screen(r.from), b = screen(r.to);
+    if (!a?.w || !a.h || !b?.w || !b.h) return false;
+    const within = (left, right) => left <= r.start && r.end <= right;
+    const vertical = within(Math.max(a.y, b.y), Math.min(a.y + a.h, b.y + b.h));
+    const horizontal = within(Math.max(a.x, b.x), Math.min(a.x + a.w, b.x + b.w));
+    switch (r.side) {
+      case "left": return a.x === b.x + b.w && vertical;
+      case "right": return a.x + a.w === b.x && vertical;
+      case "top": return a.y === b.y + b.h && horizontal;
+      case "bottom": return a.y + a.h === b.y && horizontal;
+      default: return false;
+    }
+  });
+}
+
+// Preserve legitimate conflicts such as zero-sized saved monitors. Check
+// metadata before it can enter the next layout_apply as a revision or base.
+const utf8 = new TextEncoder();
+const positioned = item => int32(item?.x) && int32(item.y);
+const validScreens = (group, detected = false) => deviceRef(group?.device) && Array.isArray(group.monitors)
+  && group.monitors.every(m => typeof m?.id === "string" && positioned(m) && uint32(m.w) && uint32(m.h)
+    && (!detected || (utf8.encode(m.id).length <= 64 && uint32(m.scale_milli) && typeof m.primary === "boolean")));
+const validSync = sync => sync == null || (counter(sync.revision) && counter(sync.updated_at_ms)
+  && peerId(sync.origin) && (sync.auto === undefined || typeof sync.auto === "boolean"));
+const validProfile = p => p == null || (counter(p.count) && typeof p.remembered === "boolean" && typeof p.restored === "boolean");
+function validLayout(view, deviceKey, fallbackDetected) {
+  const doc = view?.doc;
+  const detected = view?.detected === undefined ? fallbackDetected : view.detected;
+  return doc?.version === 2 && validSync(doc.sync) && validProfile(view.profile)
+    && Array.isArray(doc.devices) && doc.devices.every(d => positioned(d) && validScreens(d))
+    && Array.isArray(doc.unplaced) && doc.unplaced.every(peerId)
+    && Array.isArray(doc.unplaced_monitors)
+    && doc.unplaced_monitors.every(m => deviceRef(m?.device) && typeof m.id === "string")
+    && Array.isArray(detected) && detected.every(d => validScreens(d, true))
+    && validPreview(view, doc, detected, deviceKey);
+}
+
 export function mount(root, ctx) {
   const dom = root.ownerDocument;
   const h = (tag, attrs = {}, ...kids) => {
-    const e = dom.createElement(tag);
+    const e = element(dom, tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (k === "text") e.textContent = v;
       else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v === true ? "" : v);
@@ -31,7 +133,16 @@ export function mount(root, ctx) {
   let dead = false;
   let req = 0;
   let timer = null;
+  let previewDeadline = null;
+  const undo = [], redo = [];
+  // Compare a fresh token across asynchronous reads and writes. A monitor
+  // can reconnect, then disconnect again before the old reply arrives.
+  // Equivalent consecutive snapshots (e.g. transfer progress) keep the token.
   let lastStateLayout = null;
+  let displayRead = null;
+  let layoutWrite = null;
+  let numbering = null;
+  const keepDraft = Symbol("keep draft");
   let lastPresentation = null;
   let selected = "";
   let groupOptions = "";
@@ -45,19 +156,36 @@ export function mount(root, ctx) {
   let confirmBase = null;
   const lastSig = new Map(); // deviceKey -> monSig terakhir yang tidak kosong
 
-  const status = h("p", { role: "status", tabindex: "-1", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
-  const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, role: "status", hidden: true });
+  const status = h("p", { ...liveStatus, tabindex: "-1", "data-status": true, text: "Loading layout…" });
+  const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, ...liveStatus, hidden: true });
   const btn = (action, text) => h("button", { type: "button", "data-action": action, text });
+  const bUndo = btn("undo", "Undo");
+  const bRedo = btn("redo", "Redo");
+  bUndo.setAttribute("aria-keyshortcuts", "Control+Z Meta+Z");
+  bRedo.setAttribute("aria-keyshortcuts", "Control+Shift+Z Meta+Shift+Z Control+Y");
+  const history = h("div", { class: "layout-history", role: "group", "aria-label": "Draft history" }, bUndo, bRedo);
   const bApply = btn("apply", "Apply");
   const bCancel = btn("cancel", "Cancel");
   const bOverride = btn("override", "Replace latest with my draft");
   const bAuto = btn("auto-arrange", "Auto-arrange");
   const bIdentify = btn("identify", "Show monitor numbers");
+  const bLoad = btn("retry-load", "Reload displays");
+  bLoad.hidden = true;
+  const readLayout = async () => {
+    const layout = await ctx.ipc.waitForRead(ctx.ipc.invoke("layout_get"));
+    if (!validLayout(layout, deviceKey)) throw new Error(loaded
+      ? "The display list is incomplete. Your draft is still here. Try again in a moment."
+      : "The display list is incomplete. Select Reload displays to try again.");
+    return layout;
+  };
   const monitors = h("div", { class: "layout-monitors" });
   const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
   const crossingKey = h("span", { class: "layout-crossing-key", text: "Cursor crossing", hidden: true });
   const emptyMap = h("p", { class: "layout-empty", text: "No monitors in this layout yet." });
-  const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, role: "status", hidden: true });
+  const bRetry = btn("retry-preview", "Check again");
+  const previewMessage = h("p", { ...liveStatus });
+  const previewProblem = h("div", { class: "layout-check-error", hidden: true }, previewMessage, bRetry);
+  const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, ...liveStatus, hidden: true });
   const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Monitor layout map" }, emptyMap, crossingKey, monitors, overlay);
   const legend = h("ul", { class: "layout-legend", "aria-label": "Monitor numbers by device", hidden: true });
   const devList = h("ul", { "data-devices": true, "aria-label": "Devices" });
@@ -70,8 +198,10 @@ export function mount(root, ctx) {
   const hint = h("p", { class: "layout-hint", text: "Drag screens together until the edges touch, or use the arrows. Screens on one computer move together." });
   const profileHint = h("span", { "data-profile-hint": true, hidden: true,
     text: " Apply saves this arrangement for the current displays. It returns when you reconnect them." });
-  hint.append(profileHint);
-  const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge);
+  const moveHint = h("span", { id: "layout-move-keys", class: "sr-only",
+    text: ` Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.` });
+  hint.append(profileHint, moveHint);
+  const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge, history);
   const positionLabel = h("span", { id: "layout-position-label" });
   const positions = ["Left", "Right", "Above", "Below"].map(label => {
     const side = label.toLowerCase();
@@ -96,8 +226,8 @@ export function mount(root, ctx) {
     h("span", { text: "Move" }), group, size, h("div", { class: "layout-arrows" }, ...arrows));
   group.addEventListener("change", () => selectGroup(group.value));
   const save = h("div", { class: "layout-save" }, bCancel, bApply, bOverride);
-  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, save);
-  const footer = h("div", { class: "layout-footer" }, noRoute, conflictList, unplaced, details);
+  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bLoad, save);
+  const footer = h("div", { class: "layout-footer" }, previewProblem, noRoute, conflictList, unplaced, details);
   root.replaceChildren(header, hint, map, legend, position, controls, toolbar, footer);
 
   const say = (text, error = false) => {
@@ -125,17 +255,20 @@ export function mount(root, ctx) {
   const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
-  // Offer one-click placement only when both screens match the current hardware.
+  // With several computers, placement always acts on the selected one.
+  // Both ends need a single screen that matches the current hardware.
   // This describes the draft's geometry. Crossing routes still come from the engine.
   function screenPair(rects) {
     if (!loaded || !st?.me?.id || incoming || active.conflicts.length || shown.conflicts.length ||
-        !baseDetected || active.detected.length !== 2 || draft.devices.length !== 2 || rects.length !== 2 ||
+        !baseDetected || active.detected.length !== draft.devices.length || draft.devices.length < 2 ||
         draft.unplaced.length || draft.unplaced_monitors.length) return null;
     const local = rects.find(r => deviceKey(r.device) === "self");
-    const other = rects.find(r => deviceKey(r.device) !== "self");
+    const other = rects.find(r => deviceKey(r.device) !== "self" &&
+      (draft.devices.length === 2 || r.device === selected));
     const remote = other && peer(other.device);
     if (!local || !remote?.online || remote.pending_pair) return null;
-    for (const r of rects) {
+    for (const r of [local, other]) {
+      if (rects.filter(item => item.device === r.device).length !== 1) return null;
       const list = active.detected.find(d => deviceKey(d.device) === deviceKey(r.device))?.monitors;
       if (list?.length !== 1 || list[0].id !== r.id || list[0].w !== r.w || list[0].h !== r.h ||
           r.w <= 0 || r.h <= 0) return null;
@@ -148,9 +281,22 @@ export function mount(root, ctx) {
       if (other.y + other.h === local.y) side = "above";
       if (other.y === local.y + local.h) side = "below";
     }
-    return { local, other, side };
+    return { local, other, side, rects };
+  }
+  function placement({ local, other, side: current, rects }, side) {
+    if (side === current) return other; // Preserve custom offsets on the current edge.
+    const x = local.x + (side === "left" ? -other.w : side === "right" ? local.w : Math.trunc((local.w - other.w) / 2));
+    const y = local.y + (side === "above" ? -other.h : side === "below" ? local.h : Math.trunc((local.h - other.h) / 2));
+    const target = { ...other, x, y };
+    const occupied = rects.find(r => r.device !== other.device && overlap(r, target));
+    return { x, y, occupied };
   }
   function updatePosition(rects) {
+    // Showing a new row during a drag would change the projection under the pointer.
+    if (drag) {
+      for (const { b } of positions) b.setAttribute("aria-disabled", "true");
+      return;
+    }
     const pair = screenPair(rects);
     const restoreFocus = !pair && position.contains(dom.activeElement);
     position.hidden = !pair;
@@ -159,22 +305,31 @@ export function mount(root, ctx) {
     const label = `Where is ${nameOf(pair.other.device)} relative to this computer?`;
     if (positionLabel.textContent !== label) positionLabel.textContent = label;
     for (const { side, b } of positions) {
+      const { occupied } = placement(pair, side);
       b.setAttribute("aria-pressed", String(side === pair.side));
-      b.setAttribute("aria-disabled", String(busy || !!drag));
+      b.setAttribute("aria-disabled", String(busy || !!occupied));
+      if (occupied) {
+        const message = `${b.textContent} is occupied by ${nameOf(occupied.device)}`;
+        b.setAttribute("aria-label", message);
+        b.setAttribute("data-tooltip", message);
+      } else {
+        b.removeAttribute("aria-label");
+        b.removeAttribute("data-tooltip");
+      }
     }
   }
   function positionPeer(side) {
     if (dead || busy || drag) return;
     const pair = screenPair(rectsNow());
-    if (!pair || pair.side === side) return; // Keep a custom offset on the current edge.
-    const { local, other } = pair;
-    const x = local.x + (side === "left" ? -other.w : side === "right" ? local.w : Math.trunc((local.w - other.w) / 2));
-    const y = local.y + (side === "above" ? -other.h : side === "below" ? local.h : Math.trunc((local.h - other.h) / 2));
+    if (!pair || pair.side === side) return;
+    const { other } = pair;
+    const { x, y, occupied } = placement(pair, side);
+    if (occupied) return say(`${nameOf(occupied.device)} is already there. Choose another side or drag the display to a free spot.`, true);
     selectGroup(other.device);
     setDraft(shift(draft, other.device, x - other.x, y - other.y));
     sayDraft();
   }
-  function selectGroup(id) {
+  function selectGroup(id, rects = rectsNow()) {
     selected = id;
     if (group.value !== selected) group.value = selected;
     for (const { card } of cardNodes.values()) {
@@ -186,6 +341,7 @@ export function mount(root, ctx) {
       else row.removeAttribute("data-selected");
     }
     for (const b of arrows) b.setAttribute("aria-disabled", String(!selected || busy || !!drag));
+    updatePosition(rects);
   }
   function updateGroups(rects) {
     controls.hidden = !rects.length;
@@ -197,7 +353,7 @@ export function mount(root, ctx) {
       group.replaceChildren(h("option", { value: "", text: "Select a device" }),
         ...options.map(([value, text]) => h("option", { value, text })));
     }
-    selectGroup(ids.includes(selected) ? selected : "");
+    selectGroup(ids.includes(selected) ? selected : "", rects);
   }
   // Keep full names and session labels outside the projected rectangles, even
   // for a portrait screen or a group too small to hold anything but a number.
@@ -223,7 +379,7 @@ export function mount(root, ctx) {
         ...(receiving ? [h("span", { "data-badge": "receiver", text: receiving })] : []),
         ...missing.map(id => {
           const remove = btn("remove-display", `Remove ${screenLabel(device, id)}`);
-          remove.setAttribute("aria-label", `Remove undetected ${screenLabel(device, id)} from ${name} in this draft`);
+          remove.setAttribute("aria-label", `${remove.textContent} from ${name} in this draft. Display not detected.`);
           remove.setAttribute("data-tooltip", "Remove this undetected display from the draft. Select Apply to save.");
           remove.disabled = busy || !!incoming;
           remove.addEventListener("click", () => removeDisplay(device, id));
@@ -282,7 +438,10 @@ export function mount(root, ctx) {
     routesHeading.hidden = !shown.routes.length;
     const online = active.detected.filter((d) => d.monitors.length && !isOffline(d.device) && placedDevices.has(deviceKey(d.device)));
     const reachable = new Set(["self"]);
-    if (loaded && !drag && !shown.pending && online.some((d) => deviceKey(d.device) === "self")) {
+    previewProblem.hidden = bRetry.hidden = !shown.error;
+    if (shown.error && shown.error !== previewMessage.textContent) previewMessage.textContent = shown.error;
+    bRetry.setAttribute("aria-disabled", String(busy || !!drag));
+    if (loaded && !drag && !shown.pending && !shown.error && online.some((d) => deviceKey(d.device) === "self")) {
       let count;
       do {
         count = reachable.size;
@@ -319,7 +478,8 @@ export function mount(root, ctx) {
         ? `${nameOf(r.device)} · This computer` : nameOf(r.device);
       let entry = cardNodes.get(key);
       if (!entry) {
-        const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id });
+        const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id,
+          "aria-describedby": "layout-move-keys" });
         const title = h("strong");
         const bRecv = h("span", { "data-badge": "receiver" });
         const bOff = h("span", { "data-badge": "offline", text: "Offline" });
@@ -344,7 +504,11 @@ export function mount(root, ctx) {
       entry.card.setAttribute("data-y", String(r.y));
       entry.card.setAttribute("data-w", String(r.w));
       entry.card.setAttribute("data-h", String(r.h));
-      entry.card.setAttribute("aria-label", `${label}, ${dName}${receiving ? ", " + receiving : ""}${controller ? ", controller" : ""}${availability ? ", " + availability.toLowerCase() : ""}${colliding ? ", overlapping" : ""}. Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.`);
+      // Keep the monitor number and badge together for speech input.
+      const caption = [label, colliding ? "Overlap" : receiving || availability].filter(Boolean).join(" ");
+      const details = [dName, controller && "controller", colliding && receiving,
+        (colliding || receiving) && availability].filter(Boolean).join(", ");
+      entry.card.setAttribute("aria-label", `${caption}, ${details}`);
       const bSig = `${receiving}:${availability}:${colliding ? 1 : 0}`;
       if (entry.sig !== bSig) {
         entry.sig = bSig;
@@ -359,7 +523,7 @@ export function mount(root, ctx) {
           kids.push(entry.bOff);
         }
         if (colliding) kids.push(entry.bCol);
-        entry.card.replaceChildren(...kids);
+        entry.card.replaceChildren(...kids.flatMap((node, i) => i ? [dom.createTextNode(" "), node] : [node]));
       }
       Object.assign(entry.card.style, { left: `${v.x}px`, top: `${v.y}px`, width: `${v.w}px`, height: `${v.h}px` });
       nextNodes.set(key, entry);
@@ -373,7 +537,6 @@ export function mount(root, ctx) {
     if (explicitFocus && cards[focusKey]) selected = cards[focusKey].getAttribute("data-device");
     updateLegend(devices, receiver);
     updateGroups(rects);
-    updatePosition(rects);
     if (cards[focusKey] !== dom.activeElement) cards[focusKey]?.focus?.();
 
     devList.replaceChildren(
@@ -389,7 +552,8 @@ export function mount(root, ctx) {
     );
 
     crossingKey.hidden = !shown.routes.length;
-    overlay.replaceChildren(...shown.routes.map((rt) => routeBar(rt, rects)));
+    const screen = shown.routes.length && routeScreens(draft, active.detected, shown.conflicts, deviceKey);
+    overlay.replaceChildren(...shown.routes.map(rt => routeBar(rt, screen(rt.from))));
     routeList.replaceChildren(
       ...shown.routes.map((rt) => h("li", { text: `${monName(rt.from)} → ${monName(rt.to)}, ${rt.side} edge` })),
     );
@@ -409,7 +573,11 @@ export function mount(root, ctx) {
     const syncMeta = isDraft ? null : active.doc?.sync;
     const profile = active.profile;
     profileHint.hidden = !profile;
-    if (profile && !isDraft && !incoming) {
+    const changedMonitors = incoming && displaysChanged(incoming);
+    if (incoming) {
+      syncBadge.textContent = changedMonitors ? "Displays changed. Reload to continue." : "A newer layout is available. Your draft is preserved.";
+      syncBadge.hidden = false;
+    } else if (profile && !isDraft) {
       const label = profile.restored ? "Display profile restored"
         : profile.remembered ? "Display profile saved" : "New display combination";
       const count = profile.count > 0 ? ` · ${profile.count} saved ${profile.count === 1 ? "profile" : "profiles"}` : "";
@@ -428,17 +596,36 @@ export function mount(root, ctx) {
       syncBadge.textContent = "";
       syncBadge.hidden = true;
     }
-    const canAutoArrange = !busy && (active.detected ?? []).some((d) => Array.isArray(d.monitors) && d.monitors.length > 0);
+    bUndo.setAttribute("aria-disabled", String(busy || !!drag || !undo.length));
+    bRedo.setAttribute("aria-disabled", String(busy || !!drag || !redo.length));
+    const canAutoArrange = !busy && !drag && (active.detected ?? []).some((d) => Array.isArray(d.monitors) && d.monitors.length > 0);
     bAuto.setAttribute("aria-disabled", canAutoArrange ? "false" : "true");
     // aria-disabled, bukan disabled: tombol terfokus yang di-disable menjatuhkan fokus ke body. Klik saat
     // busy ditolak oleh guard di handler.
     // Tanpa perubahan, Terapkan dan Batal tidak melakukan apa pun: tampilkan nonaktif.
-    bOverride.hidden = !incoming;
+    if (layoutWrite?.delayed) {
+      bOverride.hidden = true;
+      bApply.hidden = false;
+      bApply.textContent = "Check saved layout";
+      bCancel.textContent = "Keep editing";
+      bCancel.setAttribute("aria-disabled", "false");
+      bApply.setAttribute("aria-disabled", String(layoutWrite.checking));
+      if (layoutWrite.checking) bApply.setAttribute("aria-busy", "true");
+      else bApply.removeAttribute("aria-busy");
+      if (a === bOverride) bApply.focus?.();
+      return;
+    }
+    if (bApply.textContent !== "Apply") bApply.textContent = "Apply";
+    bApply.hidden = !!incoming;
+    bOverride.hidden = !incoming || !!changedMonitors;
+    if ((a === bApply && bApply.hidden) || (a === bOverride && bOverride.hidden)) {
+      (incoming ? bCancel : bApply).focus?.();
+    }
     bOverride.textContent = confirmBase ? "Confirm replacement" : "Replace latest with my draft";
     bCancel.textContent = incoming ? "Reload latest layout" : "Cancel";
-    bOverride.disabled = busy;
+    bOverride.setAttribute("aria-disabled", String(busy || !!drag));
     const idle = busy || (!isDraft && !incoming);
-    bApply.setAttribute("aria-disabled", String(idle));
+    bApply.setAttribute("aria-disabled", String(idle || !!incoming || !!drag));
     bCancel.setAttribute("aria-disabled", String(idle));
   }
 
@@ -450,7 +637,7 @@ export function mount(root, ctx) {
   }
 
   // Sorotan = segmen dari backend; panel hanya memosisikan berdasarkan koordinat start/end global.
-  function routeBar(rt, rects) {
+  function routeBar(rt, r) {
     const bar = h("div", {
       class: "layout-route",
       "data-route": true,
@@ -458,7 +645,7 @@ export function mount(root, ctx) {
       "data-to-device": rt.to[0], "data-to-monitor": rt.to[1],
       "data-side": rt.side, "data-start": rt.start, "data-end": rt.end,
     });
-    const r = rects.find((m) => m.device === rt.from[0] && m.id === rt.from[1]);
+    // Draw against the same physical edge that passed preview validation.
     if (r) {
       const horizontal = rt.side === "left" || rt.side === "right";
       const edge = rt.side === "right" ? r.x + r.w : rt.side === "bottom" ? r.y + r.h : horizontal ? r.x : r.y;
@@ -481,21 +668,76 @@ export function mount(root, ctx) {
     return next;
   };
 
-  function schedulePreview() {
+  function invalidatePreviews() {
     clearTimeout(timer);
-    shown = { routes: [], conflicts: [], pending: true };
-    timer = setTimeout(() => {
-      timer = null;
-      if (dead) return;
-      const r = ++req;
-      ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
-    }, PREVIEW_DELAY_MS);
+    clearTimeout(previewDeadline);
+    timer = previewDeadline = null;
+    req = ++lastPreviewId;
   }
-  function setDraft(next, focusKey) {
+  function previewFailed(r) {
+    if (dead || req !== r || !shown.pending || drag || busy) return;
+    invalidatePreviews();
+    shown = { routes: [], conflicts: [], error: "Could not check cursor crossing edges. Your layout is still here." };
+    render();
+  }
+  function schedulePreview(immediate = false) {
+    invalidatePreviews();
+    shown = { routes: [], conflicts: [], pending: true };
+    const r = req;
+    const send = async () => {
+      timer = null;
+      if (dead || r !== req || drag || busy) return;
+      previewDeadline = setTimeout(() => previewFailed(r), PREVIEW_TIMEOUT_MS);
+      previewDeadline.unref?.();
+      try {
+        const ready = previews.active || await previews.ready(PREVIEW_TIMEOUT_MS);
+        if (dead || req !== r || drag || busy || !shown.pending) return;
+        if (!ready) return previewFailed(r);
+        shown.sent = true;
+        await ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) });
+      } catch { previewFailed(r); }
+    };
+    if (immediate) send();
+    else timer = setTimeout(send, PREVIEW_DELAY_MS);
+  }
+
+  // Each completed gesture is one reversible operation. History belongs
+  // to the current edit only, never to a newer layout from the engine.
+  function setDraft(next, focusKey, before = draft, immediate = false) {
+    if (canon(next) !== canon(before)) {
+      undo.push(before);
+      if (undo.length > MAX_HISTORY) undo.shift();
+      redo.length = 0;
+      confirmBase = null;
+    }
     draft = next;
-    schedulePreview();
+    schedulePreview(immediate);
     render(focusKey);
   }
+  function restoreDraft(from, to) {
+    if (dead || busy || drag || !from.length) return;
+    to.push(draft);
+    draft = from.pop();
+    confirmBase = null;
+    if (dirty()) schedulePreview();
+    else {
+      invalidatePreviews();
+      shown = { routes: active.routes, conflicts: active.conflicts };
+    }
+    render();
+    sayDraft();
+  }
+  function clearHistory() {
+    undo.length = redo.length = 0;
+  }
+  bUndo.addEventListener("click", () => restoreDraft(undo, redo));
+  bRedo.addEventListener("click", () => restoreDraft(redo, undo));
+  bRetry.addEventListener("click", () => {
+    if (dead || drag || busy || !shown.error) return;
+    schedulePreview(true);
+    render();
+    status.focus?.();
+  });
   function removeDisplay(device, id) {
     if (dead || drag || busy || incoming || !displays.missing(device, id)) return;
     const next = clone(draft);
@@ -524,12 +766,11 @@ export function mount(root, ctx) {
   // Pesan status mengikuti draf yang sama dengan tombol Terapkan/Batal: gerakan yang kembali ke
   // posisi tersimpan tidak diumumkan sebagai perubahan.
   const sayDraft = () => say(dirty() ? "Changes are unsaved." : "Restored the saved layout.");
-  // Buang semua jawaban pratinjau yang masih beredar.
-  const invalidatePreviews = () => { clearTimeout(timer); timer = null; req++; };
-
-  const stopPreview = ctx.ipc.listen(ctx.ipc.EVENTS.layout_preview, (ev) => {
-    if (dead || !ev || ev.req !== req || timer || drag) return; // hanya req terbaru
-    shown = { routes: ev.routes ?? [], conflicts: ev.conflicts ?? [] };
+  const previews = resultListener(ctx.ipc, ctx.ipc.EVENTS.layout_preview, ev => {
+    if (dead || ev?.req !== req || drag || busy || !shown.sent) return;
+    if (!validPreview(ev, draft, active.detected, deviceKey)) return previewFailed(req);
+    invalidatePreviews();
+    shown = { routes: ev.routes, conflicts: ev.conflicts };
     render();
   });
 
@@ -541,7 +782,13 @@ export function mount(root, ctx) {
   function load(l) {
     if (dead) return;
     incoming = confirmBase = null;
+    if (!loaded) {
+      if (dom.activeElement === bLoad) bAuto.focus?.();
+      bLoad.hidden = true;
+      say("");
+    }
     loaded = true;
+    clearHistory();
     if (status.textContent === "Loading layout…") say("");
     setActive(l);
     baseDetected = Array.isArray(l.detected) ? clone(l.detected) : null;
@@ -554,21 +801,37 @@ export function mount(root, ctx) {
   // Layar perangkat yang sama berubah (monitor dicolok/dicabut, resolusi): draf lama tidak lagi
   // cocok dengan monitor nyata. Perangkat yang hanya muncul/hilang (peer daring/luring, daftar
   // kosong) bukan perubahan layar, kecuali ia kembali dengan monitor yang berbeda.
-  const monSig = (d) => JSON.stringify(d.monitors.map((m) => [m.id, m.x, m.y, m.w, m.h]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+  const monSig = d => JSON.stringify(d.monitors
+    .map(m => [m.id, m.x, m.y, m.w, m.h, m.scale_milli, m.primary])
+    .sort((a, b) => a[0].localeCompare(b[0])));
   const displaysChanged = (l) => (l.detected ?? []).some((d) => {
     const old = lastSig.get(deviceKey(d.device));
     return !!old && !!d.monitors?.length && old !== monSig(d);
   });
+  function preserveMonitorChange(layout) {
+    if (!layout || !displaysChanged(layout)) return false;
+    incoming = layout;
+    confirmBase = null;
+    say("The monitors changed. Your draft is preserved. Reload the latest layout before editing these displays.");
+    return true;
+  }
   function receive(l) {
+    if (layoutWrite?.delayed && canon(l.doc) === canon(layoutWrite.payload.doc)) layoutWrite.finish(l);
     if (!drag && !busy && !dirty() && !incoming) return load(l);
     const changed = displaysChanged(l) || JSON.stringify(l.doc) !== JSON.stringify(active.doc);
     const topologyChanged = baseDetected && l.detected && JSON.stringify(l.detected) !== JSON.stringify(baseDetected);
     if (changed || topologyChanged) {
       incoming = l;
       confirmBase = null;
-      say("Layout changed on this or another device. Your draft is preserved. Reload the latest layout or replace it with your draft.");
+      say(displaysChanged(l)
+        ? "The monitors changed. Your draft is preserved. Reload the latest layout before editing these displays."
+        : "Layout changed on this or another device. Your draft is preserved. Reload the latest layout or replace it with your draft.");
     } else {
-      if (incoming) sayDraft();
+      if (incoming) {
+        sayDraft();
+        // Reload becomes Cancel. A second activation must not discard the draft.
+        if (dom.activeElement === bCancel) status.focus?.();
+      }
       incoming = confirmBase = null;
       setActive(l);
     }
@@ -590,7 +853,15 @@ export function mount(root, ctx) {
       startShown: clone(shown),
       view: computeView(rectsNow()),
     };
-    map.setPointerCapture?.(ev.pointerId);
+    invalidatePreviews();
+    try {
+      map.setPointerCapture?.(ev.pointerId);
+    } catch {
+      drag = null;
+      if (shown.pending) schedulePreview();
+      say("Could not start moving the display. Drag again or use the arrow keys.", true);
+      return;
+    }
     selectGroup(device);
     for (const e of cardNodes.values()) if (e.card.getAttribute("data-device") === device) e.card.classList?.add?.("dragging");
     ev.preventDefault?.();
@@ -621,6 +892,7 @@ export function mount(root, ctx) {
     if (map.hasPointerCapture?.(pointerId)) map.releasePointerCapture(pointerId);
     const focusTarget = `${device}:${monitor ?? valid.devices.find((d) => d.device === device)?.monitors[0]?.id}`;
     if (!cancel && !moved) {
+      if (shown.pending) schedulePreview();
       render(focusTarget);
       return;
     }
@@ -628,11 +900,12 @@ export function mount(root, ctx) {
       draft = start;
       invalidatePreviews();
       shown = dirty() ? startShown : { routes: active.routes, conflicts: active.conflicts };
+      if (shown.pending) schedulePreview();
       render(focusTarget);
       say("Move canceled.");
       return;
     }
-    setDraft(valid, focusTarget);
+    setDraft(valid, focusTarget, start);
     if (invalid) say("The monitors overlap. Restored the previous position.", true);
     else sayDraft();
   }
@@ -640,13 +913,22 @@ export function mount(root, ctx) {
     map.addEventListener(type, (ev) => { if (drag && ev.pointerId === drag.pointerId) finishDrag(cancel); });
   }
   const onKey = (ev) => {
-    if (ev.key === "Escape" && drag) { ev.preventDefault?.(); finishDrag(true); }
+    if (ev.defaultPrevented || isComposingKey(ev)) return;
+    if (ev.key === "Escape" && drag) { ev.preventDefault?.(); finishDrag(true); return; }
+    if (root.hidden || !root.contains(ev.target) || ev.altKey ||
+        !(ev.ctrlKey || ev.metaKey) || ev.target?.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target?.tagName)) return;
+    const key = ev.key?.toLowerCase();
+    if (key !== "z" && !(key === "y" && ev.ctrlKey && !ev.shiftKey)) return;
+    ev.preventDefault?.();
+    if (key === "y" || ev.shiftKey) restoreDraft(redo, undo);
+    else restoreDraft(undo, redo);
   };
   dom.addEventListener("keydown", onKey);
 
   function nudge(ev, device, key) {
     const v = KEYS[ev.key];
-    if (!v || busy || drag) return;
+    if (!v || busy || drag || ev.defaultPrevented || isComposingKey(ev)) return;
     ev.preventDefault?.();
     const step = ev.altKey ? 1 : ev.shiftKey ? BIG_STEP : STEP;
     selectGroup(device);
@@ -748,36 +1030,158 @@ export function mount(root, ctx) {
     ));
     next.unplaced = [...new Set([...(active.doc.unplaced ?? []), ...(draft.unplaced ?? [])])]
       .filter((id) => !next.devices.some((d) => deviceKey(d.device) === deviceKey(id)));
-    draft = next;
-    clearTimeout(timer);
-    timer = null;
-    shown = { routes: [], conflicts: [], pending: true };
-    const r = ++req;
     const first = next.devices[0];
-    render(`${first.device}:${first.monitors[0].id}`);
+    setDraft(next, `${first.device}:${first.monitors[0].id}`, draft, true);
     say(dirty() ? "Layout arranged. Select Apply to save it on this computer."
       : "The current layout already matches the detected monitors.");
-    ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
   }
 
   // --- tombol ---
   bAuto.addEventListener("click", autoArrange);
+  // Monitor geometry can be identical before and after a reconnect. A read
+  // started on the old session must still yield to the new session's snapshot.
+  function layoutStamp(layout, key = JSON.stringify(layout)) {
+    const sessions = layout.detected?.map(d => peer(d.device)?.session);
+    return { key, sessions: JSON.stringify(sessions) };
+  }
+  function guardLayoutReply() {
+    const atSubmit = lastStateLayout;
+    const connected = new Set(st?.peers?.filter(p => p.online).map(p => p.id));
+    // A direct reply can catch either half of a brief disconnect between
+    // identical snapshots. Keep the draft and the last reported routes until
+    // the workspace confirms a change in which computers have screens.
+    const visible = layout => new Set(layout.detected.filter(d => d.monitors.length).map(d => deviceKey(d.device)));
+    return layout => {
+      if (lastStateLayout !== atSubmit) return false;
+      if (!layout?.detected) return true;
+      const known = visible(incoming ?? active);
+      const reported = visible(layout);
+      for (const id of reported) if (!known.has(id) && isOffline(id)) return false;
+      for (const id of known) {
+        if (connected.has(id) && peer(id)?.online && !reported.has(id)) return false;
+      }
+      return true;
+    };
+  }
+
+  // A read can catch a temporary scale or primary-display change that
+  // never appears in the state stream. Verify it before dropping the draft.
+  async function reloadDisplays() {
+    const expected = incoming;
+    const current = guardLayoutReply();
+    const reading = displayRead = {};
+    busy = true;
+    bCancel.setAttribute("aria-busy", "true");
+    say("Checking the latest displays…");
+    render();
+    let loadedLatest = false;
+    try {
+      const latest = await readLayout();
+      if (dead) return;
+      // A conflict read can see a temporary scale or primary display
+      // change which never reached the event stream. A snapshot during
+      // reload may then match the old event exactly and still be newer
+      // than the read. Keep the draft if those two observations disagree.
+      const reported = reading.layout;
+      const disagrees = reported && (JSON.stringify(reported.detected) !== JSON.stringify(latest.detected) ||
+        JSON.stringify(reported.doc) !== JSON.stringify(latest.doc));
+      if (disagrees && expected === incoming && current(latest)) receive(reported);
+      if (disagrees || expected !== incoming || !current(latest)) {
+        say(incoming
+          ? "The displays changed again. Your draft is preserved. Review the layout before reloading."
+          : "The displays changed again. Your draft is preserved. Review it before applying.");
+        return;
+      }
+      // This read becomes the comparison point. A subsequent return to the
+      // previous scale or primary display is a new change, even on the same doc.
+      lastStateLayout = layoutStamp(latest);
+      load(latest);
+      loadedLatest = true;
+      say("Latest layout loaded.");
+    } catch {
+      if (!dead && expected === incoming) {
+        // A temporary monitor change may only have appeared in the conflict
+        // read. A full state report can restore the original screens even
+        // when this read failed and the session did not change.
+        if (reading.layout && current(reading.layout)) {
+          receive(reading.layout);
+          return;
+        }
+        if (lastStateLayout) lastStateLayout.recheck = true;
+        say("Could not confirm the latest displays. Your draft is preserved. Select Reload latest layout to try again.", true);
+      }
+    } finally {
+      displayRead = null;
+      if (!dead) {
+        busy = false;
+        bCancel.removeAttribute("aria-busy");
+        if (shown.pending) schedulePreview();
+        render();
+        if (loadedLatest) bAuto.focus?.();
+      }
+    }
+  }
+
+  // The write may have committed even if its receipt never arrives. Race
+  // the receipt with a read or a state event, never with another write.
+  async function checkSavedLayout(task) {
+    if (dead || task !== layoutWrite || task.checking) return;
+    task.delayed = task.checking = true;
+    const current = guardLayoutReply();
+    say("Saving is taking longer. Checking the saved layout…");
+    render();
+    const saved = await readLayout().catch(() => null);
+    if (dead || layoutWrite !== task) return;
+    const latest = saved && current(saved) ? saved : incoming;
+    const { base, base_detected, doc } = task.payload;
+    if (latest && canon(latest.doc) === canon(doc)) return task.finish(latest);
+    if (latest && (JSON.stringify(latest.doc) !== JSON.stringify(base) ||
+        (base_detected && JSON.stringify(latest.detected) !== JSON.stringify(base_detected)))) {
+      if (latest === saved) receive(latest);
+      return task.finish(keepDraft);
+    }
+    task.checking = false;
+    say("Could not confirm the save. Your draft is preserved. Check again or keep editing.", true);
+    render();
+  }
+
+  async function submitLayout(payload) {
+    const task = layoutWrite = { payload };
+    const checked = new Promise(resolve => { task.finish = resolve; });
+    task.timer = setTimeout(() => void checkSavedLayout(task), 5000);
+    task.timer.unref?.();
+    try {
+      const reply = await Promise.race([ctx.ipc.invoke("layout_apply", payload), checked]);
+      // An incomplete reply can cross the automatic check. Keep that read
+      // and its controls alive instead of starting a second verification.
+      if (task.checking && reply !== keepDraft &&
+          (!validLayout(reply, deviceKey, payload.base_detected) || canon(reply.doc) !== canon(payload.doc))) {
+        return await checked;
+      }
+      return reply;
+    } finally {
+      clearTimeout(task.timer);
+      layoutWrite = null;
+    }
+  }
+
   async function apply(base, detected, replacing = false) {
-    if (dead || busy) return;
+    if (dead || busy || (incoming && !replacing)) return;
     if (drag || collisions(rectsNow())) return say("Finish moving the monitor without overlaps before applying changes.", true);
     if (!incoming && !dirty()) return say("No changes to apply.");
     busy = true;
     const pending = replacing ? bOverride : bApply;
     pending.setAttribute("aria-busy", "true");
-    const atSubmit = lastStateLayout;
+    const currentReply = guardLayoutReply();
     invalidatePreviews();
     render();
     try {
       if (replacing) {
-        const latest = await ctx.ipc.invoke("layout_get");
+        const latest = await readLayout();
         if (dead) return;
-        if (lastStateLayout !== atSubmit || JSON.stringify(latest.doc) !== JSON.stringify(base) || JSON.stringify(latest.detected) !== JSON.stringify(detected)) {
-          if (lastStateLayout === atSubmit) receive(latest);
+        const current = currentReply(latest);
+        if (!current || JSON.stringify(latest.doc) !== JSON.stringify(base) || JSON.stringify(latest.detected) !== JSON.stringify(detected)) {
+          if (current) receive(latest);
           say("The layout changed again. Review it before confirming replacement.");
           return;
         }
@@ -787,10 +1191,39 @@ export function mount(root, ctx) {
           return;
         }
       }
-      const res = await ctx.ipc.invoke("layout_apply", { base: clone(base), base_detected: detected ? clone(detected) : null, doc: clone(draft) });
+      const res = await submitLayout({ base: clone(base), base_detected: detected ? clone(detected) : null, doc: clone(draft) });
       if (dead) return;
-      const newer = lastStateLayout !== atSubmit && incoming && JSON.stringify(incoming.doc) !== JSON.stringify(base);
-      load(newer ? incoming : { ...res, detected: res.detected ?? detected });
+      if (res === keepDraft) {
+        say("Your draft is preserved. The earlier save may still finish. Review the layout before applying again.");
+        return;
+      }
+      // The engine adds revision metadata but preserves the submitted geometry.
+      // A well-formed receipt for a different document cannot confirm this save.
+      if (preserveMonitorChange(incoming)) return;
+      if (validLayout(res, deviceKey, detected) && canon(res.doc) === canon(draft)) {
+        const latest = currentReply(res)
+          ? { ...res, detected: res.detected ?? detected }
+          : incoming ?? active;
+        if (canon(latest.doc) !== canon(draft)) {
+          say("Your changes were saved, but a newer layout arrived. Your draft is preserved. Review the latest layout.");
+          return;
+        }
+        if (preserveMonitorChange(latest)) return;
+        load(latest);
+      } else {
+        // The write might have succeeded. Check once without repeating it or
+        // letting a late read overwrite a newer event from another computer.
+        const saved = await readLayout().catch(() => null);
+        if (dead) return;
+        const current = currentReply(saved);
+        const latest = current ? saved : incoming ?? active;
+        if (preserveMonitorChange(incoming) || preserveMonitorChange(latest)) return;
+        if (!latest || canon(latest.doc) !== canon(draft)) {
+          if (saved && current) receive(saved);
+          return fail(new Error("Could not confirm the saved layout. Your draft is still here."));
+        }
+        load(latest);
+      }
       if (ctx.toast) {
         say("");
         ctx.toast("Layout applied on this computer.");
@@ -798,23 +1231,30 @@ export function mount(root, ctx) {
     } catch (e) {
       fail(e);
       if (e?.code === "layout_conflict") {
-        const atConflict = lastStateLayout;
         try {
-          const latest = await ctx.ipc.invoke("layout_get");
-          if (!dead && atConflict === lastStateLayout) receive(latest);
+          const latest = await readLayout();
+          if (!dead && currentReply(latest)) receive(latest);
         } catch (readError) { fail(readError); }
       }
     } finally {
       if (!dead) {
         busy = false;
         pending.removeAttribute("aria-busy");
+        bApply.removeAttribute("aria-busy");
+        if (shown.pending) schedulePreview();
         render();
       }
     }
   }
-  bApply.addEventListener("click", () => { void apply(active.doc, baseDetected); });
-  bOverride.addEventListener("click", () => {
-    if (dead || busy || !incoming) return;
+  bApply.addEventListener("click", event => {
+    if (dead || event.detail > 1) return;
+    if (layoutWrite?.delayed) return void checkSavedLayout(layoutWrite);
+    void apply(active.doc, baseDetected);
+  });
+  bOverride.addEventListener("click", event => {
+    // A double click is a single choice. A fresh pointer click has detail 1,
+    // while keyboard and assistive technology activations normally use 0.
+    if (event.detail > 1 || dead || busy || drag || !incoming || displaysChanged(incoming)) return;
     if (confirmBase !== incoming) {
       confirmBase = incoming;
       say("Replace the latest saved layout with this draft? Select Confirm replacement to apply.");
@@ -824,11 +1264,24 @@ export function mount(root, ctx) {
     confirmBase = null;
     void apply(incoming.doc, incoming.detected, true);
   });
-  bCancel.addEventListener("click", () => {
-    if (dead || busy) return;
-    if (incoming) { if (drag) finishDrag(true); load(incoming); say("Latest layout loaded."); bAuto.focus?.(); return; }
+  bCancel.addEventListener("click", event => {
+    if (dead || event.detail > 1) return;
+    if (layoutWrite?.delayed) return layoutWrite.finish(keepDraft);
+    if (busy) return;
+    if (incoming) {
+      if (drag) finishDrag(true);
+      if (displaysChanged(incoming) && lastStateLayout?.key !== JSON.stringify(incoming)) {
+        void reloadDisplays();
+        return;
+      }
+      load(incoming);
+      say("Latest layout loaded.");
+      bAuto.focus?.();
+      return;
+    }
     if (!drag && !dirty()) return;
     if (drag) finishDrag(true);
+    clearHistory();
     draft = clone(active.doc);
     shown = { routes: active.routes, conflicts: active.conflicts };
     invalidatePreviews();
@@ -836,13 +1289,28 @@ export function mount(root, ctx) {
     say("Changes canceled.");
   });
   bIdentify.addEventListener("click", async () => {
-    if (dead) return;
+    if (dead || bIdentify.hasAttribute("aria-busy")) return;
+    bIdentify.setAttribute("aria-busy", "true");
+    bIdentify.setAttribute("aria-disabled", "true");
+    const prior = status.textContent;
+    const task = numbering = {};
+    const finish = () => {
+      if (dead || numbering !== task) return false;
+      clearTimeout(task.timer);
+      numbering = null;
+      bIdentify.removeAttribute("aria-busy");
+      bIdentify.removeAttribute("aria-disabled");
+      return prior === status.textContent;
+    };
+    task.timer = setTimeout(() => {
+      if (finish()) say("Could not confirm the monitor numbers. Try Show monitor numbers again.", true);
+    }, 8000);
+    task.timer.unref?.();
     try {
       const r = await ctx.ipc.invoke("identify_monitors");
-      if (dead) return;
-      say(r?.count ? `Numbers shown on ${r.count} monitor${r.count === 1 ? "" : "s"}.` : "No monitors available to number.");
+      if (finish()) say(r?.count ? `Numbers shown on ${r.count} monitor${r.count === 1 ? "" : "s"}.` : "No monitors available to number.");
     } catch (e) {
-      fail(e);
+      if (finish()) fail(e);
     }
   });
 
@@ -851,17 +1319,41 @@ export function mount(root, ctx) {
     if (!dead && map.clientWidth && !drag) render();
   });
   resize?.observe(map);
-  ctx.ipc.invoke("layout_get").then((l) => {
-    if (dead) return;
-    if (!lastStateLayout) return receive(l);
-    if (!active.detected.length && l.detected && JSON.stringify(l.doc) === JSON.stringify(active.doc)) {
-      active.detected = l.detected;
-      baseDetected ??= clone(l.detected);
-      render();
+  async function loadInitial() {
+    if (dead || loaded || bLoad.hasAttribute("aria-busy")) return;
+    bLoad.setAttribute("aria-busy", "true");
+    bLoad.setAttribute("aria-disabled", "true");
+    say("Loading layout…");
+    try {
+      const l = await readLayout();
+      if (dead) return;
+      if (!lastStateLayout) return receive(l);
+      // A first snapshot can arrive before the initial monitor list. Use
+      // the same list for placement and for the save precondition. Never
+      // revive displays already disconnected by a subsequent snapshot.
+      if (!busy && !incoming && !lastSig.size && !active.detected.length && l.detected.length &&
+          JSON.stringify(l.doc) === JSON.stringify(active.doc)) {
+        setActive({ ...active, detected: l.detected });
+        baseDetected = clone(l.detected);
+        lastStateLayout = layoutStamp(l);
+        render();
+      }
+    } catch (e) {
+      // A full snapshot may already have supplied the missing layout.
+      if (dead || loaded) return;
+      bLoad.hidden = false;
+      say(e?.message || "Could not load the displays. Try again.", true);
+    } finally {
+      bLoad.removeAttribute("aria-busy");
+      bLoad.removeAttribute("aria-disabled");
     }
-  }, fail);
+  }
+  bLoad.addEventListener("click", loadInitial);
+  void loadInitial();
 
   return {
+    restartBlock: () => busy ? "Wait for the layout to finish saving."
+      : drag || dirty() ? "Apply or cancel your layout changes before restarting." : null,
     showDevice(id) {
       const target = deviceKey(id);
       for (const { card } of cardNodes.values()) {
@@ -869,7 +1361,8 @@ export function mount(root, ctx) {
         if (deviceKey(device) !== target) continue;
         selectGroup(device);
         if (target !== "self" && !position.hidden) {
-          return positions.find(p => p.b.getAttribute("aria-pressed") === "true")?.b ?? positions[0].b;
+          return positions.find(p => p.b.getAttribute("aria-pressed") === "true")?.b ??
+            positions.find(p => p.b.getAttribute("aria-disabled") !== "true")?.b ?? card;
         }
         return card;
       }
@@ -887,19 +1380,25 @@ export function mount(root, ctx) {
       const changed = signature !== lastPresentation;
       lastPresentation = signature;
       const key = state?.layout ? JSON.stringify(state.layout) : null;
-      if (key && key !== lastStateLayout) {
-        lastStateLayout = key;
-        return receive(state.layout);
+      if (key && (key === lastStateLayout?.key || validLayout(state.layout, deviceKey))) {
+        if (displayRead) displayRead.layout = state.layout;
+        const stamp = layoutStamp(state.layout, key);
+        if (key !== lastStateLayout?.key || stamp.sessions !== lastStateLayout.sessions || lastStateLayout.recheck) {
+          lastStateLayout = stamp;
+          return receive(state.layout);
+        }
       }
       if (changed) render();
     },
     unmount() {
       dead = true;
-      clearTimeout(timer);
-      timer = null;
+      clearTimeout(numbering?.timer);
+      layoutWrite?.finish(keepDraft);
+      invalidatePreviews();
+      clearHistory();
       cardNodes.clear();
       resize?.disconnect();
-      stopPreview();
+      previews.stop();
       dom.removeEventListener("keydown", onKey);
       root.replaceChildren();
     },

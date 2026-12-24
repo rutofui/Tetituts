@@ -53,7 +53,7 @@ const variants = [
   [{ type: "offered" }, /Waiting for the recipient/],
   [{ type: "accepted" }, /Offer accepted/],
   [{ type: "running" }, /In progress/],
-  [{ type: "suspended" }, /Disconnected. The transfer will resume./],
+  [{ type: "suspended" }, /Disconnected\. Keep both apps open to resume/],
   [{ type: "verified" }, /Verified/],
   [{ type: "conflict", entries: ["a.txt"] }, /Some names already exist in the destination folder/],
   [{ type: "failed", why: "disk penuh" }, /Failed: unknown reason/],
@@ -72,6 +72,20 @@ for (const [st, re] of variants) {
     }
   });
 }
+
+test("Transfer failures identify a full destination, a changed source and older peers without details", async () => {
+  for (const [why, expected] of [
+    ["no_space", /insufficient disk space on the receiving computer.*[Ff]ree up space/],
+    ["source_changed", /source files changed.*[Ss]end.*again/],
+    ["peer_error", /[Cc]heck Sharing on the other computer/],
+  ]) {
+    const m = await open(withTransfer({ type: "failed", why }));
+    const row = m.root.querySelector(`[data-transfer="${OFFER}"]`);
+    assert.match(txt(row), expected);
+    assert.doesNotMatch(txt(row), /will resume/);
+    m.panel.unmount();
+  }
+});
 
 test("arah, peer koneksi (lewat), nama, progres, laju, laju macet, tombol batal", async () => {
   let t = 1000;
@@ -105,6 +119,127 @@ test("event tetituts://transfer memperbarui progres", async () => {
   const m = await open();
   m.ipc.emit("tetituts://transfer", { type: "transfer", offer: OFFER, done: 157286400, total: 157286400, state: { type: "verified" } });
   assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /Verified/);
+});
+
+test("destination setup counts items without moving Cancel or reporting a save", () => withFocus(async () => {
+  for (const direction of ["send", "receive"]) {
+    const m = await open(withTransfer({ type: "accepted" }, {
+      direction, done: 0, total: 8192, destination_progress: { prepared: 0, total: 10000 },
+    }));
+    const card = () => m.root.querySelector("[data-transfer]");
+    const meter = card().querySelector("progress");
+    const cancel = one(card(), /^Cancel transfer$/);
+    assert.match(txt(card()), /Preparing the destination folder/);
+    assert.match(meter.getAttribute("aria-label"), /destination folder/);
+    assert.equal(meter.getAttribute("max"), "10000");
+    assert.equal(meter.getAttribute("value"), "0");
+    cancel.focus();
+    const next = structuredClone(m.s);
+    next.transfers[0].destination_progress.prepared = 4269;
+    m.panel.update(next);
+    assert.ok(card().querySelector("progress") === meter);
+    assert.ok(cancel.ownerDocument.activeElement === cancel);
+    assert.equal(meter.getAttribute("value"), "4269");
+    assert.equal(meter.getAttribute("aria-valuetext"), "Prepared 4269 of 10000 items");
+    assert.equal(card().querySelector("[data-progress]").textContent, "Prepared 4269 of 10000 items");
+    assert.equal(card().querySelector("[data-estimate]").textContent, "");
+    assert.doesNotMatch(txt(card()), /Saved|KB|100%|verified/i);
+    const ready = structuredClone(next);
+    delete ready.transfers[0].destination_progress;
+    m.panel.update(ready);
+    assert.doesNotMatch(txt(card()), /destination folder|Prepared 4269/);
+    assert.equal(card().querySelector("progress").getAttribute("max"), "8192");
+    assert.equal(card().querySelector("progress").hasAttribute("aria-valuetext"), false);
+    assert.ok(one(card(), /^Cancel transfer$/).ownerDocument.activeElement === one(card(), /^Cancel transfer$/));
+    m.panel.unmount();
+  }
+}));
+
+test("destination setup discards invalid counts and never leaks into data or retries", async () => {
+  const m = await open(withTransfer({ type: "accepted" }, { direction: "send", total: 0, done: 0 }));
+  const card = () => m.root.querySelector("[data-transfer]");
+  for (const counter of [{ prepared: 0, total: 0 }, { prepared: 4, total: 3 },
+    { prepared: -1, total: 2 }, { prepared: 0.5, total: 5 }, { prepared: 1, total: 1 }]) {
+    const state = structuredClone(m.s);
+    state.transfers[0].destination_progress = counter;
+    m.panel.update(state);
+    const meter = card().querySelector("progress");
+    if (counter.total === 1) {
+      assert.equal(meter.getAttribute("aria-valuetext"), "Prepared 1 of 1 item");
+    } else {
+      assert.equal(meter.hasAttribute("value"), false);
+      assert.equal(meter.hasAttribute("aria-valuetext"), false);
+    }
+    assert.doesNotMatch(txt(card()), /NaN|Infinity|saved|100%/i);
+  }
+  for (const type of ["running", "suspended", "accepted"]) {
+    m.ipc.emit("tetituts://transfer", { type: "transfer", offer: m.s.transfers[0].offer,
+      state: { type }, done: 4, total: 16 });
+    assert.doesNotMatch(txt(card()), /Prepared 1|destination folder/);
+    assert.equal(card().querySelector("progress").getAttribute("max"), "16");
+  }
+  m.panel.unmount();
+});
+
+test("destination setup timeout explains what to check before retrying", async () => {
+  const m = await open(withTransfer({ type: "failed", why: "setup_timeout" }, { direction: "send", relay: true }));
+  const result = txt(m.root.querySelector("[data-transfer]"));
+  assert.match(result, /destination folder/i);
+  assert.match(result, /space/i);
+  assert.doesNotMatch(result, /recipient did not respond|what was saved|setup_timeout/);
+  m.panel.unmount();
+});
+
+test("receiver shows save progress by item without moving keyboard focus or claiming success", () => withFocus(async () => {
+  const m = await open(withTransfer({ type: "verified" }, {
+    direction: "receive", done: 8192, total: 8192, saving: { processed: 0, total: 30 },
+  }));
+  const card = m.root.querySelector("[data-transfer]");
+  const meter = card.querySelector("progress");
+  const cancel = one(card, /^Cancel transfer$/);
+  assert.match(txt(card), /Verified\. Saving files/);
+  assert.match(meter.getAttribute("aria-label"), /Saving/);
+  assert.equal(meter.getAttribute("max"), "30");
+  assert.equal(meter.getAttribute("value"), "0");
+  cancel.focus();
+  const next = structuredClone(m.s);
+  next.transfers[0].saving.processed = 12;
+  m.panel.update(next);
+  assert.ok(m.root.querySelector("[data-transfer]") === card);
+  assert.ok(card.querySelector("progress") === meter);
+  assert.ok(cancel.ownerDocument.activeElement === cancel);
+  assert.equal(meter.getAttribute("value"), "12");
+  assert.equal(meter.getAttribute("aria-valuetext"), "Processed 12 of 30 items");
+  assert.equal(card.querySelector("[data-progress]").textContent, "Processed 12 of 30 items");
+  assert.equal(card.querySelector("[data-estimate]").textContent, "");
+  assert.doesNotMatch(txt(card), /100%|Saved 12|KB\/s/);
+  const conflict = structuredClone(next);
+  delete conflict.transfers[0].saving;
+  conflict.transfers[0].state = { type: "conflict", entries: ["taken.txt"] };
+  m.panel.update(conflict);
+  assert.ok(!m.root.querySelector("[data-transfer]").querySelector("progress"));
+  assert.doesNotMatch(txt(m.root), /Processed 12/);
+}));
+
+test("verified bytes never impersonate a save receipt, including older or invalid counters", async () => {
+  const m = await open(withTransfer({ type: "verified" }, { direction: "send", done: 3, total: 3 }));
+  const card = () => m.root.querySelector("[data-transfer]");
+  assert.match(txt(card()), /Waiting for the recipient to finish/);
+  assert.equal(card().querySelector("progress").hasAttribute("value"), false);
+  for (const saving of [{ processed: 1, total: 1 }, null, { processed: -1, total: 2 },
+    { processed: 9, total: 2 }, { processed: 0.5, total: 3 }, { processed: 0, total: 0 }]) {
+    const next = structuredClone(m.s);
+    Object.assign(next.transfers[0], { direction: "receive", saving });
+    m.panel.update(next);
+    const meter = card().querySelector("progress");
+    if (saving?.total === 1) {
+      assert.equal(meter.getAttribute("aria-valuetext"), "Processed 1 of 1 item");
+    } else {
+      assert.equal(meter.hasAttribute("value"), false);
+      assert.equal(meter.hasAttribute("aria-valuetext"), false);
+      assert.doesNotMatch(txt(card()), /100%|Processed|NaN/);
+    }
+  }
 });
 
 test("speed and ETA ignore duplicate bursts, pauses, unknown totals and completed bytes", async () => {
@@ -266,7 +401,9 @@ test("tawaran baru mengabari panel lain sekali dan mendahului konflik serta kont
   assert.equal(notices.length, 1);
   assert.match(notices[0].message, /Mac Mini.*Daftar\.pdf/);
   assert.deepEqual(notices[0].opts, { panel: "transfer", label: "View transfer", offer: newOffer.offer });
-  assert.ok(m.root.children[1].children[0].hasAttribute("data-transfers"));
+  const grid = m.root.querySelector('[class="transfer-grid"]');
+  assert.equal(grid.children[0].getAttribute("data-transfers"), "pending");
+  assert.equal(grid.children[0].querySelector('[id="tr-action-title"]').tagName, "H2");
   assert.equal(m.root.querySelector("[data-awaiting]").getAttribute("data-transfer"), newOffer.offer);
   m.root.hidden = false;
   s.transfers.push({ ...newOffer, offer: "dd".repeat(16) });
@@ -279,6 +416,7 @@ test("Done: 'Selesai' hanya untuk entri published", async () => {
   const st = raw.events.event_transfer.state;
   const m = await open(withTransfer(st));
   const rows = m.root.querySelectorAll("li[data-outcome]");
+  assert.match(txt(m.root), /Sent via Office PC/);
   assert.equal(rows.length, 3);
   const byEntry = Object.fromEntries(rows.map((r) => [r.getAttribute("data-entry"), r.textContent]));
   assert.match(byEntry["report.pdf"], /Saved as report \(2\)\.pdf/);
@@ -380,13 +518,76 @@ test("a relay interruption at the controller explains how to restart the transfe
 });
 
 test("transfer failure codes use readable explanations and a generic fallback", async () => {
-  for (const [why, re] of [["no_answer", /the recipient did not respond/], ["verify_failed", /file verification failed/], ["declined", /the recipient declined the offer/],
+  for (const [why, re] of [["no_answer", /Offer expired before confirmation arrived/], ["verify_failed", /file verification failed/], ["declined", /The recipient declined the offer/],
+    ["expired", /transfer timed out.*saved/],
+    ["peer_timeout", /timed out on the other computer.*saved/],
     ["constructor", /Failed: unknown reason/], ["io error: Permission denied (os error 13)", /Failed: unknown reason/], [undefined, /Failed: unknown reason/]]) {
     const m = await open(withTransfer({ type: "failed", why }));
     const body = txt(m.root);
     assert.match(body, re, why);
     assert.ok(!/constructor|Permission denied|function/.test(body), body);
   }
+});
+
+test("a declined offer is a final decision, not a cancellation or a failed transfer", async () => {
+  for (const extra of [
+    { direction: "send", counterparty: PC, peer: PC },
+    { direction: "send", counterparty: MAC, peer: PC, relay: true },
+    { direction: "receive", counterparty: PC, peer: PC },
+  ]) {
+    const m = await open(withTransfer({ type: "declined" }, extra));
+    try {
+      const card = m.root.querySelector("li[data-transfer]");
+      const expected = extra.direction === "receive" ? "You declined this offer." : "The recipient declined the offer.";
+      assert.equal(card.querySelector("[data-status]").textContent, expected);
+      assert.doesNotMatch(txt(card), /Failed|Canceled|Receiving |Sending |Forwarding |again to restart/);
+      assert.equal(buttons(card, /^(Accept|Decline|Cancel transfer)$/).length, 0);
+      assert.equal(one(m.root, /^Clear history$/).hidden, false);
+      one(card, /^Hide$/).click();
+      assert.equal(m.root.querySelector("li[data-transfer]"), null);
+    } finally { m.panel.unmount(); }
+  }
+});
+
+test("late confirmation does not blame the recipient or report a cancellation", async () => {
+  for (const [direction, relay] of [["send", false], ["send", true], ["receive", false], ["receive", true]]) {
+    const m = await open(withTransfer({ type: "failed", why: "no_answer" }, { direction, relay }));
+    try {
+      const card = m.root.querySelector("li[data-transfer]");
+      const status = card.querySelector("[data-status]").textContent;
+      assert.match(status, direction === "receive"
+        ? /Offer expired.*Ask the sender.*again/
+        : /Offer expired before confirmation arrived.*Check Sharing.*before sending again/);
+      assert.doesNotMatch(status, /Canceled|declined|restart the transfer|did not respond|before you replied/i);
+      assert.equal(buttons(card, /^(Accept|Decline|Cancel transfer)$/).length, 0);
+    } finally { m.panel.unmount(); }
+  }
+});
+
+test("transfer headings distinguish the sender, final destination and forwarding computer", async () => {
+  const receive = { direction: "receive", peer: PC, counterparty: PC, label: "draft.txt" };
+  const m = await open(withTransfer({ type: "offered" }, receive));
+  const heading = () => m.root.querySelector(`[data-transfer="${OFFER}"]`).querySelector("strong").textContent;
+  const update = (extra, type = "running") => {
+    Object.assign(m.s.transfers[0], extra, { state: { type } });
+    m.panel.update(structuredClone(m.s));
+  };
+  assert.equal(heading(), "Receiving from Office PC: draft.txt");
+  assert.doesNotMatch(m.root.querySelector("[data-announce]").textContent, /\?\./);
+  update({}, "done");
+  assert.equal(heading(), "Received from Office PC: draft.txt");
+  assert.doesNotMatch(m.root.querySelector("[data-announce]").textContent, /\.\./);
+  update({ counterparty: X, origin: { device: X, name: "Laptop B" } });
+  assert.equal(heading(), "Receiving from Laptop B via Office PC: draft.txt");
+  update({ direction: "send", origin: null, counterparty: MAC });
+  assert.equal(heading(), "Sending to Mac Mini via Office PC: draft.txt");
+  update({ relay: true, origin: { device: PC, name: "Untrusted alias" } });
+  assert.equal(heading(), "Forwarding from Office PC to Mac Mini: draft.txt");
+  update({ relay: false, origin: null, counterparty: PC }, "done");
+  assert.equal(heading(), "Sent to Office PC: draft.txt");
+  update({ counterparty: X }, "failed");
+  assert.equal(heading(), "Transfer to device 44444444 via Office PC: draft.txt");
+  m.panel.unmount();
 });
 
 test("origin/relay dari backend (kontrak aditif G3) dibaca bila ada", async () => {
@@ -399,6 +600,12 @@ test("origin/relay dari backend (kontrak aditif G3) dibaca bila ada", async () =
   s2.transfers[0].state = { type: "failed", why: "peer_gone" };
   m.panel.update(s2);
   assert.match(txt(m.root), /Failed: lost the connection to the device\. Send the files again to restart the transfer through the controller/);
+  for (const why of ["expired", "peer_timeout"]) {
+    m.panel.update({ ...s2, transfers: [{ ...s2.transfers[0], state: { type: "failed", why } }] });
+    assert.match(txt(m.root), /timed out.*Check what was saved/);
+    assert.doesNotMatch(txt(m.root), /Send the files again to restart/);
+  }
+  m.panel.unmount();
 });
 
 test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali", async () => {
@@ -417,6 +624,32 @@ test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali",
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send"), [{ cmd: "files_send", args: { peer: PC, relayed: false, paths: ["/tmp/a.txt", "/tmp/b.txt"] } }]);
   assert.match(txt(m.root), /Requested transfer of 2 items to Office PC/);
   assert.doesNotMatch(txt(m.root), /Offered 2 items/);
+});
+
+test("native drops track WebKit zoom and the monitor scale independently, even after resizing", async () => {
+  for (const session of ["x11", "wayland", "macos", "windows"]) {
+    const ipc = await lib("ipc");
+    const m = await open(s => {
+      s.settings.experimental.drag_native = true;
+      s.backends = { session };
+    }, {}, { on_file_drop: ipc.onFileDrop });
+    const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
+    m.doc.elementFromPoint = (x, y) => Math.abs(x - 317) < .01 && Math.abs(y - 104) < .01 ? zone() : null;
+    for (const [outerWidth, scale, dpr] of [[824, 1.2, 1.2], [1033, 1.4, 2.8], [660, .6, 1.2], [800, 1, 2]]) {
+      m.doc.defaultView = {
+        devicePixelRatio: dpr, outerWidth, innerWidth: Math.floor(outerWidth / scale),
+        visualViewport: { width: outerWidth / scale },
+      };
+      const units = session === "windows" ? dpr : scale;
+      const position = { x: 317 * units, y: 104 * units };
+      ipc.emit("tauri://drag-over", { position });
+      assert.ok(zone().hasAttribute("data-file-hover"), `${session} ${scale}x${dpr}`);
+      ipc.emit("tauri://drag-drop", { paths: ["/tmp/test.txt"], position });
+      assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC.*test.txt/);
+      one(m.root, /^Cancel sending$/).click();
+    }
+    m.panel.unmount();
+  }
 });
 
 test("native file events target the device at release using each WebView's coordinate units", async () => {
@@ -446,6 +679,34 @@ test("native file events target the device at release using each WebView's coord
     assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
     m.panel.unmount();
   }
+});
+
+test("dropping on a Sharing recipient always stages a review, while Home respects its setting", async t => {
+  const ipc = await lib("ipc");
+  const m = await open(s => { s.settings.experimental.drag_native = false; }, {}, { on_file_drop: ipc.onFileDrop });
+  t.after(() => m.panel.unmount());
+  const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
+  const position = { x: 40, y: 82 };
+  m.doc.elementFromPoint = () => zone().children[0];
+  ipc.emit("tauri://drag-over", { position });
+  assert.ok(zone().hasAttribute("data-file-hover"));
+  ipc.emit("tauri://drag-drop", { paths: ["/tmp/source.txt"], position });
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /Review 1 item for Office PC.*source.txt/);
+  assert.ok(!fkEl(m, "send|confirm").hasAttribute("aria-disabled"));
+
+  const home = m.doc.createElement("button");
+  home.setAttribute("data-file-recipient", PC);
+  m.doc.elementFromPoint = () => home;
+  ipc.emit("tauri://drag-drop", { paths: ["/tmp/other.txt"], position });
+  assert.ok(fkEl(m, "send|confirm").hasAttribute("aria-disabled"));
+
+  m.doc.elementFromPoint = () => zone();
+  m.s.peers[0].my_perms.files_send = false;
+  m.panel.update(m.s);
+  ipc.emit("tauri://drag-drop", { paths: ["/tmp/revoked.txt"], position });
+  fkEl(m, "send|confirm").click();
+  assert.ok(fkEl(m, "send|confirm").hasAttribute("aria-disabled"));
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
 });
 
 test("a device drop never silently switches between direct and relayed delivery", async () => {
@@ -852,6 +1113,11 @@ test("clipboard pause, status, and labels", async () => {
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").map((c) => c.args), [{ on: true }]);
   const s2 = structuredClone(m.s);
+  s2.clipboard = { paused: false, status: "timed_out" };
+  m.panel.update(s2);
+  const timeout = txt(m.root.querySelector("[data-clip-status]"));
+  assert.match(timeout, /timed out.*connection.*copy again/i);
+  assert.doesNotMatch(timeout, /access|permission/i);
   s2.clipboard = { paused: false, status: "applied" };
   m.panel.update(s2);
   assert.match(txt(m.root.querySelector("[data-clip-status]")), /Ready to paste/);
@@ -974,8 +1240,8 @@ test("N-4a/N-2: Terima -> accepted, fokus pindah ke kartu transfer; focus() mema
   });
 });
 
-for (const [action, state] of [["accept", "running"], ["decline", "cancelled"]]) {
-  test(`${action} keeps the focused offer visible as it moves to Transfers`, async () => {
+for (const [action, state] of [["accept", "running"], ["decline", "declined"], ["decline", "cancelled"]]) {
+  test(`${action} keeps the focused offer visible as it moves to Transfers (${state})`, async () => {
     await withDetachFocus(async () => {
       const m = await open(withTransfer({ type: "offered" }, { direction: "receive" }));
       const scrolled = [];
@@ -1120,6 +1386,74 @@ for (const previous of ["Rename", "Skip", "Skip all", "Retry all saves"]) {
   });
 }
 
+for (const [mode, event] of [
+  ["IME confirmation", { isComposing: true }],
+  ["IME commit with key code 229", { keyCode: 229, isComposing: false }],
+  ["held Enter", { repeat: true }],
+  ["an already handled Enter", { defaultPrevented: true }],
+]) {
+  test(`a file name stays editable after ${mode} until a separate Enter`, async () => {
+    await withFocus(async () => {
+      const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
+      try {
+        const field = () => m.root.querySelector('li[data-entry="a.txt"]').querySelector("input");
+        const apply = () => one(m.root, /^Apply choices$/);
+        const sent = () => m.ipc.calls().filter(c => c.cmd === "transfer_resolve");
+        const draft = field();
+        draft.focus();
+        draft.value = "しごと.txt";
+        draft.setSelectionRange(0, 3);
+        draft.dispatch("input");
+        let prevented = false;
+        draft.dispatch("keydown", { key: "Enter", ...event, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(apply().getAttribute("aria-disabled"), "true");
+        assert.equal(one(m.root, /^Rename$/).getAttribute("aria-pressed"), "false");
+        assert.ok(field() === draft, "keep the original input during composition");
+        assert.ok(m.doc.activeElement === draft, "keep the caret in the name field");
+        assert.deepEqual([draft.selectionStart, draft.selectionEnd], [0, 3]);
+        draft.value = "仕事.txt";
+        draft.dispatch("input");
+        draft.dispatch("keydown", { key: "Enter", preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.equal(apply().getAttribute("aria-disabled"), null);
+        assert.equal(sent().length, 0);
+        apply().click();
+        await tick();
+        assert.deepEqual(sent().map(c => c.args.actions), [[{ entry: "a.txt", action: { type: "rename", name: "仕事.txt" } }]]);
+      } finally {
+        m.panel.unmount();
+      }
+    });
+  });
+}
+
+test("a late Enter from the input method cannot confirm a file name", async t => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
+  t.after(() => m.panel.unmount());
+  const field = m.root.querySelector('li[data-entry="a.txt"]').querySelector("input");
+  const apply = () => one(m.root, /^Apply choices$/);
+  field.dispatch("compositionstart", { timeStamp: 100 });
+  field.value = "한글";
+  field.dispatch("input");
+  // WebKitGTK with IBus delivers the physical Return after the commit,
+  // but its timestamp still precedes both compositionend events.
+  field.dispatch("compositionend", { timeStamp: 206, data: "" });
+  field.dispatch("keydown", { key: "Process", keyCode: 229, timeStamp: 201 });
+  field.dispatch("compositionend", { timeStamp: 253, data: "글" });
+  field.dispatch("keydown", { key: "Enter", keyCode: 13, timeStamp: 200 });
+  assert.equal(apply().getAttribute("aria-disabled"), "true");
+  assert.ok(field === m.root.querySelector('li[data-entry="a.txt"]').querySelector("input"));
+  field.dispatch("keyup", { key: "Enter", timeStamp: 240 });
+  field.dispatch("keydown", { key: "Enter", keyCode: 13, timeStamp: 246 });
+  assert.equal(apply().getAttribute("aria-disabled"), null);
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "transfer_resolve").length, 0);
+  apply().click();
+  await tick();
+  assert.deepEqual(m.ipc.calls().find(c => c.cmd === "transfer_resolve").args.actions,
+    [{ entry: "a.txt", action: { type: "rename", name: "한글" } }]);
+});
+
 test("Apply validates the visible name even when the WebView missed an input event", async () => {
   const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
   const input = () => m.root.querySelector('li[data-entry="a.txt"]').querySelector("input");
@@ -1134,6 +1468,9 @@ test("Apply validates the visible name even when the WebView missed an input eve
     input().value = name;
     one(m.root, /^Rename$/).click();
     assert.match(txt(m.root), /Enter a valid new name for a.txt/);
+    const reason = name.length > 100 ? /shorter name/ : /[. ]$/.test(name) ? /at the end/
+      : name.includes(":") ? /Remove “:” from the name/ : /name is reserved/;
+    assert.match(txt(m.root.querySelector("[data-choice]")), reason);
     assert.equal(apply().getAttribute("aria-disabled"), "true");
   }
   m.panel.unmount();
@@ -1575,8 +1912,11 @@ test("a conflict has its own countdown, notifies once and takes priority close t
     conflict.state = { type: "conflict", entries: ["b.txt"] };
     conflict.answer_in_ms = 300000;
     m.panel.update(snapshot);
-    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 300 seconds/);
-    now += 290000;
+    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 5 min/);
+    now += 15000;
+    m.panel.update(structuredClone(snapshot));
+    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 4 min 45 sec/);
+    now += 275000;
     m.panel.update(structuredClone(snapshot));
     assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 10 seconds/);
     snapshot.transfers[0].state.entries = ["remaining.txt"];
@@ -1597,6 +1937,7 @@ test("a conflict has its own countdown, notifies once and takes priority close t
 for (const [end, reason] of [
   [{ type: "cancelled" }, /Canceled the transfer of 1 remaining item/],
   [{ type: "failed", why: "conflict_timeout" }, /Time expired before 1 remaining item/],
+  [{ type: "failed", why: "no_space" }, /Free up disk space, then resend the remaining item/],
 ]) {
   test(`partial results remain visible after ${end.why ?? end.type} and reveal the saved file`, async () => {
     const partial = { total: 2, entries: [{ entry: "a.txt", outcome: { type: "published", renamed: "a2.txt" } }] };
@@ -1604,11 +1945,13 @@ for (const [end, reason] of [
     assert.match(txt(m.root.querySelector("[data-status]")), /Saved 1 of 2 items/);
     const stopped = structuredClone(m.s);
     stopped.transfers[0].state = end;
+    stopped.transfers[0].partial.unfinished = ["b.txt"];
     m.panel.update(stopped);
     const status = txt(m.root.querySelector("[data-status]"));
     assert.match(status, /Saved 1 of 2 items/);
     assert.match(status, reason);
     assert.match(txt(m.root.querySelector("[data-results]")), /a.txt: Saved as a2.txt/);
+    assert.match(txt(m.root.querySelector("[data-results]")), /b.txt: Not saved/);
     assert.equal(m.root.querySelector("[data-deadline]"), null);
     assert.equal(m.root.querySelector("[data-conflicts]"), null);
     one(m.root, /^Show files$/).click();
@@ -1645,6 +1988,129 @@ test("a receiver drag requires motion with the button held and a current publish
   m.panel.update(m.s);
   assert.equal(handles().length, 0);
   m.panel.unmount();
+});
+
+test("WebKit can repeat a drag without pointerdown and never starts two copies for one press", async () => {
+  const done = { type: "done", entries: [{ entry: "a.txt", outcome: { type: "published", renamed: "résumé #2.txt" } }] };
+  const m = await open(s => {
+    withTransfer(done, { direction: "receive", can_drag: true })(s);
+    s.settings.experimental.drag_native = true;
+  });
+  const doc = m.root.ownerDocument;
+  const handle = m.root.querySelector("[data-drag-copy]");
+  assert.equal(handle.getAttribute("aria-label"), "Drag to copy résumé #2.txt");
+  const start = { pointerId: 2, button: 0, clientX: 10, clientY: 60 };
+  const motion = { pointerId: 2, buttons: 1, clientX: 26, clientY: 58 };
+  const down = () => handle.dispatch("mousedown", start);
+  const move = () => doc.dispatch("mousemove", motion);
+  const copies = () => m.ipc.calls().filter(c => c.cmd === "transfer_drag");
+  handle.dispatch("pointerdown", start);
+  down();
+  handle.dispatch("pointermove", motion);
+  move();
+  assert.equal(copies().length, 1);
+  down(); doc.dispatch("mouseup"); move();
+  down(); doc.dispatch("keydown", { key: "Escape" }); move();
+  down(); doc.dispatch("mousedown", { target: m.root }); move();
+  down(); doc.visibilityState = "hidden"; doc.dispatch("visibilitychange"); move();
+  doc.visibilityState = "visible";
+  down(); doc.dispatch("mousemove", { ...motion, buttons: 0 }); move();
+  handle.dispatch("mousedown", { ...start, button: 2 }); move();
+  down(); doc.dispatch("mousemove", { ...motion, clientX: 11 });
+  assert.equal(copies().length, 1);
+  move(); move();
+  down(); move();
+  assert.deepEqual(copies().map(c => c.args.entry), Array(3).fill("résumé #2.txt"));
+  down();
+  m.panel.unmount();
+  move();
+  assert.equal(copies().length, 3);
+  for (const type of ["mouseup", "mousemove", "keydown"]) assert.equal(doc.listeners.get(type)?.size ?? 0, 0);
+});
+
+test("show in folder keeps the requested saved name, filter and focus while the file manager is busy", async () => {
+  await withDetachFocus(async () => {
+    const pending = [];
+    const entries = Array.from({ length: 28 }, (_, i) => ({
+      entry: `item-${i}.txt`, outcome: i === 26 ? { type: "published", renamed: "copié #27.txt" }
+        : { type: i === 0 ? "published" : "skipped" },
+    }));
+    const m = await open(withTransfer({ type: "done", entries }, { direction: "receive", can_reveal: true }), {
+      transfer_reveal: args => new Promise(resolve => pending.push({ args, resolve })),
+    });
+    assert.match(txt(m.root), /Received via Office PC/);
+    const buttons = () => m.root.querySelectorAll("[data-show-entry]");
+    const search = () => m.root.querySelector('[aria-label="Find in transfer results"]');
+    assert.equal(buttons().length, 1);
+    const old = buttons()[0];
+    assert.equal(old.getAttribute("aria-label"), "Show in folder · item-0.txt");
+    search().value = "copié";
+    search().dispatch("input");
+    old.click();
+    assert.equal(pending.length, 0);
+    assert.equal(buttons().length, 1);
+    const selected = buttons()[0];
+    assert.equal(selected.getAttribute("aria-label"), "Show in folder · copié #27.txt");
+    selected.focus();
+    selected.click();
+    selected.click();
+    assert.equal(buttons()[0].getAttribute("aria-busy"), "true");
+    assert.equal(buttons()[0].getAttribute("aria-label"), "Locating… · copié #27.txt");
+    assert.equal(m.doc.activeElement, buttons()[0]);
+    assert.equal(one(m.root, /^Show files$/).getAttribute("aria-disabled"), "true");
+    one(m.root, /^Show files$/).click();
+    buttons()[0].click();
+    assert.deepEqual(pending.map(p => p.args), [{ offer: OFFER, entry: "copié #27.txt" }]);
+    pending[0].resolve();
+    await tick();
+    assert.equal(search().value, "copié");
+    assert.equal(m.doc.activeElement, buttons()[0]);
+    assert.equal(buttons()[0].hasAttribute("aria-busy"), false);
+    one(m.root, /^Show files$/).click();
+    assert.deepEqual(pending[1].args, { offer: OFFER });
+    assert.equal(buttons()[0].getAttribute("aria-disabled"), "true");
+    pending[1].resolve();
+    await tick();
+    m.panel.unmount();
+  });
+});
+
+test("show files sends one request and ignores replies for retired transfers", async () => {
+  await withDetachFocus(async () => {
+    const pending = [];
+    const done = { type: "done", entries: [{ entry: "a.txt", outcome: { type: "published" } }] };
+    const m = await open(withTransfer(done, { direction: "receive", can_reveal: true }), {
+      transfer_reveal: args => new Promise((resolve, reject) => pending.push({ args, resolve, reject })),
+    });
+    const first = one(m.root, /^Show files$/);
+    const name = m.s.transfers[0].label;
+    assert.equal(first.getAttribute("aria-label"), `Show files · ${name}`);
+    first.focus();
+    first.click();
+    first.click();
+    const busy = one(m.root, /^Locating files/);
+    assert.equal(busy.getAttribute("aria-label"), `Locating files… · ${name}`);
+    assert.equal(busy.getAttribute("aria-busy"), "true");
+    assert.equal(m.root.ownerDocument.activeElement, busy);
+    busy.click();
+    assert.deepEqual(pending.map(p => p.args), [{ offer: OFFER }]);
+    pending[0].reject(new Error("File manager unavailable"));
+    await tick();
+    assert.match(txt(m.root), /File manager unavailable/);
+    one(m.root, /^Show files$/).click();
+    assert.equal(pending.length, 2);
+    const transfer = m.s.transfers[0];
+    m.panel.update({ ...m.s, transfers: [] });
+    m.panel.update({ ...m.s, transfers: [{ ...transfer, label: "new.txt" }] });
+    pending[1].reject(new Error("Error for a previous transfer"));
+    await tick();
+    assert.doesNotMatch(txt(m.root), /Error for a previous transfer|File manager unavailable/);
+    one(m.root, /^Show files$/).click();
+    pending[2].resolve();
+    await tick();
+    assert.equal(one(m.root, /^Show files$/).hasAttribute("aria-busy"), false);
+    m.panel.unmount();
+  });
 });
 
 test("transfer masuk selesai menampilkan berkasnya di folder tempat ia disimpan", async () => {
@@ -2274,7 +2740,10 @@ test("late picker and clipboard replies cannot affect an unmounted Sharing panel
 test("a stalled clipboard command permits a manual retry and ignores its late reply", async t => {
   const pending = [];
   const wait = () => new Promise((resolve, reject) => pending.push({ resolve, reject }));
-  const m = await open(s => { s.clipboard.status = "idle"; }, { clipboard_pause: wait, clipboard_send: wait });
+  let read;
+  const m = await open(s => { s.clipboard.status = "idle"; }, { clipboard_pause: wait, clipboard_send: wait }, {
+    state: { refresh: () => new Promise(resolve => { read = () => { m.panel.update(structuredClone(m.s)); resolve(); }; }) },
+  });
   t.after(() => m.panel.unmount());
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const info = () => txt(m.root.querySelector("[data-clip-msg]"));
@@ -2293,16 +2762,33 @@ test("a stalled clipboard command permits a manual retry and ignores its late re
   await new Promise(resolve => setImmediate(resolve));
   pause().click();
   t.mock.timers.tick(5000);
-  assert.match(info(), /Check sharing before copying sensitive text/);
-  assert.equal(pending.length, 3);
+  assert.match(info(), /Checking clipboard status.*sensitive text/);
+  assert.equal(pause().textContent, "Check status");
   pause().click();
+  send().click();
+  assert.equal(pending.length, 3);
+  read();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(info(), /status unknown.*sensitive text/i);
+  assert.equal(pause().textContent, "Check status");
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  pause().click();
+  send().click();
+  read();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 3, "another unchanged read cannot authorize a send or another write");
+  assert.equal(pause().textContent, "Check status");
+  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, paused: true } });
+  assert.equal(pause().textContent, "Resume sharing");
+  pause().click();
+  assert.equal(pending.length, 4);
   pending[2].reject(Error("old pause"));
   await new Promise(resolve => setImmediate(resolve));
   assert.match(info(), /Waiting for clipboard status/);
-  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, paused: true } });
+  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, paused: false } });
   pending[3].resolve();
   t.mock.timers.tick(8000);
-  assert.match(pause().textContent, /Resume sharing/);
+  assert.match(pause().textContent, /Pause sharing/);
   assert.equal(info(), "");
 });
 
@@ -2426,7 +2912,8 @@ test("manual file review pins the delivery route, controller, session and folder
   changed();
   send.click();
   await tick();
-  assert.deepEqual(sent(), [{peer: PC, paths: ["/example/review.pdf"], relayed: true, via: {controller: MAC, session: "6"}}]);
+  assert.deepEqual(sent(), [{peer: PC, paths: ["/example/review.pdf"], relayed: true, via: {controller: MAC, session: "6"},
+    review: {session: "6", receive_label:"New folder"}}]);
   m.panel.unmount();
 });
 
@@ -2441,4 +2928,430 @@ test("a positioned drop that misses its target cannot keep the previously select
     assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
     m.panel.unmount();
   }
+});
+
+test("a reconnected direct destination must be reviewed again and the draft survives", async t => {
+  const m = await open(s => {s.peers[0].session = "9007199254740993";});
+  t.after(() => m.panel.unmount());
+  m.drops[0](["/example/one.txt"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  const send = fkEl(m, "send|confirm");
+  assert.ok(!send.hasAttribute("aria-disabled"));
+  m.s.peers[0].session = "9007199254740994";
+  m.panel.update(m.s);
+  assert.equal(send.getAttribute("aria-disabled"), "true");
+  send.click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /one.txt/);
+  fkEl(m, `z:${PC}|pick`).click();
+  send.click();
+  await tick();
+  assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args), [
+    {peer:PC, relayed:false, paths:["/example/one.txt"], review:{session:"9007199254740994", receive_label:"Downloads"}},
+  ]);
+});
+
+test("a large selection stays searchable, bounded and explicit about every item sent", async t => {
+  let sent;
+  const m = await open(undefined, { files_send: ({paths}) => { sent = paths; } });
+  t.after(() => m.panel.unmount());
+  const paths = Array.from({ length: 10000 }, (_, index) => `/reports/file-${index}.txt`);
+  await m.drops[0](paths);
+  const remove = () => m.root.querySelectorAll('[data-action="remove-file"]');
+  const range = () => m.root.querySelector("[data-selection-range]").textContent;
+  assert.equal(remove().length, 25);
+  assert.equal(range(), "1–25 of 10000");
+  const old = remove()[0];
+  fkEl(m, "send|next").click();
+  assert.equal(range(), "26–50 of 10000");
+  old.click();
+  assert.equal(range(), "26–50 of 10000", "a stale page cannot change the selection");
+  const filter = fkEl(m, "send|filter");
+  filter.value = "FILE-9900.txt";
+  filter.dispatch("input");
+  assert.equal(remove().length, 1);
+  remove()[0].click();
+  assert.equal(range(), "No matches");
+  filter.value = "file-99";
+  filter.dispatch("input");
+  assert.match(range(), /^1–25 of /);
+  fkEl(m, `z:${PC}|pick`).click();
+  const confirm = fkEl(m, "send|confirm");
+  assert.match(confirm.textContent, /Send all 9999 items to Office PC/);
+  confirm.click();
+  await tick();
+  assert.deepEqual(sent, paths.filter(p => !p.endsWith("/file-9900.txt")));
+});
+
+test("invalid or oversized native drops preserve the previous batch but never arm a send", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  await m.drops[0](["/tmp/keep.txt", "/tmp/keep.txt"]);
+  const review = m.root.querySelector("[data-send-review]");
+  assert.match(txt(review), /1 item selected/);
+  assert.match(txt(review), /hidden files/);
+  for (const pending of [
+    ["/tmp/new", "relative"], ["/tmp/../other"], ["/"], [null], ["/" + "ü".repeat(2048)],
+    Array(10001).fill("/too-many"),
+  ]) {
+    fkEl(m, `z:${PC}|pick`).click();
+    await m.drops[0](pending);
+    assert.match(txt(review), /keep.txt/);
+    assert.match(m.root.querySelector("[data-drop-msg]").textContent, /previous selection/);
+    fkEl(m, "send|confirm").click();
+  }
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "files_send"));
+});
+
+test("an expired draft stays visible and cannot be sent until the files are reselected", async t => {
+  let now = 0;
+  const m = await open(undefined, {}, { now: () => now });
+  t.after(() => m.panel.unmount());
+  await m.drops[0](["/tmp/keep.txt"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  const confirm = fkEl(m, "send|confirm");
+  now = 600000;
+  confirm.click();
+  assert.match(m.root.querySelector("[data-drop-msg]").textContent, /expired.*10 minutes/);
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /keep.txt/);
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "files_send"));
+  await m.drops[0](["/tmp/keep.txt"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  assert.equal(confirm.getAttribute("aria-disabled"), null);
+});
+
+test("a destination rejected by the engine requires a new review even before the next snapshot", async t => {
+  let attempts = 0;
+  const m = await open(undefined, { files_send: () => { attempts++; throw { code: "belum_tersedia", message: "Review the destination again." }; } });
+  t.after(() => m.panel.unmount());
+  await m.drops[0](["/tmp/report"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  const send = fkEl(m, "send|confirm");
+  send.click(); await tick();
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /report/);
+  assert.equal(send.getAttribute("aria-disabled"), "true");
+  send.click();
+  assert.equal(attempts, 1);
+});
+
+test("clipboard actions follow the current session and cannot repeat a send in progress", async t => {
+  const m = await open(s => { s.peers[0].session = "11"; s.clipboard.status = "idle"; });
+  t.after(() => m.panel.unmount());
+  const send = () => fkEl(m, `c|send|${PC}`);
+  const sent = () => m.ipc.calls().filter(c => c.cmd === "clipboard_send").map(c => c.args);
+  const old = send();
+  m.s.peers[0].session = "18446744073709551615";
+  m.panel.update(m.s);
+  old.click();
+  assert.deepEqual(sent(), []);
+  send().click();
+  await tick();
+  assert.deepEqual(sent(), [{ peer: PC, session: "18446744073709551615" }]);
+  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, status: "sending", recipient: { device: PC } } });
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  send().click();
+  assert.equal(sent().length, 1);
+  m.panel.update(m.s);
+  assert.equal(send().getAttribute("aria-disabled"), null);
+});
+
+test("system suspension blocks clipboard sends and resumes without changing the user's pause", async t => {
+  const m = await open(s => { s.clipboard.status = "idle"; });
+  t.after(() => m.panel.unmount());
+  const pause = fkEl(m, "c|pause");
+  m.panel.update({ ...m.s, session_blocked: true });
+  assert.match(m.root.querySelector("[data-clip-status]").textContent, /system confirms.*active and unlocked.*stay local/);
+  assert.equal(pause.getAttribute("aria-disabled"), "true");
+  pause.click();
+  fkEl(m, `c|send|${PC}`).click();
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "clipboard_pause" || c.cmd === "clipboard_send"));
+  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, paused: true } });
+  assert.match(pause.textContent, /Resume/);
+  assert.equal(pause.getAttribute("aria-disabled"), null);
+  assert.equal(fkEl(m, `c|send|${PC}`).getAttribute("aria-disabled"), "true");
+});
+
+test("review canonical and case-only file name conflicts across pages before sending", async t => {
+  let sent;
+  const m = await open(undefined, { files_send: ({ paths }) => { sent = paths; } });
+  t.after(() => m.panel.unmount());
+  const files = Array.from({length: 35}, (_, i) => `/photos/image-${i}.jpg`);
+  const decomposed = "/a/カ\u3099.JPG";
+  await m.drops[0]([decomposed, ...files, "C:\\b\\ガ.jpg"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  const send = fkEl(m, "send|confirm");
+  assert.match(m.root.querySelector('[id="tr-name-conflicts"]').textContent, /2 items share/);
+  assert.equal(send.getAttribute("aria-disabled"), "true");
+  send.click();
+  assert.equal(sent, undefined);
+  fkEl(m, "send|conflicts").click();
+  const names = () => m.root.querySelectorAll("[data-name-conflict]");
+  assert.equal(names().length, 2);
+  const filter = fkEl(m, "send|filter");
+  filter.value = "ガ.jpg";
+  filter.dispatch("input");
+  assert.equal(names().length, 2);
+  names()[1].querySelector("button").click();
+  assert.equal(names().length, 0);
+  assert.equal(send.getAttribute("aria-disabled"), null);
+  send.click();
+  assert.deepEqual(sent, [decomposed, ...files]);
+});
+
+test("preparing large files shows local checks and keeps Cancel stable until the offer is sent", async t => {
+  const m = await open(withTransfer({type: "preparing"}, { done: 0, total: 0 }));
+  t.after(() => m.panel.unmount());
+  const card = () => m.root.querySelector(`[data-transfer="${OFFER}"]`);
+  const prog = card().querySelector("progress");
+  const cancel = one(card(), /^Cancel transfer$/);
+  const line = card().querySelector("[data-progress]");
+  const update = changes => {
+    Object.assign(m.s.transfers[0], changes);
+    m.panel.update(structuredClone(m.s));
+  };
+  assert.match(line.textContent, /Reading file list/);
+  update({preparation: {entries: 23, checked: 0}});
+  assert.equal(prog.hasAttribute("value"), false);
+  assert.match(line.textContent, /23 items/);
+  update({preparation: {entries: 24, checked: 1024, total: 4096}});
+  assert.equal(card().querySelector("progress"), prog);
+  assert.equal(one(card(), /^Cancel transfer$/), cancel);
+  assert.match(line.textContent, /24 items.*Checking 1.0 KB of 4.0 KB \(25%\)/);
+  assert.equal(prog.getAttribute("value"), "1024");
+  assert.equal(card().querySelector("[data-estimate]").textContent, "");
+  update({state: {type:"offered"}, total: 4096});
+  assert.match(card().querySelector("[data-progress]").textContent, /0 B of 4.0 KB/);
+  assert.doesNotMatch(txt(card()), /Checking|Reading file list/);
+});
+
+test("show files can retry after a timeout without a stale reply replacing the new result", async t => {
+  const pending = [];
+  const done = { type: "done", entries: [{ entry: "saved.txt", outcome: { type: "published" } }] };
+  const m = await open(withTransfer(done, { direction: "receive", can_reveal: true }), {
+    transfer_reveal: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  one(m.root, /^Show files$/).click();
+  t.mock.timers.tick(8000);
+  assert.match(txt(m.root), /file manager hasn’t responded/);
+  one(m.root, /^Show files$/).click();
+  pending[0].reject(new Error("Old file manager error"));
+  await new Promise(setImmediate);
+  assert.equal(one(m.root, /^Locating files/).getAttribute("aria-busy"), "true");
+  pending[1].resolve();
+  await new Promise(setImmediate);
+  assert.doesNotMatch(txt(m.root), /Old file manager error|hasn’t responded/);
+  assert.equal(one(m.root, /^Show files$/).hasAttribute("aria-busy"), false);
+});
+
+test("Sharing follows connection attempts and waits for a fresh choice without losing the files", async () => {
+  const m = await open(s => {
+    s.peers = [s.peers[0]];
+    s.roster = [];
+    s.clipboard = { paused: false, status: "idle" };
+    Object.assign(s.peers[0], { session: "12", receive_label: "Original folder" });
+  });
+  const update = patch => {
+    Object.assign(m.s.peers[0], patch);
+    m.panel.update(m.s);
+  };
+  const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
+  const clipboard = () => m.root.querySelector(`[data-clip-peer="${PC}"]`);
+  const scope = () => m.root.querySelector("[data-clip-status]").textContent;
+  const hint = () => m.root.querySelector("[data-drop-msg]").textContent;
+  one(zone(), /^Select$/).click();
+  await m.drops[0](["/tmp/keep.pdf"]);
+  update({ online: false, connecting: true, session: undefined });
+  for (const row of [zone(), clipboard()]) {
+    assert.match(txt(row), /Connecting…/);
+    assert.doesNotMatch(txt(row), /disconnected/i);
+  }
+  assert.match(scope(), /Connecting.*local/);
+  assert.doesNotMatch(txt(zone()), /Original folder/);
+  assert.ok(one(zone(), /^Select$/).hasAttribute("disabled"));
+  assert.equal(one(clipboard(), /^Send to/).getAttribute("aria-disabled"), "true");
+  update({ connecting: false });
+  assert.match(txt(clipboard()), /disconnected/i);
+  assert.match(scope(), /No paired device is connected/);
+  update({ connecting: true });
+  assert.match(txt(clipboard()), /Connecting…/);
+  update({ online: true, connecting: false, session: "13", receive_label: "New folder" });
+  assert.match(hint(), /select .*again/i);
+  assert.doesNotMatch(hint(), /another device/);
+  assert.match(txt(zone()), /New folder/);
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /keep.pdf/);
+  assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
+  fkEl(m, "send|confirm").click();
+  assert.ok(!m.ipc.calls().some(c => ["clipboard_send", "files_send"].includes(c.cmd)));
+  one(zone(), /^Select$/).click();
+  one(m.root, /^Send files to Office PC$/).click();
+  await tick();
+  const sends = m.ipc.calls().filter(c => c.cmd === "files_send");
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].args.review, { session: "13", receive_label: "New folder" });
+  m.panel.unmount();
+});
+
+test("clipboard recovery stops observing a pending read when Sharing unmounts", async t => {
+  let finish, refreshes = 0;
+  const m = await open(undefined, { clipboard_pause: () => new Promise(() => {}) }, {
+    state: { refresh: () => new Promise((_, reject) => { finish = reject; }) },
+    refreshClipboard: () => { refreshes++; },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  fkEl(m, "c|pause").click();
+  t.mock.timers.tick(5000);
+  assert.equal(refreshes, 2);
+  m.panel.unmount();
+  finish(Error("closed"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(refreshes, 2);
+  assert.deepEqual(m.notes, []);
+  assert.equal(m.root.children.length, 0);
+});
+
+async function pendingSend(t) {
+  const requests = [], reads = [];
+  const m = await open(undefined, {
+    files_send: args => new Promise((resolve, reject) => requests.push({ args, resolve, reject })),
+  }, { state: { refresh: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) } });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const start = async (path = "/private/tax.csv") => {
+    await m.drops[0]([path]);
+    fkEl(m, `z:${PC}|pick`).click();
+    fkEl(m, "send|confirm").click();
+  };
+  const advance = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  await start();
+  return { m, requests, reads, start, advance,
+    check: () => fkEl(m, "send|check"), clear: () => fkEl(m, "send|clear"),
+    live: () => m.root.querySelector("[data-drop-msg]").textContent };
+}
+
+test("delayed file offer permits reviewing Transfers without replaying or guessing a match", async t => {
+  await withFocus(async () => {
+    const { m, requests, reads, advance, check, clear, live } = await pendingSend(t);
+    const send = fkEl(m, "send|confirm");
+    send.focus();
+    await advance(4900);
+    assert.equal(reads.length, 0);
+    assert.equal(requests.length, 1);
+    await advance(200);
+    assert.match(live(), /not confirmed|no confirmation/i);
+    assert.match(live(), /check transfers/i);
+    assert.doesNotMatch(live(), /private|tax.csv/i);
+    assert.ok(!check().hidden && !clear().hidden);
+    assert.match(m.panel.restartBlock(), /transfer/i);
+    assert.equal(m.doc.activeElement, send);
+    check().click();
+    check().click();
+    assert.equal(reads.length, 1);
+    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-daftar-judul");
+    const newer = structuredClone(m.s);
+    newer.transfers = [{ ...m.s.transfers[0], offer: "cc".repeat(16), direction: "send", peer: PC, state: { type: "preparing" } }];
+    m.panel.update(newer);
+    reads[0].resolve();
+    await advance(100);
+    assert.match(live(), /not confirmed|no confirmation/i);
+    send.click();
+    fkEl(m, "send|cancel").click();
+    await m.drops[0](["/tmp/intruder.txt"]);
+    await advance(15000);
+    assert.equal(requests.length, 1);
+    assert.equal(send.getAttribute("aria-disabled"), "true");
+    assert.equal(send.getAttribute("aria-busy"), "true");
+    assert.match(live(), /check transfers/i);
+    assert.equal(reads.length, 1);
+    requests[0].resolve({ offer: OFFER });
+    await advance(100);
+    assert.match(live(), /Requested transfer/);
+    assert.ok(check().hidden && clear().hidden);
+    assert.equal(m.panel.restartBlock(), null);
+    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-daftar-judul");
+    assert.equal(requests.length, 1);
+  });
+});
+
+for (const outcome of ["accept", "reject"]) {
+  test("delayed file offer can be cleared locally and cannot replace a new selection on late " + outcome, async t => {
+    await withFocus(async () => {
+      const { m, requests, reads, advance, start, clear, check, live } = await pendingSend(t);
+      await advance(5100);
+      assert.ok(clear() && !clear().hidden);
+      assert.match(live(), /won.t cancel|does not cancel/i);
+      const old = clear();
+      old.focus();
+      old.click();
+      assert.equal(m.doc.activeElement, fkEl(m, "send|pick"));
+      assert.ok(m.root.querySelector("[data-send-review]").hidden);
+      assert.match(live(), /selection cleared/i);
+      assert.match(live(), /transfer/i);
+      assert.equal(m.panel.restartBlock(), null);
+      assert.equal(m.ipc.calls().filter(c => /transfer_cancel|transfer_answer/.test(c.cmd)).length, 0);
+      assert.equal(requests.length, 1);
+      assert.equal(reads.length, 0);
+      await start("/different/notes.txt");
+      assert.equal(requests.length, 2);
+      old.click();
+      check().click();
+      assert.deepEqual(requests[1].args.paths, ["/different/notes.txt"]);
+      if (outcome === "accept") requests[0].resolve({ offer: OFFER });
+      else requests[0].reject(new Error("old send failed"));
+      await advance(100);
+      assert.equal(fkEl(m, "send|confirm").getAttribute("aria-busy"), "true");
+      assert.ok(!m.root.querySelector("[data-send-review]").hidden);
+      assert.doesNotMatch(live(), /old send|requested transfer/i);
+      requests[1].resolve({ offer: RECV });
+      await advance(5000);
+      assert.equal(m.panel.restartBlock(), null);
+      assert.ok(clear().hidden);
+      assert.equal(requests.length, 2);
+    });
+  });
+}
+
+test("delayed file offer keeps the reviewed destination and supports a failed status read", async t => {
+  const { m, requests, reads, advance, check, clear, live } = await pendingSend(t);
+  const title = m.root.querySelector('[id="tr-tinjau-judul"]');
+  const before = title.textContent;
+  const changed = structuredClone(m.s);
+  changed.peers = [];
+  m.panel.update(changed);
+  assert.equal(title.textContent, before);
+  await advance(5100);
+  check().click();
+  reads[0].reject(new Error("private state detail"));
+  await advance(50);
+  assert.doesNotMatch(live(), /private state detail/);
+  assert.match(live(), /could not refresh/i);
+  assert.ok(!clear().hidden);
+  check().click();
+  assert.equal(reads.length, 2);
+  requests[0].reject(new Error("Device offline"));
+  await advance(50);
+  reads[1].resolve();
+  await advance(50);
+  assert.match(live(), /could not send.*device offline/i);
+  assert.ok(!m.root.querySelector("[data-send-review]").hidden);
+  assert.ok(check().hidden && clear().hidden);
+  assert.equal(requests.length, 1);
+});
+
+test("delayed file offer ignores stale status checks after unmount and never starts another send", async t => {
+  const { m, requests, reads, advance, check } = await pendingSend(t);
+  await advance(5100);
+  assert.ok(check() && !check().hidden);
+  const old = check();
+  old.click();
+  m.panel.unmount();
+  old.click();
+  reads[0].reject(new Error("late refresh"));
+  requests[0].resolve({ offer: OFFER });
+  await advance(12000);
+  assert.equal(m.root.children.length, 0);
+  assert.equal(reads.length, 1);
+  assert.equal(requests.length, 1);
 });

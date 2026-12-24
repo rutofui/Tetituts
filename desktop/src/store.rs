@@ -1,12 +1,6 @@
-//! Penyimpanan konfigurasi dan identitas (keyring per profil).
-//!
-//! `FileStore` = `tetituts::engine::api::Store` di atas tiga berkas JSON di direktori
-//! profil: `peers.json`, `settings.json`, `layout.json` (v2). Tulis atomik (berkas
-//! sementara di direktori yang sama lalu `persist`). Berkas yang tidak terbaca sebagai
-//! JSON sah TIDAK menggagalkan start: dipindah ke `<nama>.corrupt` (dipertahankan untuk
-//! pemulihan manual) dan dianggap belum ada, sehingga engine memakai bawaan aman K-7.
-//! Entri `peers.json` yang rusak dibuang satu per satu (engine membuang yang tak sah).
-//! `layout.json` v1 (`{topology,x,y}`, sesi uji lama) dipindah ke `layout.v1.bak`.
+//! Profile files and device credentials. A damaged profile can start with
+//! usable entries after the original bytes are saved beside it. Never replace
+//! an earlier recovery copy or continue a repair that could not be saved.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +25,12 @@ struct PairingUndo {
 enum PriorFile {
     Missing,
     Json(String),
+}
+
+#[derive(Default)]
+pub struct StartupProfile {
+    pub settings: Option<Settings>,
+    pub notices: Vec<(&'static str, String)>,
 }
 
 pub struct FileStore {
@@ -147,9 +147,51 @@ impl FileStore {
         }
     }
 
-    /// Pindahkan berkas rusak ke `<nama>.corrupt` (menimpa yang lama); galat diabaikan.
-    fn quarantine(&self, name: &str) {
-        let _ = std::fs::rename(self.path(name), self.path(&format!("{name}.corrupt")));
+    /// Preserve distinct originals, including a partially usable file that
+    /// may be rewritten by a later save. Repeated reads reuse the same copy.
+    fn backup(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut number = 0_usize;
+        loop {
+            let path = if number == 0 {
+                self.path(name)
+            } else {
+                self.path(&format!("{name}.{number}"))
+            };
+            match std::fs::symlink_metadata(&path) {
+                Ok(info) => {
+                    if info.is_file()
+                        && info.len() == bytes.len() as u64
+                        && std::fs::read(&path)? == bytes
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let mut copy = tempfile::NamedTempFile::new_in(&self.dir)?;
+                    copy.write_all(bytes)?;
+                    copy.as_file().sync_all()?;
+                    match copy.persist_noclobber(&path) {
+                        Ok(_) => return self.sync_dir(),
+                        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.error),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            number += 1;
+        }
+    }
+
+    fn set_aside(&self, name: &str, backup: &str, bytes: &[u8]) -> io::Result<()> {
+        self.backup(backup, bytes)?;
+        // A concurrent manual repair must not be discarded.
+        if std::fs::read(self.path(name))? != bytes {
+            return Err(io::Error::other(
+                "The profile changed during recovery. Reopen Tetituts to reload it.",
+            ));
+        }
+        self.remove_if_present(name)?;
+        self.sync_dir()
     }
 
     fn write<T: serde::Serialize + ?Sized>(&self, name: &str, value: &T) -> io::Result<()> {
@@ -186,19 +228,27 @@ impl FileStore {
         }
     }
 
-    fn load_peers(&self) -> io::Result<Vec<PeerRecord>> {
+    fn load_peers(&self, startup: &mut StartupProfile) -> io::Result<Vec<PeerRecord>> {
         let Some(bytes) = self.read(PEERS)? else {
             return Ok(Vec::new());
         };
         let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
-            self.quarantine(PEERS);
+            self.set_aside(PEERS, "peers.json.corrupt", &bytes)?;
+            startup.notices.push(("profile_devices",
+                "The device list could not be read. Tetituts saved a backup in this profile. Review Devices before pairing again.".into()));
             return Ok(Vec::new());
         };
-        // Entri yang tak terurai dibuang satu per satu (K30-21); sisanya tetap dipakai.
-        Ok(items
+        let total = items.len();
+        let peers: Vec<_> = items
             .into_iter()
             .filter_map(|v| serde_json::from_value(v).ok())
-            .collect())
+            .collect();
+        if total != peers.len() {
+            self.backup("peers.json.corrupt", &bytes)?;
+            startup.notices.push(("profile_devices",
+                "Some saved devices could not be loaded. Tetituts kept the original list in this profile. Check which computers are still paired.".into()));
+        }
+        Ok(peers)
     }
 
     fn load_settings(&self) -> io::Result<Option<Settings>> {
@@ -208,22 +258,32 @@ impl FileStore {
         match serde_json::from_slice(&bytes) {
             Ok(s) => Ok(Some(s)),
             Err(_) => {
-                self.quarantine(SETTINGS);
+                self.set_aside(SETTINGS, "settings.json.corrupt", &bytes)?;
                 Ok(None)
             }
         }
     }
 
-    fn load_layout(&self) -> io::Result<(Option<LayoutDoc>, Vec<LayoutDoc>)> {
+    fn load_layout(
+        &self,
+        startup: &mut StartupProfile,
+    ) -> io::Result<(Option<LayoutDoc>, Vec<LayoutDoc>)> {
         let Some(bytes) = self.read(LAYOUT)? else {
             return Ok((None, Vec::new()));
         };
+        let invalid = |startup: &mut StartupProfile| {
+            self.set_aside(LAYOUT, "layout.json.corrupt", &bytes)?;
+            startup.notices.push(("profile_layout",
+                "Tetituts saved a backup of the unreadable layout. Check the new screen positions before switching computers.".into()));
+            Ok((None, Vec::new()))
+        };
         let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            self.quarantine(LAYOUT);
-            return Ok((None, Vec::new()));
+            return invalid(startup);
         };
         if root.get("topology").is_some() && root.get("devices").is_none() {
-            std::fs::rename(self.path(LAYOUT), self.path(LAYOUT_V1_BAK))?;
+            self.set_aside(LAYOUT, LAYOUT_V1_BAK, &bytes)?;
+            startup.notices.push(("profile_layout",
+                "Tetituts kept a copy of the older screen layout. Review the current arrangement before switching computers.".into()));
             return Ok((None, Vec::new()));
         }
         // One malformed history entry must not hide the active v2 document.
@@ -232,6 +292,13 @@ impl FileStore {
             .map(serde_json::Value::take);
         match serde_json::from_value::<LayoutDoc>(root) {
             Ok(mut doc) => {
+                let expected = match &history {
+                    None => 0,
+                    Some(serde_json::Value::Array(items)) => {
+                        items.len().min(tetituts::engine::api::MAX_LAYOUT_PROFILES)
+                    }
+                    Some(_) => 1,
+                };
                 let profiles: Vec<LayoutDoc> = match history {
                     Some(serde_json::Value::Array(items)) => items
                         .into_iter()
@@ -246,18 +313,53 @@ impl FileStore {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64;
-                if doc.needs_sync_recovery(now) {
-                    self.write_bytes("layout.before-recovery.json", &bytes)?;
-                    doc.sync = None;
+                let reset = doc.needs_sync_recovery(now);
+                if reset || profiles.len() != expected {
+                    self.backup("layout.before-recovery.json", &bytes)?;
+                    if reset {
+                        doc.sync = None;
+                    }
                     self.save_layout_state(&doc, &profiles)?;
+                    startup.notices.push(("profile_layout",
+                        "The current display layout was recovered. Tetituts backed up the original. Check your saved screen positions.".into()));
                 }
                 Ok((Some(doc), profiles))
             }
-            Err(_) => {
-                self.quarantine(LAYOUT);
-                Ok((None, Vec::new()))
-            }
+            Err(_) => invalid(startup),
         }
+    }
+
+    fn read_profile(&self, startup: &mut StartupProfile) -> io::Result<Persisted> {
+        self.recover_pairing()?;
+        let (layout, layout_profiles) = self.load_layout(startup)?;
+        Ok(Persisted {
+            peers: self.load_peers(startup)?,
+            layout,
+            layout_profiles,
+            settings: self.load_settings()?,
+        })
+    }
+
+    /// Apply safe recovery settings before initializing OS adapters or
+    /// connecting to peers. A restart must not silently resume sharing.
+    pub fn prepare_startup(&self, port: u16) -> io::Result<StartupProfile> {
+        let mut startup = StartupProfile::default();
+        startup.settings = self.read_profile(&mut startup)?.settings;
+        if startup.settings.is_none() && self.path("settings.json.corrupt").try_exists()? {
+            let recovered = Settings {
+                listening: false,
+                clipboard_paused: true,
+                diagnostics: false,
+                port,
+                ..Settings::default()
+            };
+            self.save_settings(&recovered)?;
+            self.sync_dir()?;
+            startup.settings = Some(recovered);
+            startup.notices.push(("profile_settings",
+                "Tetituts backed up unreadable settings. Clipboard sharing is paused. Incoming connections and diagnostics are off. Review Settings before reconnecting.".into()));
+        }
+        Ok(startup)
     }
 }
 
@@ -267,14 +369,7 @@ impl Store for FileStore {
     }
 
     fn load(&self) -> io::Result<Persisted> {
-        self.recover_pairing()?;
-        let (layout, layout_profiles) = self.load_layout()?;
-        Ok(Persisted {
-            peers: self.load_peers()?,
-            layout,
-            layout_profiles,
-            settings: self.load_settings()?,
-        })
+        self.read_profile(&mut StartupProfile::default())
     }
 
     fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()> {
@@ -309,40 +404,115 @@ impl Store for FileStore {
     }
 }
 
-/// Layanan keyring (tidak berubah dari sesi uji lama).
-pub const KEYRING_SERVICE: &str = "local.tetituts.desktop";
+#[cfg(target_os = "linux")]
+fn secret_service_timed_out(error: &keyring::Error) -> bool {
+    let keyring::Error::PlatformFailure(service) = error else {
+        return false;
+    };
+    let Some(dbus_secret_service::Error::Dbus(bus)) = service.downcast_ref() else {
+        return false;
+    };
+    matches!(
+        bus.name(),
+        Some(
+            "org.freedesktop.DBus.Error.NoReply"
+                | "org.freedesktop.DBus.Error.Timeout"
+                | "org.freedesktop.DBus.Error.TimedOut"
+        )
+    )
+}
 
-/// Identitas perangkat dari keyring akun `account` (`Profile::keyring_account`);
-/// dibuat dan disimpan bila belum ada. Penyimpanan terkunci/tak tersedia = galat
-/// (identitas tidak boleh dibuat ulang diam-diam).
+// At sign-in a Secret Service session can time out before returning an
+// existing entry. A fresh read may recover it, including after a lost
+// acknowledgement of the first write. Never repeat a write, a denial or
+// a missing-entry lookup.
+fn read_credential(
+    mut read: impl FnMut() -> Result<Vec<u8>, keyring::Error>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, keyring::Error> {
+    let value = read();
+    #[cfg(target_os = "linux")]
+    let value = if value.as_ref().is_err_and(secret_service_timed_out) {
+        read()
+    } else {
+        value
+    };
+    value.map(zeroize::Zeroizing::new)
+}
+
+fn save_credential(entry: &keyring::Entry, record: &[u8]) -> Result<(), String> {
+    match entry.set_secret(record) {
+        Ok(()) => Ok(()),
+        #[cfg(target_os = "linux")]
+        Err(error) if secret_service_timed_out(&error) => {
+            // A missing reply doesn't tell us whether the write committed.
+            // Never issue a second write or run with an unconfirmed identity.
+            let saved = read_credential(|| entry.get_secret());
+            if saved.is_ok_and(|bytes| bytes.as_slice() == record) {
+                Ok(())
+            } else {
+                Err("Tetituts could not confirm that your login keyring saved this device’s identity. Check that Secret Service is available, then reopen Tetituts.".into())
+            }
+        }
+        Err(error) => Err(credential_error(error)),
+    }
+}
+
+fn credential_error(error: keyring::Error) -> String {
+    #[cfg(target_os = "linux")]
+    if secret_service_timed_out(&error) {
+        return "Secret Service didn’t respond. Check that your login keyring is available, then reopen Tetituts. Your pairings are unchanged.".into();
+    }
+    let help = if cfg!(target_os = "linux") {
+        "Unlock your login keyring and check that a Secret Service provider is running in this desktop session."
+    } else if cfg!(target_os = "macos") {
+        "Unlock your login Keychain and allow Tetituts to access its saved credential."
+    } else {
+        "Check that Windows Credential Manager is available for this account."
+    };
+    format!("The credential store is locked or unavailable. {help} Reopen Tetituts to try again.\n\n{error}")
+}
+
+/// The OS credential must use the same namespace as the configuration
+/// directory. A test bundle can use the same profile name as a regular one.
 pub fn keyring_identity(
+    bundle_id: &str,
     account: &str,
     store: &FileStore,
 ) -> Result<tetituts::identity::Identity, String> {
+    let entry = keyring::Entry::new(bundle_id, account).map_err(credential_error)?;
+    load_identity(&entry, bundle_id, store)
+}
+
+fn load_identity(
+    entry: &keyring::Entry,
+    bundle_id: &str,
+    store: &FileStore,
+) -> Result<tetituts::identity::Identity, String> {
     use tetituts::identity::Identity;
-    use zeroize::Zeroizing;
-    let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(|e| e.to_string())?;
-    match entry.get_secret() {
+    match read_credential(|| entry.get_secret()) {
         Ok(secret) => {
-            Identity::from_credential_record(&Zeroizing::new(secret)).map_err(|e| e.to_string())
+            Identity::from_credential_record(&secret).map_err(|_| {
+                "Tetituts could not read the saved device identity. Restore the credential for this profile or use a new profile and pair again. The saved credential and pairings are unchanged.".to_owned()
+            })
         }
         Err(keyring::Error::NoEntry) => {
-            if let Some(bytes) = store.read(PEERS).map_err(|e| e.to_string())? {
-                if !serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
-                    .is_ok_and(|v| v.is_empty())
-                {
-                    return Err("Device identity is missing. Restore the credential for this profile or create a new profile and pair again. Existing pairings have been preserved.".into());
-                }
+            // Never borrow a different app's credential or silently assign a
+            // new identity to a profile that still has a trusted-device list.
+            let paired = store.read(PEERS).map_err(|e| e.to_string())?.is_some_and(|bytes| {
+                !serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).is_ok_and(|v| v.is_empty())
+            });
+            if paired || store.path("peers.json.corrupt").try_exists().map_err(|e| e.to_string())? {
+                return Err(if bundle_id == crate::QA_ID {
+                    "This test build needs a separate device identity. Restore this test profile’s credential. If you used an older test build, launch with --profile newtest and pair again. Existing pairings have been preserved.".into()
+                } else {
+                    "Device identity is missing. Restore the credential for this profile or create a new profile and pair again. Existing pairings have been preserved.".into()
+                });
             }
             let identity = Identity::generate().map_err(|e| e.to_string())?;
-            entry
-                .set_secret(&identity.credential_record())
-                .map_err(|e| e.to_string())?;
+            save_credential(entry, &identity.credential_record())?;
             Ok(identity)
         }
-        Err(error) => Err(format!(
-            "The credential store is locked or unavailable: {error}"
-        )),
+        Err(error) => Err(credential_error(error)),
     }
 }
 
@@ -361,6 +531,167 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FileStore::new(dir.path().join("p")).unwrap();
         (dir, s)
+    }
+
+    fn credential() -> keyring::Entry {
+        keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()))
+    }
+
+    #[test]
+    fn credential_reopens_and_invalid_entries_are_never_replaced() {
+        let (_d, store) = store();
+        let entry = credential();
+        let service = "local.tetituts.desktop";
+        let first = load_identity(&entry, service, &store).unwrap();
+        assert_eq!(
+            load_identity(&entry, service, &store)
+                .unwrap()
+                .fingerprint(),
+            first.fingerprint()
+        );
+        entry.set_secret(b"invalid record").unwrap();
+        assert!(load_identity(&entry, service, &store).is_err());
+        assert_eq!(entry.get_secret().unwrap(), b"invalid record");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bus_error(name: &str) -> keyring::Error {
+        keyring::secret_service::decode_error(dbus_secret_service::Error::Dbus(
+            dbus::Error::new_custom(name, "test service"),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fail_once(entry: &keyring::Entry, error: keyring::Error) {
+        let mock: &keyring::mock::MockCredential = entry.get_credential().downcast_ref().unwrap();
+        mock.set_error(error);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_secret_service_can_recover_the_paired_identity() {
+        let (_dir, store) = store();
+        let entry = credential();
+        let service = "local.tetituts.desktop";
+        let original = load_identity(&entry, service, &store).unwrap();
+        std::fs::write(store.path(PEERS), "[{}]").unwrap();
+
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+        ] {
+            fail_once(&entry, bus_error(name));
+            let restored = load_identity(&entry, service, &store).unwrap();
+            assert_eq!(restored.fingerprint(), original.fingerprint());
+        }
+        assert_eq!(std::fs::read_to_string(store.path(PEERS)).unwrap(), "[{}]");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_service_recovery_respects_denial_and_missing_credentials() {
+        let (_dir, store) = store();
+        let entry = credential();
+        let service = "local.tetituts.desktop";
+        for error in [
+            bus_error("org.freedesktop.DBus.Error.AccessDenied"),
+            bus_error("org.freedesktop.DBus.Error.Failed"),
+            keyring::secret_service::decode_error(dbus_secret_service::Error::Locked),
+            keyring::secret_service::decode_error(dbus_secret_service::Error::Prompt),
+        ] {
+            fail_once(&entry, error);
+            assert!(load_identity(&entry, service, &store).is_err());
+            assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+        }
+        std::fs::write(store.path(PEERS), "[{}]").unwrap();
+        fail_once(&entry, bus_error("org.freedesktop.DBus.Error.NoReply"));
+        let error = load_identity(&entry, service, &store).err().unwrap();
+        assert!(error.contains("preserved"));
+        assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_readback_retries_only_one_missing_reply() {
+        let timeout = || bus_error("org.freedesktop.DBus.Error.NoReply");
+        let mut reads = 0;
+        let saved = read_credential(|| {
+            reads += 1;
+            if reads == 1 {
+                Err(timeout())
+            } else {
+                Ok(b"expected".to_vec())
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(saved.as_slice(), b"expected");
+
+        let mut attempts = 0;
+        let result = read_credential(|| {
+            attempts += 1;
+            Err(timeout())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+
+        for error in [
+            keyring::Error::NoEntry,
+            bus_error("org.freedesktop.DBus.Error.AccessDenied"),
+            keyring::secret_service::decode_error(dbus_secret_service::Error::Locked),
+            keyring::secret_service::decode_error(dbus_secret_service::Error::Prompt),
+        ] {
+            let mut first = Some(error);
+            let result = read_credential(|| Err(first.take().expect("unexpected second read")));
+            assert!(result.is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_secret_service_write_timeout_requires_an_exact_readback() {
+        let entry = credential();
+        let delayed = || bus_error("org.freedesktop.DBus.Error.NoReply");
+
+        fail_once(&entry, delayed());
+        assert!(save_credential(&entry, b"first").is_err());
+        assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+
+        // Model a successful commit whose reply was lost, then a conflicting
+        // record. A retry must never replace the stored value.
+        entry.set_secret(b"first").unwrap();
+        fail_once(&entry, delayed());
+        save_credential(&entry, b"first").unwrap();
+        fail_once(&entry, delayed());
+        assert!(save_credential(&entry, b"other").is_err());
+        assert_eq!(entry.get_secret().unwrap(), b"first");
+
+        fail_once(&entry, bus_error("org.freedesktop.DBus.Error.AccessDenied"));
+        assert!(save_credential(&entry, b"first").is_err());
+    }
+
+    #[test]
+    fn credential_missing_with_existing_trust_never_silently_rotates() {
+        let (_d, store) = store();
+        for name in ["peers.json", "peers.json.corrupt"] {
+            let path = store.path(name);
+            for content in ["[{}]", "incomplete"] {
+                std::fs::write(&path, content).unwrap();
+                for service in ["local.tetituts.desktop", "local.tetituts.desktop.qa"] {
+                    let entry = credential();
+                    let error = load_identity(&entry, service, &store).err().unwrap();
+                    assert!(error.contains("preserved"));
+                    assert_eq!(
+                        error.contains("--profile newtest"),
+                        service.ends_with(".qa")
+                    );
+                    assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+                }
+            }
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -586,6 +917,103 @@ mod tests {
             assert!(!s.path(name).exists(), "{name}");
             assert!(s.path(&format!("{name}.corrupt")).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn damaged_settings_do_not_resume_sharing_even_after_another_restart() {
+        let (_d, s) = store();
+        let clean = s.prepare_startup(45020).unwrap();
+        assert!(clean.settings.is_none() && clean.notices.is_empty());
+        std::fs::write(s.path(SETTINGS), b"invalid").unwrap();
+        std::fs::write(s.path(PEERS), b"invalid").unwrap();
+        std::fs::write(s.path(LAYOUT), b"invalid").unwrap();
+        let recovered = s.prepare_startup(45020).unwrap();
+        let codes: Vec<_> = recovered.notices.iter().map(|(code, _)| *code).collect();
+        assert_eq!(
+            codes,
+            ["profile_layout", "profile_devices", "profile_settings"]
+        );
+        let settings = recovered.settings.unwrap();
+        assert_eq!(settings.port, 45020);
+        assert!(settings.clipboard_paused);
+        assert!(!settings.listening && !settings.diagnostics && !settings.auto_accept_files);
+        assert!(!settings.controller && !settings.shared_pointer && !settings.autostart);
+        let reopened = FileStore::new(&s.dir)
+            .unwrap()
+            .prepare_startup(45021)
+            .unwrap();
+        assert!(reopened.notices.is_empty());
+        assert_eq!(reopened.settings.as_ref(), Some(&settings));
+        assert_eq!(s.load().unwrap().settings.as_ref(), Some(&settings));
+        // A crash after saving the backup but before writing defaults must
+        // also leave the clipboard paused.
+        std::fs::remove_file(s.path(SETTINGS)).unwrap();
+        assert!(
+            s.prepare_startup(45020)
+                .unwrap()
+                .settings
+                .unwrap()
+                .clipboard_paused
+        );
+    }
+
+    #[test]
+    fn recovery_will_not_remove_a_manually_repaired_file() {
+        let (_d, s) = store();
+        let restored = Settings::default();
+        s.save_settings(&restored).unwrap();
+        assert!(s
+            .set_aside(SETTINGS, "settings.json.corrupt", b"unreadable")
+            .is_err());
+        assert_eq!(s.prepare_startup(45020).unwrap().settings, Some(restored));
+    }
+
+    #[test]
+    fn recovery_skips_an_occupied_backup_name() {
+        let (_d, s) = store();
+        std::fs::create_dir(s.path("settings.json.corrupt")).unwrap();
+        std::fs::write(s.path(SETTINGS), b"bad-input").unwrap();
+        let startup = s.prepare_startup(45020).unwrap();
+        assert!(s.path("settings.json.corrupt").is_dir());
+        assert_eq!(
+            s.read("settings.json.corrupt.1").unwrap().unwrap(),
+            b"bad-input"
+        );
+        assert!(startup.settings.unwrap().clipboard_paused);
+    }
+
+    #[test]
+    fn distinct_recovery_copies_keep_previous_versions_intact() {
+        let (_d, s) = store();
+        for raw in [b"bad1", b"bad2", b"bad2"] {
+            for file in [PEERS, SETTINGS, LAYOUT] {
+                std::fs::write(s.path(file), raw).unwrap();
+            }
+            assert_eq!(s.load().unwrap(), Persisted::default());
+        }
+        for file in [PEERS, SETTINGS, LAYOUT] {
+            assert_eq!(
+                s.read(&format!("{file}.corrupt")).unwrap().unwrap(),
+                b"bad1"
+            );
+            assert_eq!(
+                s.read(&format!("{file}.corrupt.1")).unwrap().unwrap(),
+                b"bad2"
+            );
+            assert!(!s.path(&format!("{file}.corrupt.2")).exists());
+        }
+    }
+
+    #[test]
+    fn damaged_items_are_kept_before_the_next_successful_save() {
+        let (_d, s) = store();
+        let bytes = br#"[{"not":"a peer"}]"#;
+        std::fs::write(s.path(PEERS), bytes).unwrap();
+        let loaded = s.load().unwrap();
+        assert!(loaded.peers.is_empty());
+        s.save_peers(&loaded.peers).unwrap();
+        assert_eq!(s.read("peers.json.corrupt").unwrap().unwrap(), bytes);
+        assert_eq!(s.read(PEERS).unwrap().unwrap(), b"[]");
     }
 
     #[test]

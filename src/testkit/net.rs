@@ -589,11 +589,13 @@ struct RelayShared {
     frozen_below: [AtomicU64; 2],
     /// Batas laju per arah per koneksi (byte/detik); 0 = tanpa batas.
     rate: AtomicU64,
+    read_limit: AtomicUsize,
     /// Koneksi baru ditahan dua arah sampai dilepas (jabat tangan lambat).
     hold_new: AtomicBool,
     held: Mutex<Vec<Arc<AtomicBool>>>,
     /// Koneksi baru langsung ditutup (tautan mati; sesi tak bisa tersambung ulang).
     refuse: AtomicBool,
+    refuse_next: AtomicBool,
 }
 
 /// Penerus TCP loopback di depan satu alamat; lihat komentar modul rig.
@@ -617,16 +619,20 @@ impl TcpRelay {
             epoch: AtomicU64::new(0),
             frozen_below: [AtomicU64::new(0), AtomicU64::new(0)],
             rate: AtomicU64::new(0),
+            read_limit: AtomicUsize::new(usize::MAX),
             hold_new: AtomicBool::new(false),
             held: Mutex::new(Vec::new()),
             refuse: AtomicBool::new(false),
+            refuse_next: AtomicBool::new(false),
         });
         let s = shared.clone();
         let accept_thread = thread::spawn(move || {
             while !s.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client, _)) => {
-                        if s.refuse.load(Ordering::SeqCst) {
+                        if s.refuse.load(Ordering::SeqCst)
+                            || s.refuse_next.swap(false, Ordering::SeqCst)
+                        {
                             let _ = client.shutdown(Shutdown::Both);
                             continue;
                         }
@@ -737,9 +743,19 @@ impl TcpRelay {
             .store(bytes_per_sec.unwrap_or(0), Ordering::SeqCst);
     }
 
+    /// Split the byte stream into small reads, including during handshakes.
+    pub fn limit_read(&self, bytes: usize) {
+        self.shared.read_limit.store(bytes.max(1), Ordering::SeqCst);
+    }
+
     /// Koneksi baru langsung ditutup selama `on` (tautan mati total setelah `cut`).
     pub fn refuse(&self, on: bool) {
         self.shared.refuse.store(on, Ordering::SeqCst);
+    }
+
+    /// Drop only the next connection. Already-open control links stay live.
+    pub fn refuse_next(&self) {
+        self.shared.refuse_next.store(true, Ordering::SeqCst);
     }
 
     /// Koneksi BARU ditahan dua arah (jabat tangan lambat) sampai `release_*`.
@@ -829,7 +845,8 @@ fn pump(
                 break;
             }
         }
-        match src.read(&mut buf) {
+        let limit = shared.read_limit.load(Ordering::SeqCst).min(buf.len());
+        match src.read(&mut buf[..limit]) {
             Ok(0) => break,
             Ok(n) => {
                 while (shared.frozen[i].load(Ordering::SeqCst)
@@ -1342,6 +1359,7 @@ pub struct TestPeer {
     pub store: StoreHandle,
     pub clock: Option<Arc<ManualClock>>,
     pub dir: TempDir,
+    buffered_pair_confirms: Arc<AtomicU64>,
     inbox: Mutex<Inbox>,
 }
 
@@ -1417,6 +1435,7 @@ impl TestPeer {
             env.takeover_pause = d;
         }
         env.hooks = hooks;
+        let buffered_pair_confirms = env.buffered_pair_confirms.clone();
         let (handle, rx) =
             start_with(cfg, identity, adapters, Box::new(mem), env).expect("engine start");
         let mut inbox = Inbox {
@@ -1459,8 +1478,14 @@ impl TestPeer {
             store,
             clock,
             dir,
+            buffered_pair_confirms,
             inbox: Mutex::new(inbox),
         }
+    }
+
+    /// Complete peer confirmations seen while the local pairing dialog was open.
+    pub fn buffered_pair_confirms(&self) -> u64 {
+        self.buffered_pair_confirms.load(Ordering::SeqCst)
     }
 
     /// `"127.0.0.1:<port>"`.
@@ -1734,6 +1759,53 @@ pub fn ble_candidate_id(peer: &TestPeer, name: &str) -> String {
 pub fn wait_session(a: &TestPeer, b: &TestPeer) {
     a.wait_online(b);
     b.wait_online(a);
+}
+
+/// Disconnect two paired controllers and hold both reconnects at ClientHello.
+/// Each relay sits in front of the peer with the same suffix. Return the
+/// accepted counts before dialing so the caller can also detect redials.
+pub fn hold_crossed_dials(
+    a: &TestPeer,
+    b: &TestPeer,
+    relay_a: &TcpRelay,
+    relay_b: &TcpRelay,
+) -> (u64, u64) {
+    wait_session(a, b);
+    // Disable retries on both sides before either one can observe a disconnect.
+    for (local, remote) in [(a, b), (b, a)] {
+        local.call_ok(EngineCommand::SetPeerOptions {
+            peer: remote.id,
+            auto_connect: false,
+            swap_ctrl_cmd: false,
+        });
+    }
+    for (local, remote) in [(a, b), (b, a)] {
+        local.call_ok(EngineCommand::Disconnect { peer: remote.id });
+        local.expect_state("previous session closed before crossed dials", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == remote.id && !p.online && !p.options.auto_connect)
+        });
+    }
+    assert!(poll_until(WAIT, || {
+        relay_a.open_connections() + relay_b.open_connections() == 0
+    }));
+
+    // Count a connection only after the forwarding threads are alive.
+    relay_a.freeze(Dir::ToTarget);
+    relay_b.freeze(Dir::ToTarget);
+    let (accepted_a, accepted_b) = (relay_a.accepted(), relay_b.accepted());
+    a.call_ok(EngineCommand::SetController(true));
+    b.call_ok(EngineCommand::SetController(true));
+    a.call_ok(EngineCommand::Connect { peer: b.id });
+    b.call_ok(EngineCommand::Connect { peer: a.id });
+    assert!(poll_until(WAIT, || {
+        relay_a.accepted() > accepted_a
+            && relay_b.accepted() > accepted_b
+            && relay_a.open_connections() == 1
+            && relay_b.open_connections() == 1
+    }));
+    (accepted_a, accepted_b)
 }
 
 // ------------------------------------------------------------------ pairing
@@ -2136,6 +2208,8 @@ mod tests {
             auto_connect: true,
             swap_ctrl_cmd: false,
             files: Default::default(),
+            release_at_edge: false,
+            awaiting_peer_os: false,
             pending: false,
             added_at: n as u64,
         }

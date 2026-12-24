@@ -1,12 +1,14 @@
 //! Alur pairing sisi aktor. Pekerja jaringan melaporkan kemajuan lewat PairNetEvent.
 
 use super::*;
+use crate::engine::api::{PairingDeadline, PairingProgress, PairingStatus};
+use crate::engine::notice;
 use crate::pair_sas::PairMsg;
 
 /// Pemetaan `pairing::CloseReason` -> K-5 `PairingClosedReason` (kewajiban WS-11 m-3):
 /// `Expired->Expired`, `AttemptsExhausted->AttemptsExhausted`, `Paired->Paired`,
-/// `Cancelled|Rejected|Failed->Closed`. Sebab "ditolak"/"gagal" disampaikan lewat
-/// `PairingResult.why` (lihat `End::reason`), bukan lewat `PairingView`.
+/// `Cancelled|Rejected|Failed->Closed`. The window alone never determines a
+/// decision. Each final result belongs to one local attempt.
 pub(crate) fn closed_reason(reason: CloseReason) -> PairingClosedReason {
     match reason {
         CloseReason::Expired => PairingClosedReason::Expired,
@@ -64,6 +66,24 @@ pub(crate) enum PairingOut {
     Dirty,
 }
 
+impl PairingOut {
+    fn prompt(attempt: u64, view: pairing::CandidateView, supports_requests: bool) -> Self {
+        Self::Prompt {
+            attempt,
+            name: view.name,
+            code: view.code.digits(),
+            fingerprint: fp_hex(&view.fingerprint),
+            initiator: view.initiator,
+            supports_requests,
+        }
+    }
+}
+
+// An explicit review with no proposed permissions is distinct from waiting for Confirm.
+struct ReceivedReview {
+    request: Option<PairingRequest>,
+}
+
 /// Sisi jendela `PairingWindow` (penjawab): satu entri per sesi `pair/1` masuk.
 struct InLink {
     link: PairLink,
@@ -71,7 +91,7 @@ struct InLink {
     /// Terisi saat kode ditampilkan (pengenal untuk UI).
     attempt: Option<u64>,
     awaiting_decision: bool,
-    review_started: bool,
+    review: Option<ReceivedReview>,
     decision: Option<(Perms, bool)>,
     /// `PairingOut::Paired` sudah dikeluarkan.
     reported: bool,
@@ -190,6 +210,8 @@ pub(crate) struct PairingFlow {
     name: String,
     rename_due: bool,
     outbound: Option<OutLink>,
+    outgoing_status: Option<PairingProgress>,
+    incoming_result: Option<PairingProgress>,
     next_attempt: u64,
     inbound: BTreeMap<InboundId, InLink>,
     by_link: BTreeMap<PairLinkId, InboundId>,
@@ -215,6 +237,8 @@ impl PairingFlow {
             name,
             rename_due: false,
             outbound: None,
+            outgoing_status: None,
+            incoming_result: None,
             next_attempt: 0,
             inbound: BTreeMap::new(),
             by_link: BTreeMap::new(),
@@ -310,6 +334,43 @@ impl PairingFlow {
             reported: false,
         });
         Ok(())
+    }
+
+    /// Called only after the network adapter accepted the dial. Synchronous
+    /// failures have no attempt reply and must not reserve the outgoing slot.
+    pub fn dial_started(&mut self, attempt: u64) {
+        debug_assert_eq!(self.outbound.as_ref().map(|o| o.attempt), Some(attempt));
+        self.outgoing_status = Some(PairingProgress {
+            attempt,
+            status: PairingStatus::Active,
+        });
+    }
+
+    /// Record the same result as the event, after the local store transaction.
+    /// Keep one per direction so that crossed requests cannot hide each other.
+    pub fn record_result(&mut self, attempt: u64, ok: bool, why: Option<&str>) {
+        let status = if ok {
+            PairingStatus::Paired
+        } else {
+            match why {
+                Some("rejected") => PairingStatus::Rejected,
+                Some("expired") => PairingStatus::Expired,
+                Some("access_changed") => PairingStatus::AccessChanged,
+                Some(notice::STORE_FAILED) => PairingStatus::SaveFailed,
+                Some("target_window_closed") => PairingStatus::TargetWindowClosed,
+                Some("connection_timeout") => PairingStatus::ConnectionTimeout,
+                _ => PairingStatus::Failed,
+            }
+        };
+        let progress = Some(PairingProgress { attempt, status });
+        if self
+            .outgoing_status
+            .is_some_and(|out| out.attempt == attempt)
+        {
+            self.outgoing_status = progress;
+        } else {
+            self.incoming_result = progress;
+        }
     }
 
     /// Event dari pekerja pairing.
@@ -457,6 +518,73 @@ impl PairingFlow {
         Ok(std::mem::take(&mut self.outbox))
     }
 
+    /// Attempt numbers are local. Two computers dialing simultaneously can
+    /// both see their incoming comparison as the newest. For the same peer,
+    /// use a common device order so that one screen can send the request.
+    /// A request already sent takes precedence over that initial order.
+    fn preferred_attempt(&self) -> Option<u64> {
+        let out = self.outbound.as_ref().filter(|o| o.awaiting_decision)?;
+        if !self.inbound.values().any(|i| i.awaiting_decision) {
+            return None;
+        }
+        let (id, peer) = self.window.candidate()?;
+        let incoming = self.inbound.get(&id).filter(|i| i.awaiting_decision)?;
+        if peer.fingerprint != out.pairing.as_ref()?.candidate()?.fingerprint {
+            return None;
+        }
+        if incoming.review.is_some() || self.fp_self > peer.fingerprint {
+            incoming.attempt
+        } else {
+            Some(out.attempt)
+        }
+    }
+
+    /// A reloaded desktop may have missed the original prompt. Read only live
+    /// candidates from the pairing sessions. Never retain a second copy of the
+    /// comparison code, extend a deadline or send a decision to the other side.
+    pub fn refresh_prompt(&mut self, now: Instant) -> Vec<PairingOut> {
+        let mut out = self.tick(now);
+        let incoming = self.window.candidate().and_then(|(id, view)| {
+            let link = self.inbound.get(&id)?;
+            if !link.awaiting_decision {
+                return None;
+            }
+            Some((
+                link.attempt?,
+                view,
+                link.link.supports_requests,
+                link.review.as_ref(),
+            ))
+        });
+        let outgoing = self.outbound.as_ref().and_then(|link| {
+            if !link.awaiting_decision {
+                return None;
+            }
+            Some((
+                link.attempt,
+                link.pairing.as_ref()?.candidate()?,
+                link.link.as_ref()?.supports_requests,
+                None,
+            ))
+        });
+        // Keep newest-first ordering for requests from different peers.
+        let preferred = self.preferred_attempt();
+        if let Some((attempt, view, supports_requests, review)) = incoming
+            .into_iter()
+            .chain(outgoing)
+            .max_by_key(|p| (Some(p.0) == preferred, p.0))
+        {
+            out.push(PairingOut::prompt(attempt, view, supports_requests));
+            if let Some(review) = review {
+                out.push(PairingOut::Review {
+                    attempt,
+                    request: review.request,
+                });
+            }
+        }
+        out
+    }
+
     /// Tenggat: `PairingWindow::poll`, tenggat dialog/konfirmasi/jabat tangan.
     pub fn tick(&mut self, now: Instant) -> Vec<PairingOut> {
         self.clock = Some(now);
@@ -504,31 +632,65 @@ impl PairingFlow {
     pub fn view(&mut self, now: Instant, unix_ms_now: u64) -> PairingView {
         self.clock = Some(now);
         self.sync(now);
-        let awaiting_decision = self.inbound.values().any(|il| il.awaiting_decision)
+        let incoming_attempt = self
+            .inbound
+            .values()
+            .find_map(|link| link.attempt.filter(|_| link.awaiting_decision));
+        let awaiting_decision = incoming_attempt.is_some()
             || self.outbound.as_ref().is_some_and(|o| o.awaiting_decision);
-        match self.window.state(now) {
+        let wall_time = |deadline: Instant| {
+            unix_ms_now.saturating_add(deadline.saturating_duration_since(now).as_millis() as u64)
+        };
+        let (open_until, attempts_left, closed_reason) = match self.window.state(now) {
             WindowState::Open {
                 until,
                 attempts_left,
-            } => PairingView {
-                open_until: Some(
-                    unix_ms_now
-                        .saturating_add(until.saturating_duration_since(now).as_millis() as u64),
-                ),
-                attempts_left,
-                closed_reason: None,
-                awaiting_decision,
-            },
-            WindowState::Closed(reason) => PairingView {
-                open_until: None,
-                attempts_left: 0,
-                // A local Confirm closes admission before the final ACK
-                // and the storage transaction. It cannot announce success yet.
-                closed_reason: reason
+            } => (Some(wall_time(until)), attempts_left, None),
+            // A local Confirm closes admission before the final ACK and storage
+            // transaction. It cannot announce success yet.
+            WindowState::Closed(reason) => (
+                None,
+                0,
+                reason
                     .filter(|&r| r != CloseReason::Paired || !self.window.confirming())
                     .map(closed_reason),
-                awaiting_decision,
-            },
+            ),
+        };
+        let outgoing_review = self
+            .outbound
+            .as_ref()
+            .filter(|o| o.awaiting_decision)
+            .and_then(|o| {
+                Some(PairingDeadline {
+                    attempt: o.attempt,
+                    until: wall_time(o.deadline?),
+                })
+            });
+        let incoming_review = self.inbound.values().find_map(|link| {
+            if !link.awaiting_decision || (link.link.supports_requests && link.review.is_none()) {
+                return None;
+            }
+            let mut until = wall_time(link.deadline?);
+            if !link.link.supports_requests {
+                // Legacy peers share the original admission deadline.
+                until = until.min(open_until?);
+            }
+            Some(PairingDeadline {
+                attempt: link.attempt?,
+                until,
+            })
+        });
+        PairingView {
+            open_until,
+            attempts_left,
+            closed_reason,
+            awaiting_decision,
+            incoming_attempt,
+            preferred_attempt: self.preferred_attempt(),
+            outgoing_status: self.outgoing_status,
+            incoming_result: self.incoming_result,
+            incoming_review,
+            outgoing_review,
         }
     }
 
@@ -581,7 +743,7 @@ impl PairingFlow {
                         deadline: now.checked_add(self.timeouts.handshake),
                         attempt: None,
                         awaiting_decision: false,
-                        review_started: false,
+                        review: None,
                         decision: None,
                         reported: false,
                     },
@@ -634,7 +796,7 @@ impl PairingFlow {
                     let Some(il) = self.inbound.get_mut(&id) else {
                         return;
                     };
-                    if !il.awaiting_decision || !il.link.supports_requests || il.review_started {
+                    if !il.awaiting_decision || !il.link.supports_requests || il.review.is_some() {
                         return;
                     }
                     let (Some(attempt), Some(deadline)) =
@@ -645,7 +807,7 @@ impl PairingFlow {
                     // Hanya Confirm pertama pada dialog yang masih aktif.
                     // Jangan pernah membuka kembali gerbang koneksi masuk.
                     if self.window.set_candidate_deadline(id, now, deadline) {
-                        il.review_started = true;
+                        il.review = Some(ReceivedReview { request });
                         il.deadline = Some(deadline);
                         self.outbox.push(PairingOut::Review { attempt, request });
                     }
@@ -708,17 +870,12 @@ impl PairingFlow {
                     }
                 }
             }
-            self.outbox.push(PairingOut::Prompt {
-                attempt,
-                name: view.name,
-                code: view.code.digits(),
-                fingerprint: fp_hex(&view.fingerprint),
-                initiator: view.initiator,
-                supports_requests: self
-                    .inbound
-                    .get(&id)
-                    .is_some_and(|il| il.link.supports_requests),
-            });
+            let supports_requests = self
+                .inbound
+                .get(&id)
+                .is_some_and(|il| il.link.supports_requests);
+            self.outbox
+                .push(PairingOut::prompt(attempt, view, supports_requests));
         }
         let Some(il) = self.inbound.get_mut(&id) else {
             return;
@@ -766,14 +923,9 @@ impl PairingFlow {
         if let Some(view) = prompt {
             o.awaiting_decision = true;
             o.deadline = now.checked_add(self.timeouts.dialog);
-            self.outbox.push(PairingOut::Prompt {
-                attempt,
-                name: view.name,
-                code: view.code.digits(),
-                fingerprint: fp_hex(&view.fingerprint),
-                initiator: view.initiator,
-                supports_requests: o.link.as_ref().is_some_and(|l| l.supports_requests),
-            });
+            let supports_requests = o.link.as_ref().is_some_and(|link| link.supports_requests);
+            self.outbox
+                .push(PairingOut::prompt(attempt, view, supports_requests));
         }
         let Some(o) = self.outbound.as_mut() else {
             return;

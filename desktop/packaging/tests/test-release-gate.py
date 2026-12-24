@@ -137,7 +137,11 @@ class Gates(unittest.TestCase):
                     windows[name] = {"result":"pass","evidence":"synthetic Windows fixture"}
             qa = {"sha":SHA,"version":VERSION,"candidate_run":"12","files":hashes,
                   "targets":{"darwin":results,"windows":windows}}
-            gate.verify_qa(qa,SHA,VERSION,"12",hashes,platforms)
+            with self.assertRaisesRegex(ValueError, "GF-DRAG"):
+                gate.verify_qa(qa,SHA,VERSION,"12",hashes,platforms)
+            qa["native_drag"] = self.drag_record()
+            with patch.object(gate, "read_json", return_value=self.drag_matrix()):
+                gate.verify_qa(qa,SHA,VERSION,"12",hashes,platforms)
             wrong = copy.deepcopy(qa)
             wrong["targets"]["darwin"]["pilot_n_to_b"]["result"] = "pending"
             with self.assertRaises(ValueError): gate.verify_qa(wrong,SHA,VERSION,"12",hashes,platforms)
@@ -148,6 +152,59 @@ class Gates(unittest.TestCase):
                     del wrong["targets"]["windows"][name]
                     with self.assertRaisesRegex(ValueError, "gates missing"):
                         gate.verify_qa(wrong,SHA,VERSION,"12",hashes,platforms)
+
+    @staticmethod
+    def drag_record():
+        return {"direction": "X-DRAG-windows-macos", "route": "lan",
+                "result": "pass", "evidence": "fixture/physical/GF-DRAG/12"}
+
+    @staticmethod
+    def drag_matrix():
+        return [{"os": os_id, "role": "both", "feature": "drag_native", "route": "lan",
+                 "code_status": "app-compiled", "gate_status": "pending-validation"}
+                for os_id in ("windows", "macos")]
+
+    def test_native_drag_requires_passing_cross_os_record(self):
+        with patch.object(gate, "read_json", return_value=self.drag_matrix()):
+            for fields in ({"direction": "X-DRAG-windows-windows"}, {"direction": "X-DRAG-macos-macos"},
+                           {"direction": "X-DRAG-linux_wayland-macos"}, {"direction": "X-DRAG-linux-linux"},
+                           {"direction": "X-DRAG-windows-macos-extra"}, {"direction": "drop_zone"},
+                           {"direction": None}, {"route": "other"}, {"route": None},
+                           {"result": "pending-validation"}, {"result": "skip"}, {"evidence": "  "},
+                           {"evidence": False}):
+                with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "GF-DRAG"):
+                    gate.verify_native_drag(self.drag_record() | fields)
+
+    def test_native_drag_matches_both_endpoints_on_one_route(self):
+        record = self.drag_record()
+        matrix = self.drag_matrix()
+        for endpoint in matrix:
+            for fields in ({"code_status": "not-implemented"}, {"code_status": ""},
+                           {"feature": "drop_zone"}, {"route": "ble"}, {"role": "target"}):
+                rows = [row | fields if row is endpoint else row for row in matrix]
+                with self.subTest(os=endpoint["os"], fields=fields), patch.object(gate, "read_json", return_value=rows):
+                    with self.assertRaisesRegex(ValueError, "GF-DRAG"):
+                        gate.verify_native_drag(record)
+        with patch.object(gate, "read_json", return_value=matrix + matrix[:1]):
+            with self.assertRaisesRegex(ValueError, "GF-DRAG"):
+                gate.verify_native_drag(record)
+
+    def test_native_drag_one_direction_suffices_without_granting_full_matrix_support(self):
+        systems = ("macos", "linux", "windows")
+        for route in ("lan", "ble", "tailscale"):
+            for source in systems:
+                for target in systems:
+                    if source == target:
+                        continue
+                    rows = [row | {"os": system, "route": route}
+                            for row, system in zip(self.drag_matrix(), (source, target))]
+                    with patch.object(gate, "read_json", return_value=rows):
+                        gate.verify_native_drag(self.drag_record() | {
+                            "direction": f"X-DRAG-{source}-{target}", "route": route})
+
+    def test_receipt_rejects_duplicate_qa_fields(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            gate.parse_qa(b'{"native_drag":{"result":"failed","result":"pass"}}')
 
     def test_version_bounds(self):
         gate.validate_inputs(SHA, "65535.65535.65535")

@@ -42,7 +42,7 @@ async function open(state = base(), ctx) {
   await remount(m, state, NOOPS);
   return m;
 }
-const prompt = (o = {}) => ({ type: "pairing_prompt", attempt: 3, name: "Office PC", code: "482913", fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890", initiator: false, ...o });
+const prompt = (o = {}) => ({ type: "pairing_prompt", attempt: 3, name: "Office PC", code: "482913", fingerprint: "ab12cd34ef567890".repeat(4), initiator: false, ...o });
 const flags = (m, attr) => Object.fromEntries(qa(m, `[${attr}]`).map((e) => [e.getAttribute(attr), e.checked]));
 
 test("Devices distinguishes direct, relayed, unknown and offline routes and updates latency", async () => {
@@ -53,8 +53,9 @@ test("Devices distinguishes direct, relayed, unknown and offline routes and upda
   assert.match(label(), /Direct on local network/);
   for (const [route, expected] of [
     [{kind: "tailscale", class: "slow", direct: false, rtt_ms: 130}, /Relayed via Tailscale · slow route · round trip ≤ 130 ms/],
-    [{kind: "tailscale", class: "slow"}, /^Tailscale · slow route$/],
-    [{kind: "tailscale", class: "slow", direct: true}, /^Direct via Tailscale/],
+    [{kind: "tailscale", class: "slow"}, /^Tailscale$/],
+    [{kind: "tailscale", class: "slow", direct: true}, /^Direct via Tailscale$/],
+    [{kind: "tailscale", class: "slow", direct: true, rtt_ms: 10}, /^Direct via Tailscale · round trip ≤ 10 ms$/],
     [{kind: "ble", class: "slow"}, /Bluetooth · slow route/],
   ]) {
     p.route = route;
@@ -83,6 +84,20 @@ test("a latency sample updates the label in place without replacing focused perm
     if (latency) assert.ok(text.endsWith(`${latency} ms`));
     else assert.doesNotMatch(text, /round trip/);
   }
+});
+
+test("Tailscale lease timing alone cannot trigger a lag warning", async () => {
+  const { slowRouteNotice } = await import(pathToFileURL(path.join(UI_DIR, "panels/devices/route.js")).href);
+  const messages = [];
+  const check = slowRouteNotice(message => messages.push(message));
+  const peer = direct => ({ online: true, id: P3, route: { kind: "tailscale", direct, class: "slow" } });
+  for (const direct of [undefined, true, undefined]) check([peer(direct)]);
+  assert.equal(messages.length, 0);
+  check([peer(false)]);
+  assert.equal(messages.length, 1);
+  check([peer(true)]);
+  check([peer(false)]);
+  assert.equal(messages.length, 1);
 });
 
 test("slow route notice waits for idle, survives snapshots and cools down across reconnects", async () => {
@@ -197,7 +212,7 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
   assert.ok(dlg.getAttribute("aria-labelledby"));
   assert.equal(q(m, '[data-field="code"]').textContent, "482913");
   assert.match(q(m, '[data-field="name_note"]').textContent, /unverified/);
-  assert.equal(q(m, '[data-field="fingerprint"]').textContent, "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890");
+  assert.equal(q(m, '[data-field="fingerprint"]').textContent, prompt().fingerprint);
   assert.ok(q(m, "summary"));
   q(m, '[data-preset="control"]').click();
   q(m, '[data-action="pair-accept"]').click();
@@ -211,21 +226,230 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3, why: null });
   assert.ok(q(m, '[role="dialog"]') === null, "dialog harus tertutup");
   assert.equal(qa(m, '[class="dev-backdrop"]').length, 0);
-  assert.equal(q(m, '[role="status"]').textContent, "Pairing succeeded");
+  assert.equal(q(m, '[data-device-status]').textContent, "Pairing succeeded");
 });
 
-test("pairing gagal diterjemahkan", async () => {
+test("a finished request cannot reopen a prompt or overwrite a later decision", async t => {
   const m = await open();
-  for (const [why, txt] of [["rejected", "rejected"], ["failed", "the session ended before pairing completed"],
-    ["connection_timeout", "the connection timed out before a code appeared"],
-    ["target_window_closed", "select “Allow pairing” on the target device, then try again"], ["aneh", "aneh"]]) {
-    m.ipc.emit(PAIRING, prompt());
-    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why });
-    assert.equal(q(m, '[role="status"]').textContent, `Pairing failed: ${txt}`);
+  t.after(() => m.panel.unmount());
+  const result = (attempt, ok) => m.ipc.emit(PAIRING, { type: "pairing_result", attempt, ok, why: ok ? null : "rejected" });
+  result(1, false);
+  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  assert.ok(!q(m, '[role="dialog"]'));
+  m.ipc.emit(PAIRING, prompt({ attempt: 2 }));
+  result(2, true);
+  result(1, false);
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+});
+
+test("a replaced code stays retired after the new dialog closes", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const old = { type: "pairing_result", attempt: 1, ok: false, why: "rejected" };
+  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  m.ipc.emit(PAIRING, prompt({ attempt: 2, code: "654321" }));
+  m.ipc.emit(PAIRING, old);
+  assert.equal(q(m, '[data-field="code"]').textContent, "654321");
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: true });
+  m.ipc.emit(PAIRING, old);
+  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  assert.ok(!q(m, '[role="dialog"]'));
+  assert.deepEqual(cmds(m, "pairing_confirm").map(c => [c.args.attempt, c.args.accept]), [[1, false]]);
+});
+
+test("device status cannot be overwritten by malformed results or retired attempts after remount", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const old = { type: "pairing_result", attempt: 1, ok: false, why: "connection_timeout" };
+  m.ipc.emit(PAIRING, old);
+  await remount(m, base(), NOOPS);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: true });
+  m.ipc.emit(PAIRING, old);
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  for (const attempt of [null, undefined, 0, -1, 1.5, "3", 2 ** 53]) {
+    m.ipc.emit(PAIRING, { ...old, attempt });
+    m.ipc.emit(PAIRING, prompt({ attempt }));
+    assert.ok(!q(m, '[role="dialog"]'));
+    assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
   }
-  m.ipc.emit(PAIRING, prompt());
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why: "expired" });
-  assert.match(q(m, '[role="status"]').textContent, /pairing code expired.*Allow pairing.*new code/);
+  m.ipc.emit(PAIRING, { ...old, attempt: 3, ok: "false" });
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
+  assert.ok(q(m, '[role="dialog"]'));
+});
+
+test("Devices replaces the previous timeout immediately and waits for its own command ID", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  let reply;
+  await remount(m, base(), { pair_with: () => new Promise(resolve => { reply = resolve; }) });
+  const status = () => q(m, "[data-device-status]").textContent;
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 1, ok: false, why: "connection_timeout" });
+  assert.match(status(), /timed out/);
+  q(m, '[data-candidate="0"] [data-action="pair"]').click();
+  await tick();
+  assert.match(status(), /Sending pairing request/);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 5, ok: true });
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: false, why: "rejected" });
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: true });
+  assert.match(status(), /Sending pairing request/);
+  reply({ attempt: 2 });
+  await tick();
+  assert.equal(status(), "Pairing was declined.");
+  assert.ok(!q(m, '[data-candidate="0"] [data-action="pair"]').hasAttribute("aria-disabled"));
+});
+
+for (const accepted of [true, false]) {
+  test("a late pairing command reply preserves the user's " + (accepted ? "approval" : "decline"), async t => {
+    const m = await open();
+    t.after(() => m.panel.unmount());
+    let ack;
+    await remount(m, base(), {
+      ...NOOPS,
+      pair_with: () => new Promise(resolve => { ack = resolve; }),
+    });
+    q(m, '[data-candidate="0"] [data-action="pair"]').click();
+    await tick();
+    m.ipc.emit(PAIRING, prompt({ attempt: 45, initiator: true }));
+    q(m, accepted ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+    await tick();
+    const status = () => q(m, "[data-device-status]").textContent;
+    const decision = status();
+    assert.match(decision, accepted ? /Waiting for the other device/ : /declined/);
+    ack({ attempt: 45 });
+    await tick();
+    assert.equal(status(), decision);
+    assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args.accept), [accepted]);
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 45, ok: accepted, why: accepted ? null : "rejected" });
+    assert.ok(!q(m, '[data-candidate="0"] [data-action="pair"]').hasAttribute("aria-disabled"));
+    assert.match(status(), accepted ? /succeeded/ : /declined/);
+  });
+}
+
+for (const [accept, why] of [[true, null], [true, "rejected"], [true, "gagal_simpan"], [true, "expired"], [false, "rejected"]]) {
+  for (const reply of ["reject", "invalid", "missing"]) {
+    test(`terminal prompt survives a late start reply ${reply} ${accept} ${why}`, async t => {
+      const m = await open();
+      t.after(() => m.panel.unmount());
+      let finish;
+      await remount(m, base(), {
+        ...NOOPS,
+        pair_with: () => new Promise((resolve, reject) => {
+          finish = () => reply === "reject" ? reject(new Error("late transport error"))
+            : resolve(reply === "invalid" ? { attempt: -1 } : {});
+        }),
+      });
+      const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+      button.click();
+      await tick();
+      m.ipc.emit(PAIRING, prompt({ attempt: 48, initiator: true }));
+      q(m, accept ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+      await tick();
+      m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 48, ok: !why, why });
+      const status = () => q(m, "[data-device-status]").textContent;
+      const outcome = status();
+      assert.match(outcome, ({ rejected: /declined/, gagal_simpan: /save the pairing/, expired: /expired/ })[why] ?? /succeeded/);
+      finish();
+      await tick();
+      assert.equal(status(), outcome);
+      assert.ok(!button.hasAttribute("aria-disabled"));
+      assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args.accept), [accept]);
+      assert.equal(cmds(m, "pair_with").length, 1);
+    });
+  }
+}
+
+test("a prompt result releases its start request while the original reply is still missing", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  let release, id = 61;
+  await remount(m, base(), {
+    ...NOOPS,
+    pair_with: () => id === 61 ? new Promise((_, reject) => { release = reject; }) : { attempt: id },
+  });
+  const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+  button.click();
+  await tick();
+  m.ipc.emit(PAIRING, prompt({ attempt: id, initiator: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: id, ok: false, why: "expired" });
+  assert.ok(!button.hasAttribute("aria-disabled"));
+  id++;
+  button.click();
+  await tick();
+  release(new Error("late start"));
+  await tick();
+  assert.ok(button.hasAttribute("aria-disabled"));
+  assert.match(q(m, "[data-device-status]").textContent, /Pairing with/);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: id, ok: true });
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  assert.ok(!button.hasAttribute("aria-disabled"));
+});
+
+test("malformed pairing command IDs never block the next explicit retry", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  let id;
+  await remount(m, base(), { pair_with: () => ({ attempt: id }) });
+  const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+  for (id of [0, -1, 0.5, "3", 2 ** 53, null]) {
+    button.click();
+    await tick();
+    assert.ok(!button.hasAttribute("aria-disabled"));
+    assert.match(q(m, "[data-device-status]").textContent, /try again/i);
+  }
+  id = 46;
+  button.click();
+  await tick();
+  assert.ok(button.hasAttribute("aria-disabled"));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: id, ok: true });
+  assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
+  assert.equal(cmds(m, "pair_with").length, 7);
+});
+
+test("a delayed result for a superseded code does not replace a newer prompt", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  q(m, '[data-action="pair-reject"]').click();
+  await tick();
+  m.ipc.emit(PAIRING, prompt({ attempt: 2, code: "654321" }));
+  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  assert.equal(q(m, '[data-field="code"]').textContent, "654321");
+  assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args.attempt), [1]);
+});
+
+test("pairing outcomes give a next step without exposing internal errors", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  let attempt = 3;
+  for (const [why, txt] of [["rejected", /^Pairing was declined\.$/], ["failed", /Pairing did not finish.*Check.*connection/],
+    ["connection_timeout", /timed out before a code appeared.*Allow pairing/],
+    ["target_window_closed", /Select Allow pairing.*select Pair again/]]) {
+    m.ipc.emit(PAIRING, prompt({ attempt }));
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt, ok: false, peer: null, why });
+    assert.match(q(m, '[data-device-status]').textContent, txt);
+    attempt++;
+  }
+  m.ipc.emit(PAIRING, prompt({ attempt }));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt, ok: false, peer: null, why: "expired" });
+  assert.match(q(m, '[data-device-status]').textContent, /pairing code expired.*Allow pairing.*new code/);
+});
+
+test("unknown pairing results use a safe message in the panel and the notification", async t => {
+  const notices = [];
+  const m = await open(base(), { notify: text => notices.push(text) });
+  t.after(() => m.panel.unmount());
+  m.root.hidden = true;
+  let attempt = 3;
+  for (const why of ["unexpected_internal_detail", "constructor", "__proto__", "toString", null, {}, ["rejected"]]) {
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: attempt++, ok: false, peer: null, why });
+    const label = q(m, '[data-device-status]').textContent;
+    assert.match(label, /^Pairing did not finish.*Check.*connection/);
+    assert.equal(notices.at(-1), label);
+    assert.doesNotMatch(label, /internal_detail|object Object|constructor|rejected|function|__proto__/i);
+  }
 });
 
 test("Tidak cocok: accept false, semua false; prompt baru menggantikan dan menolak attempt lama (n-N5)", async () => {
@@ -263,11 +487,12 @@ test("bawaan sakelar penjawab dan pemrakarsa; perubahan ikut terkirim", async ()
   m.ipc.emit(PAIRING, prompt());
   assert.deepEqual(flags(m, "data-dperm"), { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false });
   assert.ok(q(m, '[data-dperm="make_controller"]') === null, "penjawab tanpa make_controller");
-  m.ipc.emit(PAIRING, prompt({ initiator: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "rejected" });
+  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
   assert.deepEqual(flags(m, "data-dperm"), { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false, make_controller: false });
   const s = base(); s.me.controller = false;
   m.panel.update(s);
-  m.ipc.emit(PAIRING, prompt({ initiator: true }));
+  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
   assert.equal(flags(m, "data-dperm").make_controller, false);
   q(m, '[data-preset="control"]').click();
   assert.equal(flags(m, "data-dperm").make_controller, true);
@@ -290,7 +515,12 @@ test("make_controller false bila me.controller true", async () => {
 });
 
 test("jendela tertutup: alasan tampil", async () => {
-  for (const [r, t] of [["expired", "Time expired"], ["attempts_exhausted", "No attempts left"], ["closed", "Closed"], ["paired", "Paired successfully"]]) {
+  for (const [r, t] of [
+    ["expired", "The pairing window expired. Select Allow pairing to try again."],
+    ["attempts_exhausted", "No pairing attempts left. Select Allow pairing to start again."],
+    ["closed", "The pairing window closed. Select Allow pairing to try again."],
+    ["paired", "Paired successfully"],
+  ]) {
     const s = base(); s.pairing = { open_until: null, attempts_left: 0, closed_reason: r };
     const m = await open(s);
     assert.equal(q(m, '[data-field="closed_reason"]').textContent, t);
@@ -340,14 +570,25 @@ test("aksi peer memakai argumen K-5", async () => {
   const s = controlReadyState();
   s.peers[0].their_perms = { ...s.peers[0].their_perms, control: true }; // Kendalikan hanya aktif bila diizinkan
   const m = await open(s);
-  const row = q(m, `[data-peer="${P3}"]`);
-  const click = async (a) => { row.querySelector(`[data-action="${a}"]`).click(); await tick(); };
+  const click = async (a) => { q(m, `[data-peer="${P3}"] [data-action="${a}"]`).click(); await tick(); };
   q(m, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await click("disconnect"); await click("focus");
   assert.deepEqual(cmds(m, "peer_connect")[0].args, { peer: P2 });
   assert.deepEqual(cmds(m, "peer_disconnect")[0].args, { peer: P3 });
   assert.deepEqual(cmds(m, "focus_set")[0].args, { target: { type: "peer", peer: P3 } });
   assert.ok(!q(m, '[data-action="focus-local"]'));
+  // izin: ubah satu, enam bool
+  const cb = q(m, `[data-peer="${P3}"] [data-perm="control"]`);
+  cb.checked = false; cb.dispatch("change"); await tick();
+  const before = { control: true, broadcast: true, clip_read: true, clip_write: true, files_send: true, files_receive: true };
+  assert.deepEqual(cmds(m, "peer_set_perms")[0].args, { peer: P3, before, perms: { ...before, control: false } });
+  const sw = q(m, `[data-peer="${P3}"] [data-option="swap_ctrl_cmd"]`);
+  sw.checked = false; sw.dispatch("change"); await tick();
+  assert.deepEqual(cmds(m, "peer_set_options")[0].args, {
+    peer: P3, auto_connect: true, swap_ctrl_cmd: false, before: { auto_connect: true, swap_ctrl_cmd: true },
+  });
+  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
+  assert.ok(grants.querySelectorAll("li").some(item => /read the clipboard/.test(item.textContent)));
   // lupakan: dua langkah
   await click("forget");
   assert.equal(cmds(m, "peer_forget").length, 0);
@@ -356,15 +597,38 @@ test("aksi peer memakai argumen K-5", async () => {
   await click("forget");
   q(m, '[data-action="forget-confirm"]').click(); await tick();
   assert.deepEqual(cmds(m, "peer_forget")[0].args, { peer: P3 });
-  // izin: ubah satu, enam bool
-  const cb = q(m, `[data-peer="${P3}"] [data-perm="control"]`);
-  cb.checked = false; cb.dispatch("change"); await tick();
-  assert.deepEqual(cmds(m, "peer_set_perms")[0].args, { peer: P3, perms: { control: false, broadcast: true, clip_read: true, clip_write: true, files_send: true, files_receive: true } });
-  const sw = q(m, `[data-peer="${P3}"] [data-option="swap_ctrl_cmd"]`);
-  sw.checked = false; sw.dispatch("change"); await tick();
-  assert.deepEqual(cmds(m, "peer_set_options")[0].args, { peer: P3, auto_connect: true, swap_ctrl_cmd: false });
-  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
-  assert.ok(grants.querySelectorAll("li").some(item => /read the clipboard/.test(item.textContent)));
+});
+
+test("Shortcut help names the keys on both computers and stays specific to the selected peer", async () => {
+  for (const [session, target, localKey, remoteKey] of [
+    ["windows", "macos", "Win", "Cmd"], ["macos", "windows", "Cmd", "Win"],
+    ["x11", "windows", "Super", "Win"], ["wayland", "macos", "Super", "Cmd"],
+    ["x11", "linux", "Super", "Super"],
+  ]) {
+    const s = localState();
+    s.backends = { session };
+    const p = s.peers.find(peer => peer.id === P3);
+    p.os = target;
+    p.options.swap_ctrl_cmd = true;
+    const m = await open(s, { os: "macos" });
+    const row = () => q(m, `[data-peer="${P3}"]`);
+    const input = () => row().querySelector('[data-option="swap_ctrl_cmd"]');
+    const hint = () => row().querySelector('[data-field="keyboard-mapping"]');
+    assert.equal(input().parent.querySelector("span").textContent, `Swap Ctrl and ${localKey}`);
+    assert.equal(input().getAttribute("aria-describedby"), hint().getAttribute("id"));
+    assert.match(hint().textContent, new RegExp(`Ctrl sends ${remoteKey} and ${localKey} sends Ctrl`));
+    assert.match(hint().textContent, /keyboard layout/i);
+    const other = q(m, `[data-peer="${P2}"] [data-field="keyboard-mapping"]`);
+    const original = other.textContent;
+    assert.notEqual(other.getAttribute("id"), hint().getAttribute("id"));
+    input().checked = false;
+    input().dispatch("change");
+    assert.doesNotMatch(hint().textContent, /sends Ctrl/);
+    assert.ok(hint().textContent.includes(remoteKey));
+    assert.equal(other.textContent, original);
+    await tick();
+    m.panel.unmount();
+  }
 });
 
 test("Pairing waits for the matching result before admitting another candidate", async () => {
@@ -379,7 +643,7 @@ test("Pairing waits for the matching result before admitting another candidate",
   assert.equal(cmds(m, "pair_with").length, 1);
   m.panel.update({ ...s, candidates: s.candidates.slice(0, 2) });
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 99, ok: false, why: "closed" });
-  assert.match(q(m, '[role="status"]').textContent, /Pairing with/);
+  assert.match(q(m, '[data-device-status]').textContent, /Pairing with/);
   assert.equal(q(m, '[data-candidate="1"] [data-action="pair"]').getAttribute("aria-disabled"), "true");
   q(m, '[data-candidate="1"] [data-action="pair"]').click();
   await tick();
@@ -406,11 +670,11 @@ test("bukan pengendali: petunjuk tampil dan reject bukan_pengendali", async () =
   await remount(m2, base(), { peer_connect: () => { throw { code: "bukan_pengendali", message: "x" }; } });
   q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
-  assert.match(q(m2, '[role="status"]').textContent, /Control other devices/);
+  assert.match(q(m2, '[data-device-status]').textContent, /Control other devices/);
   await remount(m2, base(), { peer_connect: () => { throw { code: "lain", message: "Gagal total" }; } });
   q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
-  assert.equal(q(m2, '[role="status"]').textContent, "Gagal total");
+  assert.equal(q(m2, '[data-device-status]').textContent, "Gagal total");
 });
 
 test("unmount menghentikan listen dan timer", async () => {
@@ -428,7 +692,7 @@ test("unmount menghentikan listen dan timer", async () => {
 
 test("aria: status polite; tanpa __TAURI__ di devices.js", async () => {
   const m = await open();
-  const st = q(m, '[role="status"]');
+  const st = q(m, '[data-device-status]');
   assert.equal(st.getAttribute("aria-live"), "polite");
   assert.ok(qa(m, "input").length > 0);
   const src = fs.readFileSync(path.join(UI_DIR, "panels", "devices.js"), "utf8");
@@ -442,13 +706,13 @@ test("kedaluwarsa dan percobaan habis: transisi dari jendela terbuka menampilkan
     assert.ok(q(m, '[data-field="countdown"]'));
     const s = base(); s.pairing = { open_until: null, attempts_left: 0, closed_reason: "attempts_exhausted" };
     m.panel.update(s);
-    assert.equal(q(m, '[data-field="closed_reason"]').textContent, "No attempts left");
+    assert.match(q(m, '[data-field="closed_reason"]').textContent, /No pairing attempts left.*Allow pairing/);
     assert.ok(q(m, '[data-field="countdown"]') === null, "hitung mundur hilang");
     mock.timers.tick(5000);
     assert.equal(cmds(m, "pairing_open").length, 0);
     m.ipc.emit(PAIRING, prompt());
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why: "attempts_exhausted" });
-    assert.equal(q(m, '[role="status"]').textContent, "Pairing failed: no attempts left");
+    assert.match(q(m, '[data-device-status]').textContent, /No pairing attempts left.*Allow pairing/);
     m.panel.unmount();
   } finally { mock.timers.reset(); }
 });
@@ -457,10 +721,11 @@ test("fingerprint penuh ada di <details>; penjelasan pengendali hanya di pemraka
   const m = await open();
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
   const det = q(m, '[data-field="fingerprint_box"]');
-  assert.equal(det.querySelector('[data-field="fingerprint"]').textContent, "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890");
+  assert.equal(det.querySelector('[data-field="fingerprint"]').textContent, prompt().fingerprint);
   assert.ok(det.querySelector("summary"));
   assert.match(q(m, '[data-field="controller_note"]').textContent, /can read the data it forwards/);
-  m.ipc.emit(PAIRING, prompt());
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "rejected" });
+  m.ipc.emit(PAIRING, prompt({ attempt: 4 }));
   assert.ok(q(m, '[data-field="controller_note"]') === null, "penjawab tanpa penjelasan pengendali");
 });
 
@@ -474,7 +739,7 @@ test("Cocok tidak terkirim ganda; gagal mengaktifkan kembali; Tidak cocok menutu
   assert.equal(cmds(m, "pairing_confirm").length, 1);
   assert.equal(acc().getAttribute("disabled"), "");
   await tick();
-  assert.equal(q(m, '[role="status"]').textContent, "Gagal kirim");
+  assert.equal(q(m, '[data-device-status]').textContent, "Gagal kirim");
   assert.equal(q(m, '[role="dialog"]').querySelector("[data-pair-error]").textContent, "Gagal kirim");
   assert.ok(acc().getAttribute("disabled") === null, "Cocok aktif lagi");
   fail = false;
@@ -505,7 +770,7 @@ test("errors without detail use the English fallback", async () => {
   await remount(m, base(), { peer_disconnect: () => { throw {}; } });
   q(m, `[data-peer="${P3}"] [data-action="disconnect"]`).click();
   await tick();
-  assert.equal(q(m, '[role="status"]').textContent, "Something went wrong.");
+  assert.equal(q(m, '[data-device-status]').textContent, "Something went wrong.");
 });
 
 test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", async () => {
@@ -583,18 +848,21 @@ test("M-2: hasil gagal tanpa prompt (pair_with -> attempt 7) tetap tampil; notif
   await remount(m, base(), { pair_with: () => ({ attempt: 7 }) });
   q(m, '[data-candidate="0"] [data-action="pair"]').click();
   await tick();
-  assert.match(q(m, '[role="status"]').textContent, /Pairing with/);
+  assert.match(q(m, '[data-device-status]').textContent, /Pairing with/);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "closed" });
-  assert.equal(q(m, '[role="status"]').textContent, "Pairing failed: the pairing window was closed");
+  const closed = q(m, '[data-device-status]').textContent;
+  assert.match(closed, /pairing window closed.*Allow pairing/);
   // Panel terlihat: baris status sudah diumumkan; pemberitahuan shell tidak menggandakannya.
   assert.deepEqual(seen, []);
   m.root.hidden = true;
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "closed" });
-  assert.deepEqual(seen.at(-1), ["Pairing failed: the pairing window was closed", { panel: "devices" }]);
+  assert.deepEqual(seen, [], "repeat delivery does not trigger another announcement");
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 8, ok: false, peer: null, why: "closed" });
+  assert.deepEqual(seen.at(-1), [closed, { panel: "devices" }]);
   m.root.hidden = false;
   assert.ok(!q(m, '[role="dialog"]'));
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 8, ok: true, peer: P3, why: null });
-  assert.equal(q(m, '[role="status"]').textContent, "Pairing succeeded");
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 9, ok: true, peer: P3, why: null });
+  assert.equal(q(m, '[data-device-status]').textContent, "Pairing succeeded");
 });
 
 test("M-2: hasil attempt lain tidak menutup dialog yang sedang terbuka", async () => {
@@ -602,7 +870,7 @@ test("M-2: hasil attempt lain tidak menutup dialog yang sedang terbuka", async (
   m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "rejected" });
   assert.ok(q(m, '[role="dialog"]'));
-  assert.equal(q(m, '[role="status"]').textContent, "", "ignore unrelated results during an active request");
+  assert.equal(q(m, '[data-device-status]').textContent, "", "ignore unrelated results during an active request");
 });
 
 test("M-3: dua perubahan izin beruntun tanpa update -> panggilan kedua memuat keduanya", async () => {
@@ -617,6 +885,205 @@ test("M-3: dua perubahan izin beruntun tanpa update -> panggilan kedua memuat ke
   assert.equal(calls[1].control, false);
   assert.equal(calls[1].broadcast, false);
   assert.equal(Object.keys(calls[1]).length, 6);
+});
+
+// A late reply can arrive after a second edit or an entirely new pairing.
+async function unconfirmedChange(t, group = "permission", handlers = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const s = localState();
+  const p = s.peers[0];
+  p.my_perms.control = false;
+  p.my_perms.files_receive = true;
+  p.options = { ...p.options, auto_connect: false, files: { accept_direct: false } };
+  const field = group === "permission" ? "control" : group === "file" ? "accept_direct" : "auto_connect";
+  const saves = [];
+  const save = args => new Promise((resolve, reject) => saves.push({ args, resolve, reject }));
+  const m = await open(s);
+  const probe = { reads: 0 };
+  m.ctx.state = {
+    get: () => s,
+    async refresh() {
+      probe.reads++;
+      if (probe.read) return probe.read();
+      m.panel.update(structuredClone(s));
+    },
+  };
+  await remount(m, s, { ...NOOPS, peer_set_perms: save, peer_set_options: save, ...handlers });
+  t.after(() => m.panel.unmount());
+  const row = () => q(m, '[data-peer="' + P3 + '"]');
+  const box = () => row().querySelector('[data-' + (group === "permission" ? "perm" : "option") + '="' + field + '"]');
+  const edit = value => {
+    const input = box();
+    assert.ok(input && !input.disabled);
+    input.checked = value;
+    input.dispatch("change");
+  };
+  const apply = n => {
+    const { args } = saves[n];
+    if (group === "permission") p.my_perms = args.perms;
+    else if (group === "file") p.options.files = args.files;
+    else p.options.auto_connect = args.auto_connect;
+  };
+  const expire = async () => { t.mock.timers.tick(5001); await tick(); };
+  return { m, s, saves, row, box, edit, apply, expire, probe };
+}
+
+for (const group of ["permission", "file", "option"]) {
+  test("an observed save releases a queued undo when the reply is lost " + group, async t => {
+    const { m, s, saves, box, edit, apply, expire, probe } = await unconfirmedChange(t, group);
+    edit(true);
+    edit(false);
+    assert.equal(saves.length, 1);
+    apply(0);
+    m.panel.update(structuredClone(s));
+    assert.ok(!box().checked);
+    t.mock.timers.tick(4999);
+    assert.equal(saves.length, 1);
+    await expire();
+    assert.equal(probe.reads, 1);
+    assert.equal(saves.length, 2, "send only the user's unsent undo after confirming the first write");
+    apply(1);
+    saves[1].resolve();
+    await tick();
+    m.panel.update(structuredClone(s));
+    assert.ok(!box().checked);
+    saves[0].reject({ message: "Old write" });
+    await tick();
+    await expire();
+    assert.equal(saves.length, 2);
+    assert.equal(probe.reads, 1);
+    assert.doesNotMatch(q(m, '[data-device-status]').textContent, /Old write/);
+  });
+}
+
+test("an unconfirmed change cannot leave an optimistic grant or replay it after a late reply", async t => {
+  const { m, saves, box, edit, expire, probe } = await unconfirmedChange(t);
+  edit(true);
+  await expire();
+  assert.equal(probe.reads, 1);
+  assert.equal(saves.length, 1);
+  assert.equal(box().checked, false);
+  assert.match(q(m, '[data-device-status]').textContent, /could not confirm/i);
+  edit(true);
+  assert.equal(saves.length, 2, "a deliberate retry is possible");
+  saves[0].resolve();
+  await tick();
+  assert.equal(saves.length, 2);
+  assert.ok(box().checked);
+});
+
+test("an unconfirmed change keeps repeat pairing on hold until a saved permission can be read", async t => {
+  const { m, saves, box, edit, apply, expire, probe } = await unconfirmedChange(t);
+  edit(true);
+  saves[0].resolve();
+  await tick();
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
+  assert.ok(q(m, '[data-action="pair-accept"]').disabled);
+  apply(0);
+  await expire();
+  assert.equal(probe.reads, 1);
+  assert.ok(!q(m, '[data-action="pair-accept"]').disabled);
+  assert.ok(box().checked);
+  assert.equal(saves.length, 1);
+});
+
+test("an unconfirmed change offers a read-only recheck and never submits an abandoned edit", async t => {
+  const { m, s, saves, row, box, edit, expire, probe } = await unconfirmedChange(t);
+  edit(true);
+  edit(false);
+  probe.read = () => { throw new Error("Offline"); };
+  await expire();
+  const check = () => row().querySelector('[data-action="check-settings"]');
+  assert.ok(check());
+  assert.ok(box().disabled);
+  assert.match(row().querySelector('[data-field="save-warning"]').textContent, /could not confirm/i);
+  let complete;
+  probe.read = () => new Promise(resolve => { complete = resolve; });
+  check().click();
+  check().click();
+  assert.equal(probe.reads, 2);
+  saves[0].resolve();
+  await tick();
+  assert.equal(saves.length, 1);
+  m.panel.update(structuredClone(s)); // The same values in a fresh event are still evidence.
+  complete();
+  await tick();
+  assert.ok(!check());
+  assert.ok(!box().checked && !box().disabled);
+  assert.equal(saves.length, 1);
+  assert.match(saveErrorFor(m, P3), /could not confirm/i);
+  s.peers[0].my_perms.control = true;
+  m.panel.update(structuredClone(s));
+  assert.ok(box().checked);
+  assert.match(saveErrorFor(m, P3), /could not confirm/i, "a late grant cannot silently hide the warning");
+  assert.equal(saves.length, 1);
+});
+
+test("an unconfirmed change cannot cross an unpair, a newly paired peer or an unmount", async t => {
+  const { m, s, saves, edit, expire, probe } = await unconfirmedChange(t);
+  edit(true);
+  edit(false);
+  m.panel.update({ ...s, peers: [] });
+  m.panel.update(structuredClone(s));
+  await expire();
+  assert.equal(probe.reads, 0);
+  assert.equal(saves.length, 1);
+  edit(true);
+  m.panel.unmount();
+  await expire();
+  assert.equal(probe.reads, 0);
+  assert.equal(saves.length, 2);
+});
+
+test("unverified device settings keep keyboard focus on the safe recovery action", () => withDom(async focused => {
+  const s = localState();
+  let fail = true;
+  const m = await open(s);
+  try {
+    m.ctx.state = { get: () => s, refresh: async () => {
+      if (fail) throw new Error("No response");
+      m.panel.update(structuredClone(s));
+    } };
+    await remount(m, s, { peer_set_perms: () => new Promise(() => {}) });
+    const row = () => q(m, '[data-peer="' + P3 + '"]');
+    const box = m.panel.showDevice(P3, "control");
+    m.doc.activeElement = box;
+    mock.timers.enable({ apis: ["setTimeout"] });
+    box.checked = false;
+    box.dispatch("change");
+    assert.match(row().querySelector('[data-field="change-status"]').textContent, /Saving changes/);
+    mock.timers.tick(5001);
+    await tick();
+    const check = row().querySelector('[data-action="check-settings"]');
+    assert.ok(check && focused.at(-1) === check);
+    assert.ok(m.panel.showDevice(P3, "control") === check);
+    assert.ok(m.panel.showClipboardPermission(P3, "read") === check);
+    fail = false;
+    m.doc.activeElement = check;
+    check.click();
+    await tick();
+    const summary = row().querySelector('[data-action="details"]');
+    assert.ok(focused.at(-1) === summary);
+    assert.doesNotMatch(row().querySelector('[data-field="change-status"]').textContent, /Saving changes/);
+  } finally { m.panel.unmount(); mock.timers.reset(); }
+}));
+
+test("the device change indicator stays visible through redraws until confirmation", async t => {
+  const { m, row, box, edit, saves, s, apply } = await unconfirmedChange(t);
+  const status = () => row().querySelector('[data-field="change-status"]').textContent;
+  edit(true);
+  assert.match(status(), /Saving changes/);
+  assert.ok(box().checked);
+  s.peers[0].name = "New label";
+  m.panel.update(structuredClone(s));
+  assert.match(status(), /Saving changes/);
+  apply(0);
+  m.panel.update(structuredClone(s));
+  assert.doesNotMatch(status(), /Saving changes/);
+  saves[0].resolve();
+  await tick();
+  assert.ok(box().checked);
 });
 
 test("rapid edits wait for the previous save per device and keep the latest choices", async () => {
@@ -648,7 +1115,7 @@ test("rapid edits wait for the previous save per device and keep the latest choi
   await tick();
   assert.equal(q(m, '[data-perm="control"]').checked, false, "the first save succeeded before the snapshot");
   assert.equal(q(m, '[data-perm="broadcast"]').checked, true);
-  assert.equal(q(m, '[role="status"]').textContent, "Save failed");
+  assert.equal(q(m, '[data-device-status]').textContent, "Save failed");
   m.panel.unmount();
 });
 
@@ -668,7 +1135,7 @@ test("an old snapshot matching a quick undo cannot hide a failed save", async ()
   saves[1].reject({ message: "Could not undo" });
   await tick();
   assert.equal(control().checked, false);
-  assert.equal(q(m, '[role="status"]').textContent, "Could not undo");
+  assert.equal(q(m, '[data-device-status]').textContent, "Could not undo");
   m.panel.unmount();
 });
 
@@ -689,7 +1156,7 @@ test("forgetting a peer invalidates queued settings and any late replies, even i
   old.dispatch("change");
   assert.equal(cmds(m, "peer_set_perms").length, 1);
   assert.equal(q(m, '[data-perm="control"]').checked, true);
-  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, '[data-device-status]').textContent, "");
   m.panel.unmount();
 });
 
@@ -701,7 +1168,7 @@ test("M-3: perubahan izin gagal mengembalikan kotak centang ke nilai state", asy
   cb.checked = false; cb.dispatch("change");
   await tick();
   assert.equal(q(m, `[data-peer="${P3}"] [data-perm="control"]`).checked, true);
-  assert.equal(q(m, '[role="status"]').textContent, "failed");
+  assert.equal(q(m, '[data-device-status]').textContent, "failed");
 });
 
 test("M-3: opsi beruntun memuat keduanya; opsi gagal dikembalikan", async () => {
@@ -710,7 +1177,9 @@ test("M-3: opsi beruntun memuat keduanya; opsi gagal dikembalikan", async () => 
   const a = row().querySelector('[data-option="auto_connect"]'); a.checked = false; a.dispatch("change");
   const b = row().querySelector('[data-option="swap_ctrl_cmd"]'); b.checked = false; b.dispatch("change");
   await tick();
-  assert.deepEqual(cmds(m, "peer_set_options")[1].args, { peer: P3, auto_connect: false, swap_ctrl_cmd: false });
+  assert.deepEqual(cmds(m, "peer_set_options")[1].args, {
+    peer: P3, auto_connect: false, swap_ctrl_cmd: false, before: { auto_connect: false, swap_ctrl_cmd: true },
+  });
   await remount(m, base(), { peer_set_options: () => { throw { code: "x", message: "failed" }; } });
   const c = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
   const was = c.checked;
@@ -786,7 +1255,7 @@ test("m-7: Tidak cocok selalu menutup dialog walau pairing_confirm gagal", async
   q(m, '[data-action="pair-reject"]').click();
   await tick();
   assert.ok(!q(m, '[role="dialog"]'));
-  assert.equal(q(m, '[role="status"]').textContent, "attempt tidak dikenal");
+  assert.equal(q(m, '[data-device-status]').textContent, "attempt tidak dikenal");
   assert.equal(cmds(m, "pairing_confirm").length, 1);
 });
 
@@ -878,7 +1347,7 @@ test("a late command failure cannot restore a closed dialog after a final pairin
   reject({ message: "Late failure" });
   await tick();
   assert.ok(!q(m, '[role="dialog"]'));
-  assert.match(q(m, '[role="status"]').textContent, /code expired/);
+  assert.match(q(m, '[data-device-status]').textContent, /code expired/);
   m.panel.unmount();
 });
 
@@ -895,7 +1364,7 @@ test("a previous pairing response cannot unlock or overwrite a newer confirmatio
   await tick();
   assert.ok(qa(m, "[data-dperm]").every((input) => input.disabled));
   assert.equal(q(m, "[data-pair-error]").textContent, "");
-  assert.doesNotMatch(q(m, '[role="status"]').textContent, /Old error/);
+  assert.doesNotMatch(q(m, '[data-device-status]').textContent, /Old error/);
   assert.equal(cmds(m, "pairing_confirm").length, 2);
   m.panel.unmount();
 });
@@ -922,6 +1391,25 @@ test("first use puts pairing before optional setup and keeps addresses behind a 
   assert.ok(q(m, '[data-action="pairing-open"]'));
   m.panel.unmount();
 }));
+
+test("pairing stays open for Escape from an input method, a held key or another control", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  m.ipc.emit(PAIRING, prompt());
+  focusDialog(m);
+  const dialog = q(m, '[role="dialog"]');
+  for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+    const key = { ...ESC(), ...event };
+    m.root.ownerDocument.dispatch("keydown", key);
+    await tick();
+    assert.equal(cmds(m, "pairing_confirm").length, 0);
+    assert.ok(!key.flag.p);
+    assert.ok(q(m, '[role="dialog"]') === dialog, "the same pairing dialog remains open");
+  }
+  m.root.ownerDocument.dispatch("keydown", ESC());
+  await tick();
+  assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args.accept), [false]);
+});
 
 test("m-7: Escape = Tidak cocok sebelum menunggu hasil", async () => {
   const m = await open();
@@ -1274,6 +1762,118 @@ test("perangkat offline: tanpa Kendalikan mati; Hentikan percobaan mengikuti sta
   assert.equal(row().querySelector('[data-field="status"]').textContent, "Disconnected");
 });
 
+for (const [action, peer, op] of [["Reconnect", P2, "peer_connect"], ["Disconnect", P3, "peer_disconnect"]]) {
+  test(action + " recovers a lost reply without a second command and ignores the old failure", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const s = localState(), m = await open(s);
+    t.after(() => m.panel.unmount());
+    const writes = [];
+    let reads = 0;
+    m.ctx.state = { get: () => s, refresh: async () => { reads++; m.panel.update(structuredClone(s)); } };
+    await remount(m, s, { [op]: () => new Promise((resolve, reject) => writes.push({ resolve, reject })) });
+    const link = () => q(m, `[data-peer="${peer}"] [data-connection]`);
+    link().click();
+    t.mock.timers.tick(4999);
+    assert.equal(reads, 0);
+    assert.equal(link().getAttribute("aria-busy"), "true");
+    link().click();
+    t.mock.timers.tick(1);
+    await tick();
+    assert.equal(writes.length, 1);
+    assert.equal(reads, 1);
+    assert.ok(!link().hasAttribute("aria-busy"));
+    assert.ok(!link().hasAttribute("aria-disabled"));
+    assert.match(q(m, '[data-device-status]').textContent, /could not confirm.*connection/i);
+    link().click();
+    writes[0].reject({ message: "Late connection error" });
+    await tick();
+    assert.equal(writes.length, 2);
+    assert.equal(link().getAttribute("aria-disabled"), "true");
+    assert.equal(q(m, '[data-device-status]').textContent, "");
+    writes[1].resolve();
+    await tick();
+    assert.equal(link().getAttribute("aria-busy"), "true");
+    const next = structuredClone(s);
+    const remote = next.peers.find(p => p.id === peer);
+    remote.online = !remote.online;
+    remote.connecting = false;
+    m.panel.update(next);
+    t.mock.timers.tick(5001);
+    assert.equal(reads, 1);
+    assert.ok(!link().hasAttribute("aria-disabled"));
+  });
+}
+
+test("a connection check respects a new phase, an intervening retry and unmount", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const s = localState(), m = await open(s);
+  const reads = [];
+  m.ctx.state = { get: () => s, refresh: () => new Promise(resolve => reads.push(resolve)) };
+  const hang = () => new Promise(() => {});
+  await remount(m, s, { peer_connect: hang, peer_disconnect: hang });
+  const link = () => q(m, `[data-peer="${P2}"] [data-connection]`);
+  link().click();
+  t.mock.timers.tick(5001);
+  assert.equal(reads.length, 1);
+  s.peers[1].connecting = true;
+  m.panel.update(s);
+  link().click();
+  reads[0]();
+  await tick();
+  assert.equal(link().getAttribute("aria-busy"), "true");
+  assert.equal(q(m, '[data-device-status]').textContent, "");
+  m.panel.unmount();
+  t.mock.timers.tick(5001);
+  assert.equal(reads.length, 1);
+});
+
+test("a connection check failure releases the action for a deliberate retry", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const s = localState(), m = await open(s);
+  t.after(() => m.panel.unmount());
+  m.ctx.state = { get: () => s, refresh: async () => { throw new Error("offline"); } };
+  await remount(m, s, { peer_connect: () => new Promise(() => {}) });
+  const link = () => q(m, `[data-peer="${P2}"] [data-connection]`);
+  link().click();
+  t.mock.timers.tick(5001);
+  await tick();
+  assert.ok(!link().hasAttribute("aria-disabled"));
+  assert.match(q(m, '[data-device-status]').textContent, /could not confirm.*connection/i);
+  assert.equal(cmds(m, "peer_connect").length, 1);
+});
+
+test("a double click on Reconnect cannot cancel the new connection", async t => {
+  const s = localState(), m = await open(s);
+  t.after(() => m.panel.unmount());
+  const link = () => q(m, `[data-peer="${P2}"] [data-connection]`);
+  link().dispatch("click", { detail: 1 });
+  s.peers[1].connecting = true;
+  m.panel.update(structuredClone(s));
+  link().dispatch("click", { detail: 2 });
+  assert.equal(cmds(m, "peer_connect").length, 1);
+  assert.equal(cmds(m, "peer_disconnect").length, 0);
+  link().dispatch("click", { detail: 1 });
+  assert.equal(cmds(m, "peer_disconnect").length, 1);
+});
+
+test("forget requires a fresh decision on the currently displayed peer", async t => {
+  const s = localState(), m = await open(s);
+  t.after(() => m.panel.unmount());
+  const action = a => q(m, `[data-peer="${P3}"] [data-action="${a}"]`);
+  action("forget").click();
+  const old = action("forget-confirm");
+  old.dispatch("click", { detail: 2 });
+  assert.equal(cmds(m, "peer_forget").length, 0);
+  action("forget-cancel").click();
+  action("forget").click();
+  old.click();
+  assert.equal(cmds(m, "peer_forget").length, 0);
+  const current = action("forget-confirm");
+  current.click();
+  current.click();
+  assert.equal(cmds(m, "peer_forget").length, 1);
+});
+
 test("Reconnect keeps focus through a retry and ignores a late failure or repeated Enter", () => withDom(async focused => {
   const s = localState();
   const m = await open(s);
@@ -1299,7 +1899,7 @@ test("Reconnect keeps focus through a retry and ignores a late failure or repeat
   assert.equal(cmds(m, "peer_disconnect").length, 0);
   fail({ message: "Old connection failure" });
   await tick();
-  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, '[data-device-status]').textContent, "");
   assert.equal(link().textContent, "Cancel connection attempt");
   m.panel.unmount();
 }));
@@ -1309,16 +1909,16 @@ test("Reconnect does not announce a connection on command acknowledgement alone"
   const reconnect = q(m, `[data-peer="${P2}"] [data-connection]`);
   reconnect.click();
   await tick();
-  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, '[data-device-status]').textContent, "");
   assert.equal(q(m, `[data-peer="${P2}"] [data-field="status"]`).textContent, "Disconnected");
-  assert.ok(!reconnect.hasAttribute("aria-disabled"));
+  assert.equal(reconnect.getAttribute("aria-disabled"), "true");
   await remount(m, s, { peer_connect() { throw { message: "Could not reconnect" }; } });
   q(m, `[data-peer="${P2}"] [data-connection]`).click();
   await tick();
-  assert.equal(q(m, '[role="status"]').textContent, "Could not reconnect");
+  assert.equal(q(m, '[data-device-status]').textContent, "Could not reconnect");
   s.peers[1].online = true;
   m.panel.update(s);
-  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, '[data-device-status]').textContent, "");
   assert.equal(q(m, `[data-peer="${P2}"] [data-field="status"]`).textContent, "Connected");
   m.panel.unmount();
 });
@@ -1616,7 +2216,7 @@ test("visibilitas status memakai irisan wadah gulir dan viewport; diukur sesudah
   assert.equal(seen.length, 1, "tidak ada pemberitahuan baru");
   assert.deepEqual(dismissed, [1], "petunjuk percobaan pertama ditarik");
   assert.equal(status.getAttribute("aria-live"), "polite");
-  assert.match(status.textContent, /failed/);
+  assert.match(status.textContent, /^Pairing did not finish.*Check.*connection/);
 });
 
 test("baris status yang hanya terlihat sebagian dianggap tidak terlihat", async () => {
@@ -1703,7 +2303,7 @@ test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belu
   assert.match(note.textContent, /Move a mouse.*starting screen/);
   m.panel.update({ ...s, pointer_on: s.peers[0].id });
   assert.ok(note.hidden, "shell announces the receiver once");
-  const linux = await open(s, { os: "linux" });
+  const linux = await open({ ...s, backends: { session: "x11" } }, { os: "linux" });
   assert.match(linux.root.querySelector('[data-hint="controller"]').textContent, /to use your mouse and keyboard on another device/);
   m.panel.unmount(); linux.panel.unmount();
 });
@@ -1964,7 +2564,7 @@ test("Linux shared pointer warning stays accurate after an explicit control gran
   assert.equal(control.checked, false);
   control.checked = true;
   control.dispatch("change");
-  const warning = q(m, '[role="dialog"] [role="alert"]').textContent;
+  const warning = q(m, '[role="dialog"] [aria-live="assertive"]').textContent;
   assert.equal(warning, "Shared pointer isn’t supported on this computer.");
   assert.match(q(m, '[id="dev-pair-summary"]').textContent, /Allow Office PC to control this computer/);
   q(m, '[data-action="pair-accept"]').click();
@@ -2199,6 +2799,46 @@ test("restoring an incoming shared pointer grant keeps its mode and never adds o
   m.panel.unmount();
 });
 
+test("only a complete comparison can offer an approval or replace a valid dialog", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const malformed = [
+    { code: undefined }, { code: "12345" }, { code: "1234567" }, { code: 123456 },
+    { code: "12345 " }, { code: "12345\n" }, { code: "123456\n" }, { code: "１２３４５６" },
+    { name: null }, { initiator: "false" }, { supports_requests: 1 },
+    { fingerprint: [] }, { fingerprint: P3.slice(0, 8) }, { fingerprint: "x".repeat(64) },
+  ];
+  const compare = (overrides) => m.ipc.emit(PAIRING, prompt({ fingerprint: P3, ...overrides }));
+  for (const invalid of malformed) {
+    compare(invalid);
+    assert.equal(!!q(m, '[role="dialog"]'), false);
+  }
+  compare({ code: "001234" });
+  assert.equal(q(m, '[data-field="code"]').textContent, "001234");
+  for (const invalid of malformed) compare({ attempt: 4, ...invalid });
+  assert.equal(q(m, '[data-field="code"]').textContent, "001234");
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+});
+
+test("a malformed permission review never enables consent or consumes the valid review", async t => {
+  const m = await open(localState());
+  t.after(() => m.panel.unmount());
+  m.ipc.emit(PAIRING, prompt({ fingerprint: "b".repeat(64), supports_requests: true }));
+  const review = request => m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
+  const accept = () => q(m, '[data-action="pair-accept"]');
+  for (const bad of [undefined, true, 0, "", [], { files: "true" }, { control: 1 },
+    { files: true, broadcast: true }, { shared_pointer: true, control: true }]) {
+    review(bad);
+    assert.ok(accept().disabled);
+    accept().click();
+  }
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+  review({ control: false, clipboard: false, shared_pointer: false, files: true });
+  assert.ok(!accept().disabled);
+  assert.ok(q(m, '[data-dperm="files_receive"]').checked);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+});
+
 test("a known fingerprint preserves prior grants, never a name or short device code", async () => {
   const s = localState();
   const m = await open(s, { os: "linux" });
@@ -2206,7 +2846,11 @@ test("a known fingerprint preserves prior grants, never a name or short device c
   assert.deepEqual(flags(m, "data-dperm"), s.peers[0].my_perms);
   assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces this device/);
   assert.ok(!q(m, '[data-preset="shared"]'));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
   m.ipc.emit(PAIRING, prompt({ attempt: 4, fingerprint: P3.slice(0, 8) }));
+  assert.ok(!q(m, '[role="dialog"]'));
+  m.ipc.emit(PAIRING, prompt({ attempt: 5, name: s.peers[0].name }));
+  assert.ok(q(m, '[role="dialog"]'));
   assert.ok(Object.values(flags(m, "data-dperm")).every(v => !v));
   m.panel.unmount();
 });
@@ -2229,6 +2873,10 @@ test("Files only waits for the matching peer after confirmation and opens Sharin
   assert.ok(!next.querySelector('[data-action="next-transfer"]'));
   const paired = localState();
   paired.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update({ ...paired, peers: [{ ...paired.peers[0], online: false, connecting: true }] });
+  assert.match(next.querySelector("p").textContent, /Connecting to Office PC/);
+  assert.ok(!next.querySelector('[data-action="next-transfer"]'));
+  assert.ok(next.querySelector('[data-action="next-connect"]'));
   m.panel.update(paired);
   assert.ok(!next.querySelector('[data-action="next-onboarding"]'));
   assert.ok(q(m, '[data-role="macos-perm-banner"]').hidden);
@@ -2330,7 +2978,7 @@ test("a late permission or forget reply cannot hide the reason pairing stopped",
     }
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "access_changed" });
     await tick();
-    assert.match(q(m, '[role="status"]').textContent, /Pairing stopped.*access/);
+    assert.match(q(m, '[data-device-status]').textContent, /Pairing stopped.*access/);
     assert.ok(q(m, '[data-section="after-pairing"]').hidden);
     m.panel.unmount();
   }
@@ -2348,6 +2996,9 @@ test("revoking a grant from the mouse and keyboard preset ends the incoming tria
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
   const message = () => q(m, '[data-section="after-pairing"] p').textContent;
   assert.match(message(), /try controlling this computer/);
+  m.panel.update({ ...s, controlled_by: { peer: P3 } });
+  assert.match(message(), /Take back control.*window/);
+  assert.doesNotMatch(message(), /tray/);
   s.peers[0].my_perms = { ...s.peers[0].my_perms, control: false };
   m.panel.update(s);
   assert.match(message(), /No access granted/);
@@ -2396,6 +3047,10 @@ test("a first control trial requires a real route and never generates input", as
   assert.ok(!next.querySelector('[data-crossing]'));
   m.panel.update(s);
   assert.match(next.querySelector("p").textContent, /Return using the menu bar.*right edge.*and back/);
+  m.panel.update({ ...s, backends: { ...s.backends, session: "x11" } });
+  assert.match(next.querySelector("p").textContent, /Return to this computer.*right edge/);
+  assert.doesNotMatch(next.querySelector("p").textContent, /tray/);
+  m.panel.update(s);
   const trial = next.querySelector('[data-crossing="right"]');
   assert.equal(trial.getAttribute("aria-hidden"), "true");
   assert.deepEqual(trial.children.map(x => x.textContent), ["1", "2"]);
@@ -2443,7 +3098,7 @@ test("first pairing offers classic control first and labels shared pointer as an
   const classic = q(m, '[data-preset="control"]');
   const alternate = shared.closest("details");
   assert.ok(alternate && !alternate.hasAttribute("open"));
-  assert.match(alternate.querySelector("summary").textContent, /Experimental/);
+  assert.equal(alternate.querySelector("summary").textContent, "Shared pointer");
   assert.equal(classic.getAttribute("aria-pressed"), "false");
   assert.equal(shared.getAttribute("aria-pressed"), "false");
   assert.ok(!Object.values(flags(m, "data-dperm")).some(Boolean));
@@ -2478,15 +3133,25 @@ test("file options apply to one peer and report the current screen edge", async 
     input.checked = true;
     input.dispatch("change");
   };
+  assert.ok(option("on_contact").closest("label").hidden);
   enable("edge_send");
-  assert.match(hint(), /right edge.*before you release/);
+  assert.match(hint(), /Release on the right edge.*Esc/);
+  assert.ok(!option("on_contact").closest("label").hidden);
+  assert.equal(option("on_contact").checked, false);
   enable("accept_direct");
   await tick();
+  const initial = { edge_send: false, cross_screen: false, allow_drop: false, accept_direct: false };
+  const edge = { ...initial, edge_send: true };
   assert.deepEqual(cmds(m, "peer_set_options").map(c => c.args), [
-    { peer: P3, files: { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: false } },
-    { peer: P3, files: { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: true } },
+    { peer: P3, before: { files: initial }, files: edge },
+    { peer: P3, before: { files: edge }, files: { ...edge, accept_direct: true } },
   ]);
+  enable("on_contact");
+  await tick();
+  assert.ok(cmds(m, "peer_set_options").at(-1).args.files.on_contact);
+  assert.match(hint(), /right edge.*before you release/);
   enable("cross_screen");
+  assert.ok(option("on_contact").closest("label").hidden);
   assert.match(hint(), /compatible Tetituts/);
   assert.doesNotMatch(hint(), /before you release/);
   enable("allow_drop");
@@ -2497,6 +3162,8 @@ test("file options apply to one peer and report the current screen edge", async 
   enable("edge_send");
   await tick();
   assert.equal(option("cross_screen").checked, false);
+  assert.equal(option("on_contact").checked, false);
+  assert.ok(!cmds(m, "peer_set_options").at(-1).args.files.on_contact);
   s.peers[0].options.files = { edge_send: true, allow_drop: true, accept_direct: true };
   s.layout.routes = [];
   m.panel.update(s);
@@ -2697,4 +3364,871 @@ test("Windows explains when the connected Mac needs a newer build", async () => 
   assert.match(hint(), /allow.*drops/i);
   assert.match(hint(), /Esc/);
   m.panel.unmount();
+});
+
+test("Nearby devices supports search across transports without changing pairing targets", async t => {
+  const s = base();
+  s.peers = [];
+  s.candidates = Array.from({ length: 23 }, (_, i) => ({
+    source: "lan", name: "Studio", addresses: [`192.168.20.${i + 1}`],
+  }));
+  s.candidates.push({ name: "Head office", source: "ble", ble_id: "station-123", addresses: [] });
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  const search = q(m, '[data-action="search-nearby"]');
+  const next = q(m, '[data-action="next-nearby"]');
+  const rows = () => qa(m, "[data-candidate]");
+  assert.equal(rows().length, 10);
+  const old = q(m, '[data-candidate="0"] [data-action="pair"]');
+  next.click();
+  next.click();
+  assert.equal(rows().length, 4);
+  assert.equal(next.getAttribute("aria-disabled"), "true");
+  next.click();
+  old.click();
+  search.value = "STATION-123";
+  search.dispatch("input");
+  assert.equal(rows().length, 1);
+  assert.equal(q(m, '[data-candidate="23"] [data-field="name"]').textContent, "Head office");
+  q(m, '[data-candidate="23"] [data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with").map(c => c.args.endpoint), [{ type: "ble", value: "station-123" }]);
+  search.dispatch("keydown", { key: "Escape" });
+  assert.equal(rows().length, 10);
+  next.click();
+  next.click();
+  m.panel.update({ ...s, candidates: s.candidates.slice(0, 12) });
+  assert.equal(rows().length, 2);
+  assert.equal(rows()[0].getAttribute("data-candidate"), "10");
+});
+
+test("the displayed review clock follows the current attempt and starts after the request arrives", async t => {
+  const now = 1795949950000;
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  const s = localState();
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  const timer = () => q(m, '[data-field="review-time"]');
+  const accept = () => q(m, '[data-action="pair-accept"]');
+  s.pairing = { open_until: now + 2000, attempts_left: 1, awaiting_decision: true,
+    incoming_review: { attempt: 2, until: now + 30000 } };
+  m.panel.update(s);
+  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  assert.ok(timer().hidden);
+  t.mock.timers.tick(6000);
+  s.pairing.open_until = null;
+  s.pairing.incoming_review = { attempt: 3, until: Date.now() + 120000 };
+  m.panel.update(s);
+  assert.ok(timer().hidden);
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { files: true } });
+  assert.equal(timer().hidden, false);
+  assert.equal(timer().getAttribute("aria-live"), "off");
+  assert.match(timer().textContent, /2:00/);
+  const original = accept();
+  t.mock.timers.tick(57000);
+  assert.match(timer().textContent, /1:03/);
+  assert.ok(accept() === original);
+  m.panel.update({ ...s, pairing: { ...s.pairing, incoming_review: { attempt: 4, until: Date.now() + 2000 } } });
+  assert.ok(timer().hidden);
+  m.panel.update(s);
+  t.mock.timers.tick(63000);
+  assert.match(timer().textContent, /Waiting for pairing status/);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
+  assert.ok(timer() === null);
+});
+
+test("outgoing review time disappears on confirmation and does not apply to the next code", async t => {
+  const s = localState();
+  s.pairing = { awaiting_decision: true, outgoing_review: { attempt: 3, until: Date.now() + 120000 } };
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  const timer = () => q(m, '[data-field="review-time"]');
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  assert.equal(timer().hidden, false);
+  q(m, '[data-action="pair-accept"]').click();
+  assert.ok(timer().hidden);
+  await tick();
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true, attempt: 4 }));
+  assert.ok(timer().hidden);
+});
+
+const saveErrorFor = (m, id) => q(m, '[data-peer="' + id + '"] [data-field="save-error"]')?.textContent ?? "";
+
+for (const [group, section] of [["permission", "Permissions"], ["file", "Quick file transfers"], ["option", "Keyboard"]]) {
+  for (const ok of [false, true]) {
+    test("a late save error is separate from the pairing outcome " + group + " " + ok, async t => {
+      const { m, s, saves, edit, box, apply, expire } = await unconfirmedChange(t, group);
+      const seen = [], removed = [];
+      m.ctx.notify = (text, opts) => { seen.push({ text, opts }); return seen.length; };
+      m.ctx.dismiss_notice = id => removed.push(id);
+      edit(true);
+      m.ipc.emit(PAIRING, prompt({ name: "Visitor" }));
+      q(m, ok ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+      await tick();
+      m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok,
+        ...(ok ? { peer: prompt().fingerprint } : { why: "rejected" }) });
+      const status = () => q(m, "[data-device-status]").textContent;
+      const outcome = status();
+      assert.match(outcome, ok ? /succeeded/ : /declined/);
+      saves[0].reject({ message: "Could not save" });
+      await tick();
+      await expire();
+      m.panel.update(structuredClone(s));
+      assert.equal(status(), outcome);
+      assert.equal(box().checked, false);
+      assert.match(saveErrorFor(m, P3), new RegExp(section + ".*Could not save"));
+      assert.equal(saveErrorFor(m, P2), "");
+      assert.equal(seen.filter(n => n.opts?.device === P3 && /Office PC.*Could not save/.test(n.text)).length, 1);
+      const id = seen.length;
+      edit(true);
+      assert.match(saveErrorFor(m, P3), /Could not save/);
+      apply(1);
+      saves[1].resolve();
+      await tick();
+      assert.equal(saveErrorFor(m, P3), "");
+      assert.ok(removed.includes(id));
+      m.panel.update(structuredClone(s));
+      assert.equal(box().checked, true);
+      assert.equal(saves.length, 2);
+      assert.equal(cmds(m, "pairing_confirm").length, 1);
+    });
+  }
+}
+
+for (const order of ["reply first", "event first", "lost reply"]) {
+  test("an older save cannot clear another device error " + order, async t => {
+    const { m, s, saves, edit, apply, expire } = await unconfirmedChange(t);
+    edit(true);
+    if (order === "lost reply") {
+      edit(false);
+      apply(0);
+      m.panel.update(structuredClone(s));
+    }
+    const option = () => q(m, '[data-peer="' + P2 + '"] [data-option="auto_connect"]');
+    const expected = !option().checked;
+    const retry = () => {
+      const input = option();
+      input.checked = expected;
+      input.dispatch("change");
+    };
+    retry();
+    saves[1].reject({ message: "Keyboard save failed" });
+    await tick();
+    const primary = () => q(m, "[data-device-status]").textContent;
+    assert.equal(primary(), "Keyboard save failed");
+    if (order === "lost reply") await expire();
+    const n = order === "lost reply" ? 2 : 0;
+    assert.equal(saves[n].args.peer, P3);
+    apply(n);
+    if (order === "event first") m.panel.update(structuredClone(s));
+    saves[n].resolve();
+    await tick();
+    m.panel.update(structuredClone(s));
+    assert.equal(primary(), "Keyboard save failed");
+    assert.equal(saveErrorFor(m, P3), "");
+    assert.match(saveErrorFor(m, P2), /Keyboard save failed/);
+    retry();
+    s.peers.find(p => p.id === P2).options.auto_connect = expected;
+    m.panel.update(structuredClone(s));
+    assert.equal(saveErrorFor(m, P2), "");
+    assert.doesNotMatch(primary(), /failed/);
+    saves.at(-1).resolve();
+    await tick();
+    assert.equal(option().checked, expected);
+  });
+}
+
+test("independent setting errors survive redraws and clear only for their own group or device", async t => {
+  const { m, s, saves, edit, row, apply } = await unconfirmedChange(t);
+  edit(true);
+  const field = row().querySelector('[data-option="auto_connect"]');
+  field.checked = true;
+  field.dispatch("change");
+  saves[0].reject({ message: "Grant failed" });
+  saves[1].reject({ message: "Options failed" });
+  await tick();
+  const messages = () => [...row().querySelectorAll('[data-field="save-error"]')].map(e => e.textContent).join(" ");
+  assert.match(messages(), /Grant failed/);
+  assert.match(messages(), /Options failed/);
+  edit(true);
+  apply(2);
+  saves[2].resolve();
+  await tick();
+  assert.doesNotMatch(messages(), /Grant failed/);
+  assert.match(messages(), /Options failed/);
+  m.panel.update({ ...structuredClone(s), peers: [] });
+  assert.doesNotMatch(q(m, "[data-device-status]").textContent, /failed/);
+  m.panel.update(structuredClone(s));
+  assert.equal(messages(), "");
+});
+
+test("a re-pair retires a local save error without hiding its own result", async t => {
+  const { m, s, saves, edit } = await unconfirmedChange(t);
+  edit(true);
+  saves[0].reject({ message: "Grant failed" });
+  await tick();
+  assert.match(saveErrorFor(m, P3), /Grant failed/);
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  q(m, '[data-action="pair-accept"]').click();
+  await tick();
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  m.panel.update(structuredClone(s));
+  assert.equal(saveErrorFor(m, P3), "");
+  assert.match(q(m, "[data-device-status]").textContent, /succeeded/);
+});
+
+async function removalCase(t, group = "permission") {
+  const sent = [];
+  const h = await unconfirmedChange(t, group, {
+    peer_forget: args => new Promise((resolve, reject) => sent.push({ args, resolve, reject })),
+  });
+  const action = name => h.row()?.querySelector('[data-action="' + name + '"]');
+  const status = () => q(h.m, '[data-device-status]').textContent;
+  const remove = () => {
+    action("forget").click();
+    const decision = action("forget-confirm");
+    decision.click();
+    return decision;
+  };
+  return { ...h, action, remove, status, sent };
+}
+
+for (const group of ["permission", "file", "option"]) {
+  test("forget failure reads the saved value even when its event was lost " + group, async t => {
+    const { m, row, box, edit, apply, expire, probe, saves, sent, remove, status } = await removalCase(t, group);
+    edit(true);
+    saves[0].resolve();
+    await tick();
+    assert.ok(box().checked);
+    remove();
+    assert.ok(box().disabled && box().checked);
+    apply(0);
+    sent[0].reject({ code: "gagal_simpan", message: "Could not save: Other" });
+    await tick();
+    assert.equal(probe.reads, 1);
+    assert.ok(!box().disabled && box().checked, "only the engine can confirm the grant");
+    assert.match(status(), /could not forget.*access/i);
+    assert.doesNotMatch(status(), /Other/);
+    assert.match(row().querySelector('[data-field="save-error"]').textContent, /forget/i);
+    await expire();
+    assert.equal(probe.reads, 1);
+    assert.equal(cmds(m, "peer_forget").length, 1);
+    assert.equal(saves.length, 1);
+  });
+
+  test("forget holds all edits without replaying a queued change " + group, async t => {
+    const { m, row, box, edit, apply, expire, probe, saves, sent, remove, action, status } = await removalCase(t, group);
+    edit(true);
+    edit(false);
+    const old = box();
+    const decision = remove();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].args.peer, P3);
+    assert.ok(row().querySelectorAll("input").every(input => input.disabled));
+    assert.equal(action("forget").getAttribute("aria-busy"), "true");
+    assert.equal(action("forget").getAttribute("aria-disabled"), "true");
+    action("forget").click();
+    decision.click();
+    assert.ok(!action("forget-confirm"));
+    old.dispatch("change");
+    box().dispatch("change");
+    apply(0);
+    saves[0].resolve();
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.equal(cmds(m, "peer_forget").length, 1);
+    assert.equal(probe.reads, 0);
+    await expire();
+    assert.equal(probe.reads, 1);
+    assert.ok(!box().disabled && box().checked);
+    assert.match(status(), /could not confirm.*access/i);
+    sent[0].reject({ message: "Late error" });
+    await expire();
+    assert.equal(probe.reads, 1);
+    assert.doesNotMatch(status(), /Late error/);
+    assert.equal(saves.length, 1);
+    assert.equal(sent.length, 1);
+  });
+}
+
+test("forget does not announce removal on an acknowledgement alone", async t => {
+  const { m, s, row, box, remove, sent, probe, expire, status } = await removalCase(t);
+  remove();
+  sent[0].resolve();
+  await tick();
+  assert.ok(box().disabled);
+  assert.doesNotMatch(status(), /forgotten/i);
+  s.peers.shift();
+  await expire();
+  assert.equal(probe.reads, 1);
+  assert.ok(!row());
+  assert.match(status(), /forgotten/i);
+  assert.equal(cmds(m, "peer_forget").length, 1);
+});
+
+test("forget accepts a removal event without waiting for a reply and isolates the next pairing", async t => {
+  const { m, s, row, box, edit, saves, remove, sent, probe, expire, status } = await removalCase(t);
+  edit(true);
+  remove();
+  m.panel.update({ ...s, peers: s.peers.slice(1) });
+  assert.ok(!row());
+  assert.match(status(), /forgotten/i);
+  m.panel.update(structuredClone(s));
+  assert.ok(!box().disabled && !box().checked);
+  const before = status();
+  sent[0].reject({ message: "Stale failure" });
+  saves[0].resolve();
+  await expire();
+  assert.equal(probe.reads, 0);
+  assert.equal(status(), before);
+  assert.ok(!box().disabled && !box().checked);
+  assert.ok(!row().querySelector('[data-field="save-error"]'));
+});
+
+test("forget keeps unknown permissions read only through failed removal and recovers by reading only", async t => {
+  const { m, row, box, edit, apply, expire, saves, probe, remove, action, sent, status } = await removalCase(t);
+  probe.read = () => { throw Error("offline"); };
+  edit(true);
+  await expire();
+  assert.ok(box().disabled && action("check-settings"));
+  remove();
+  sent[0].reject({ code: "gagal_simpan", message: "Could not save: Other" });
+  await tick();
+  assert.ok(box().disabled && action("check-settings"));
+  assert.match(row().querySelector('[data-field="save-warning"]').textContent, /access/i);
+  const before = probe.reads;
+  apply(0);
+  probe.read = null;
+  action("check-settings").click();
+  await tick();
+  assert.equal(probe.reads, before + 1);
+  assert.ok(!box().disabled && box().checked);
+  assert.ok(!action("check-settings"));
+  assert.match(status(), /could not forget/i);
+  assert.equal(cmds(m, "peer_forget").length, 1);
+  assert.equal(saves.length, 1);
+});
+
+test("forget never offers another removal on an unreadable snapshot without checking first", async t => {
+  const { action, box, expire, probe, remove, sent } = await removalCase(t);
+  probe.read = () => { throw Error("offline"); };
+  remove();
+  await expire();
+  assert.ok(action("check-settings") && box().disabled);
+  action("forget")?.click();
+  assert.ok(!action("forget-confirm"));
+  assert.equal(sent.length, 1);
+  probe.read = null;
+  action("check-settings").click();
+  await tick();
+  remove();
+  assert.equal(sent.length, 2, "a fresh confirmation can retry once the device is known to be paired");
+});
+
+test("forget drops a delayed read and its warning when unmounted", async t => {
+  const { m, remove, expire, sent, probe } = await removalCase(t);
+  let rejectRead;
+  probe.read = () => new Promise((_, reject) => { rejectRead = reject; });
+  const notices = [];
+  m.ctx.notify = (...args) => notices.push(args);
+  remove();
+  await expire();
+  assert.equal(probe.reads, 1);
+  m.panel.unmount();
+  rejectRead(Error("offline"));
+  sent[0].reject({ message: "Stale failure" });
+  await expire();
+  assert.deepEqual(notices, []);
+  assert.equal(probe.reads, 1);
+});
+
+test("forget keeps keyboard focus on a safe action while pending and after removal", t => withDom(async focused => {
+  const { m, action, row, s } = await removalCase(t);
+  row().querySelector("details").setAttribute("open", "");
+  m.doc.activeElement = action("forget");
+  action("forget").click();
+  assert.ok(focused.at(-1) === action("forget-cancel"));
+  m.doc.activeElement = action("forget-confirm");
+  action("forget-confirm").click();
+  assert.ok(focused.at(-1) === action("forget"));
+  m.doc.activeElement = action("forget");
+  m.panel.update({ ...s, peers: s.peers.slice(1) });
+  assert.ok(focused.at(-1) === q(m, '[id="dev-h-peers"]'));
+  assert.match(q(m, '[data-device-status]').textContent, /forgotten/i);
+}));
+
+for (const group of ["permission", "file", "option"]) {
+  for (const timing of ["reply", "event", "event then reply", "read unavailable", "rejected", "removed"]) {
+    test(`a delayed save cannot erase a queued undo on an old snapshot ${group} ${timing}`, async t => {
+      const { m, s, saves, row, box, edit, apply, expire, probe } = await unconfirmedChange(t, group);
+      const update = () => m.panel.update(structuredClone(s));
+      const warning = () => row()?.querySelector('[data-field="save-warning"]') ||
+        row()?.querySelector('[data-field="save-error"]');
+      edit(true);
+      t.mock.timers.tick(150);
+      edit(false);
+      t.mock.timers.tick(550);
+      const other = q(m, '[data-peer="' + P2 + '"] [data-option="auto_connect"]');
+      other.checked = !other.checked;
+      other.dispatch("change");
+      assert.equal(saves.length, 2);
+      if (timing === "read unavailable") probe.read = () => { throw Error("offline"); };
+      t.mock.timers.tick(4300);
+      await tick();
+      assert.ok(warning(), "the unchanged snapshot does not prove the undo");
+      probe.read = null;
+      t.mock.timers.tick(700);
+      await tick();
+      update();
+      assert.ok(warning(), "a refresh from a different device is not proof either");
+      assert.equal(saves.length, 2);
+      t.mock.timers.tick(800);
+
+      if (timing === "removed") {
+        m.panel.update({ ...s, peers: s.peers.slice(1) });
+        update();
+        saves[0].resolve();
+        await expire();
+        assert.equal(saves.length, 2);
+        assert.ok(!warning() && !box().checked);
+        return;
+      }
+      if (timing === "rejected") {
+        saves[0].reject({ message: "Rejected before saving" });
+        await tick();
+        update();
+        assert.ok(!box().checked && !box().disabled);
+        assert.equal(saves.length, 2, "the saved value was already correct");
+        return;
+      }
+
+      apply(0);
+      if (timing.includes("event")) update();
+      if (timing !== "event") saves[0].resolve();
+      await tick();
+      assert.equal(saves.length, 3, "send exactly the unsubmitted undo");
+      const undo = saves[2].args;
+      assert.equal(undo.peer, P3);
+      assert.equal(group === "file" ? undo.files.accept_direct
+        : group === "permission" ? undo.perms.control : undo.auto_connect, false);
+      update();
+      assert.equal(saves.length, 3);
+      apply(2);
+      saves[2].resolve();
+      await tick();
+      update();
+      saves[0].reject({ message: "The original reply arrived late" });
+      await expire();
+      assert.equal(saves.length, 3);
+      assert.ok(!box().checked && !box().disabled && !warning());
+      assert.ok(saveErrorFor(m, P2), "the unrelated device error remains visible");
+    });
+  }
+}
+
+for (const timing of ["during", "after", "replaced"]) {
+  test("a late forget acknowledgement checks the pairing it belongs to " + timing, async t => {
+    const { m, s, remove, sent, probe, row, expire, status } = await removalCase(t);
+    let releaseRead;
+    if (timing === "during") {
+      const before = structuredClone(s);
+      probe.read = () => new Promise(resolve => { releaseRead = () => { m.panel.update(before); resolve(); }; });
+    }
+    remove();
+    await expire();
+    assert.equal(probe.reads, 1);
+    if (timing === "replaced") {
+      m.panel.update({ ...s, peers: s.peers.slice(1) });
+      m.panel.update(structuredClone(s));
+    } else {
+      s.peers.shift();
+    }
+    probe.read = null;
+    sent[0].resolve();
+    await tick();
+    if (releaseRead) { releaseRead(); await tick(); }
+    if (timing === "replaced") {
+      assert.ok(row() && !row().querySelector('[data-field="save-error"]'));
+      assert.equal(probe.reads, 1);
+    } else {
+      assert.ok(!row());
+      assert.equal(probe.reads, 2);
+      assert.doesNotMatch(status(), /could not confirm|still have access/i);
+    }
+    assert.equal(sent.length, 1);
+  });
+}
+
+for (const [peer, op] of [[P2, "peer_connect"], [P3, "peer_disconnect"]]) {
+  test("the connection status catches up after acknowledgment without a state event " + op, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const s = localState(), m = await open(s);
+    t.after(() => m.panel.unmount());
+    let reads = 0;
+    const after = structuredClone(s);
+    const p = after.peers.find(p => p.id === peer);
+    p.online = !p.online;
+    p.connecting = false;
+    m.ctx.state = { refresh: async () => { reads++; m.panel.update(after); } };
+    const button = () => q(m, '[data-peer="' + peer + '"] [data-connection]');
+    button().click();
+    await tick();
+    assert.equal(button().getAttribute("aria-busy"), "true");
+    button().click();
+    assert.equal(cmds(m, op).length, 1);
+    t.mock.timers.tick(5000);
+    await tick();
+    assert.equal(reads, 1);
+    assert.equal(button().textContent, p.online ? "Disconnect" : "Reconnect");
+    assert.ok(!button().hasAttribute("aria-disabled"));
+    assert.equal(q(m, '[data-device-status]').textContent, "");
+    assert.equal(cmds(m, op).length, 1);
+  });
+
+  for (const timeout of [false, true]) test("a late connection problem leaves the newer pairing status visible " + op + " " + timeout, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const s = localState(), m = await open(s);
+    t.after(() => m.panel.unmount());
+    const seen = [], removed = [];
+    let reject;
+    m.ctx.notify = (text, opts) => { seen.push({ text, opts }); return seen.length; };
+    m.ctx.dismiss_notice = id => removed.push(id);
+    m.ctx.state = { get: () => s, refresh: async () => m.panel.update(structuredClone(s)) };
+    await remount(m, s, { ...NOOPS, [op]: () => new Promise((_, fail) => { reject = fail; }) });
+    q(m, '[data-peer="' + peer + '"] [data-connection]').click();
+    m.ipc.emit(PAIRING, prompt({ name: "Visitor" }));
+    q(m, '[data-action="pair-reject"]').click();
+    await tick();
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "rejected" });
+    const status = () => q(m, "[data-device-status]").textContent;
+    assert.match(status(), /declined/i);
+    if (timeout) t.mock.timers.tick(5001);
+    else reject({ message: "Connection unavailable" });
+    await tick();
+    assert.match(status(), /declined/i);
+    const problem = seen.findIndex(note => note.opts?.device === peer && /connection/i.test(note.text));
+    assert.ok(problem >= 0);
+    const p = s.peers.find(p => p.id === peer);
+    p.online = !p.online;
+    p.connecting = false;
+    m.panel.update(structuredClone(s));
+    assert.ok(removed.includes(problem + 1));
+    assert.match(status(), /declined/i);
+    assert.equal(cmds(m, op).length, 1);
+  });
+}
+
+for (const group of ["permission", "file", "option"]) {
+  for (const timing of ["during", "after", "retried", "replaced"]) {
+    test(`a single late save checks its own result once ${group} ${timing}`, async t => {
+      const { m, s, edit, box, saves, apply, expire, probe } = await unconfirmedChange(t, group);
+      let complete;
+      if (timing === "during") {
+        const old = structuredClone(s);
+        probe.read = () => new Promise(resolve => {
+          complete = () => { m.panel.update(old); resolve(); };
+        });
+      }
+      edit(true);
+      await expire();
+      assert.equal(probe.reads, 1);
+      if (timing === "retried") edit(true);
+      else if (timing === "replaced") {
+        m.panel.update({ ...s, peers: [] });
+        m.panel.update(structuredClone(s));
+      } else apply(0);
+      probe.read = null;
+      saves[0].resolve();
+      await tick();
+      if (complete) { complete(); await tick(); }
+      if (timing === "retried" || timing === "replaced") {
+        assert.equal(probe.reads, 1);
+        assert.equal(box().checked, timing === "retried");
+      } else {
+        assert.equal(probe.reads, 2);
+        assert.ok(box().checked && !box().disabled);
+        assert.equal(saveErrorFor(m, P3), "");
+        await expire();
+        assert.equal(probe.reads, 2);
+      }
+      assert.equal(saves.length, timing === "retried" ? 2 : 1);
+    });
+  }
+
+  test("a queued undo cannot overwrite a different saved setting " + group, async t => {
+    const { m, s, saves, edit, box, expire } = await unconfirmedChange(t, group);
+    edit(true);
+    edit(false);
+    const p = s.peers[0];
+    if (group === "permission") p.my_perms.broadcast = !p.my_perms.broadcast;
+    else if (group === "option") p.options.swap_ctrl_cmd = !p.options.swap_ctrl_cmd;
+    else p.options.files.allow_drop = true;
+    await expire();
+    saves[0].resolve();
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.ok(saveErrorFor(m, P3));
+    assert.ok(!box().checked);
+  });
+}
+
+for (const timing of ["before timeout", "after timeout", "failed removal", "while removing"]) {
+  test("a stale read cannot restore revoked control " + timing, async t => {
+    const { m, s, row, box, edit, remove, sent, action, saves, apply, expire } = await removalCase(t);
+    const local = s.peers[0].my_perms;
+    local.control = true;
+    local.clip_read = false;
+    m.panel.update(structuredClone(s));
+    assert.ok(box().checked);
+    edit(false);
+    if (timing === "after timeout") await expire();
+    if (timing === "while removing") remove();
+    saves[0].resolve();
+    await tick();
+    if (timing === "failed removal") remove();
+    if (sent.length) {
+      sent[0].reject({ code: "gagal_simpan" });
+      await tick();
+    }
+    await expire();
+    const clip = () => row().querySelector('[data-perm="clip_read"]');
+    assert.ok(box().disabled && clip().disabled && action("check-settings"));
+    action("check-settings").click();
+    await tick();
+    assert.ok(box().disabled && clip().disabled, "an unchanged read is still stale");
+    clip().checked = true;
+    clip().dispatch("change");
+    assert.equal(saves.length, 1);
+    apply(0);
+    action("check-settings").click();
+    await tick();
+    assert.ok(!action("check-settings") && !box().disabled && !box().checked);
+    clip().checked = true;
+    clip().dispatch("change");
+    assert.equal(saves.length, 2);
+    assert.equal(saves[1].args.perms.control, false);
+    assert.equal(saves[1].args.perms.clip_read, true);
+    assert.deepEqual(saves[1].args.before, saves[0].args.perms);
+    assert.equal(cmds(m, "peer_forget").length, sent.length);
+  });
+}
+
+for (const group of ["permission", "file", "option"]) {
+  test("reviewed edits carry the original group through a rapid undo " + group, async t => {
+    const { saves, edit } = await unconfirmedChange(t, group);
+    edit(true);
+    edit(false);
+    saves[0].resolve();
+    await tick();
+    assert.equal(saves.length, 2);
+    const values = ({ peer, before, perms, ...rest }) => perms ?? rest;
+    assert.deepEqual(saves[1].args.before, values(saves[0].args));
+    assert.deepEqual(saves[0].args.before, values(saves[1].args));
+  });
+
+  test("a conflict checks the current choice without replaying another edit " + group, async t => {
+    const { s, m, saves, edit, box, row, probe } = await unconfirmedChange(t, group);
+    edit(true);
+    edit(false);
+    saves[0].reject({ code: "settings_conflict", message: "Changed" });
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.equal(probe.reads, 1);
+    assert.ok(box().disabled);
+    assert.match(saveErrorFor(m, P3), /changed.*review/i);
+    const p = s.peers[0];
+    if (group === "permission") p.my_perms.broadcast = !p.my_perms.broadcast;
+    else if (group === "file") p.options.files.allow_drop = true;
+    else p.options.swap_ctrl_cmd = !p.options.swap_ctrl_cmd;
+    row().querySelector('[data-action="check-settings"]').click();
+    await tick();
+    assert.equal(saves.length, 1);
+    assert.ok(!box().disabled && !box().checked);
+    assert.match(saveErrorFor(m, P3), /changed.*review/i);
+  });
+}
+
+for (const readable of [true, false]) {
+  test("a late removal rejection explains storage without repeating the request " + readable, async t => {
+    const { row, box, remove, expire, sent, status, probe } = await removalCase(t);
+    if (!readable) probe.read = () => { throw Error("Offline"); };
+    remove();
+    await expire();
+    sent[0].reject({ code: "gagal_simpan", message: "private-path" });
+    await tick();
+    const detail = row().querySelector('[data-field="save-error"]').textContent;
+    assert.match(detail, /could not forget.*access.*storage.*write permissions/i);
+    assert.match(status(), /storage.*write permissions/i);
+    assert.doesNotMatch(status(), /private-path/);
+    assert.equal(!!box().disabled, !readable);
+    assert.equal(sent.length, 1);
+    assert.equal(probe.reads, 1);
+  });
+}
+
+for (const focus of ["check-settings", "last device", "add-device"]) {
+  test("late removal restores focus and announces the verified result " + focus, t => withDom(async focused => {
+    const { m, s, row, remove, expire, probe, action, status, sent } = await removalCase(t);
+    if (focus !== "check-settings") {
+      s.peers = [s.peers[0]];
+      m.panel.update(structuredClone(s));
+    }
+    probe.read = () => { throw Error("Offline"); };
+    remove();
+    await expire();
+    const check = action("check-settings");
+    assert.ok(check);
+    m.doc.activeElement = check;
+    let release;
+    probe.read = () => new Promise(resolve => { release = resolve; });
+    check.click();
+    if (focus === "add-device") {
+      const add = q(m, '[data-action="add-device"]');
+      assert.ok(!add.hidden);
+      m.doc.activeElement = add;
+    }
+    s.peers.shift();
+    m.panel.update(structuredClone(s));
+    assert.ok(!row());
+    assert.ok(focused.at(-1) === q(m, '[id="dev-h-peers"]'));
+    assert.match(status(), /device forgotten/i);
+    release();
+    sent[0].resolve();
+    await tick();
+    assert.match(status(), /device forgotten/i);
+    assert.equal(probe.reads, 2);
+    assert.equal(sent.length, 1);
+  }));
+}
+
+for (const initiator of [false, true]) {
+  for (const order of ["after check", "while waiting", "during review", "review first"]) {
+    test(`repeat pairing rereads revoked access ${order} initiator=${initiator}`, async t => {
+      const { m, s, edit, expire, saves, apply } = await unconfirmedChange(t);
+      const original = s.peers[0].my_perms;
+      original.control = true;
+      original.clip_read = true;
+      m.panel.update(structuredClone(s));
+      edit(false);
+      if (order !== "while waiting") await expire();
+      m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator }));
+      const review = () => {
+        if (!initiator) m.ipc.emit(PAIRING, {
+          type: "pairing_review", attempt: 3, request: { control: true, clipboard: true },
+        });
+      };
+      if (order !== "during review") review();
+      const accept = () => q(m, '[data-action="pair-accept"]');
+      const previous = accept();
+      assert.ok(previous);
+      if (order === "while waiting") assert.ok(previous.disabled);
+      if (order === "review first") {
+        apply(0);
+        m.panel.update(structuredClone(s));
+      }
+      saves[0].resolve();
+      await tick();
+      apply(0);
+      m.panel.update(structuredClone(s));
+      if (order === "during review") review();
+      await tick();
+      assert.equal(flags(m, "data-dperm").control, false, "a revoked grant was preselected again");
+      assert.equal(flags(m, "data-dperm").clip_read, true);
+      assert.ok(!accept().disabled);
+      if (previous !== accept()) previous.click();
+      assert.equal(cmds(m, "pairing_confirm").length, 0);
+      t.mock.timers.tick(1100);
+      accept().click();
+      await tick();
+      const sent = cmds(m, "pairing_confirm");
+      assert.equal(sent.length, 1);
+      assert.deepEqual(sent[0].args.before, s.peers[0].my_perms);
+      assert.equal(sent[0].args.perms.control, false);
+      assert.equal(saves.length, 1);
+    });
+  }
+}
+
+for (const field of ["control", "files_receive", "broadcast", "clip_write"]) {
+  test("an open pairing comparison refreshes changes to saved " + field, async t => {
+    const s = localState();
+    s.peers[0].my_perms[field] = true;
+    const m = await open(s, { os: "windows" });
+    t.after(() => m.panel.unmount());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+    m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+    const accept = () => q(m, '[data-action="pair-accept"]');
+    const old = accept();
+    s.peers[0].my_perms[field] = false;
+    m.panel.update(structuredClone(s));
+    assert.equal(flags(m, "data-dperm")[field], false);
+    assert.match(q(m, '[data-field="access-note"]').textContent, /permissions changed/i);
+    old.click();
+    accept().click();
+    assert.equal(cmds(m, "pairing_confirm").length, 0);
+    t.mock.timers.tick(1001);
+    accept().click();
+    const sent = cmds(m, "pairing_confirm");
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].args.before, s.peers[0].my_perms);
+    assert.equal(sent[0].args.perms[field], false);
+  });
+}
+
+test("an open comparison keeps deliberate changes when the saved group is unchanged", async t => {
+  const s = localState();
+  s.peers[0].my_perms.control = true;
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  const permission = q(m, '[data-dperm="control"]');
+  permission.checked = false;
+  permission.dispatch("change");
+  m.panel.update(structuredClone(s));
+  assert.ok(q(m, '[data-dperm="control"]') === permission);
+  assert.equal(permission.checked, false);
+  q(m, '[data-action="pair-accept"]').click();
+  const [{ args }] = cmds(m, "pairing_confirm");
+  assert.equal(args.perms.control, false);
+  assert.deepEqual(args.before, s.peers[0].my_perms);
+});
+
+test("repeat pairing retires an outdated approval even when the result event is missing", async t => {
+  const s = localState();
+  s.peers[0].my_perms.control = true;
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  await remount(m, s, { ...NOOPS, pairing_confirm: () => { throw { code: "settings_conflict" }; } });
+  const request = prompt({ fingerprint: P3 });
+  m.ipc.emit(PAIRING, request);
+  const button = q(m, '[data-action="pair-accept"]');
+  button.click();
+  await tick();
+  assert.ok(!q(m, '[data-action="pair-accept"]'));
+  assert.match(q(m, "[data-device-status]").textContent, /permissions changed.*pair again/i);
+  m.ipc.emit(PAIRING, request);
+  button.click();
+  await tick();
+  assert.ok(!q(m, '[data-action="pair-accept"]'));
+  assert.equal(cmds(m, "pairing_confirm").length, 1);
+  m.ipc.emit(PAIRING, { ...request, attempt: 4 });
+  assert.ok(q(m, '[data-action="pair-accept"]'));
+});
+
+test("repeat pairing never applies the request as a default if the saved peer disappears", async t => {
+  const s = localState();
+  s.peers[0].my_perms.control = true;
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  m.panel.update({ ...s, peers: [] });
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true, files: true } });
+  assert.ok(!Object.values(flags(m, "data-dperm")).some(Boolean));
+  q(m, '[data-action="pair-reject"]').click();
+  assert.equal(cmds(m, "pairing_confirm").length, 1);
+  assert.equal(cmds(m, "pairing_confirm")[0].args.accept, false);
 });

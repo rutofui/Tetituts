@@ -27,6 +27,7 @@ fn block_reason(status: EdgeStatus) -> Option<EdgeFailure> {
     match status {
         EdgeStatus::Held => Some(EdgeFailure::Held),
         EdgeStatus::Offline => Some(EdgeFailure::Offline),
+        EdgeStatus::NotReady => Some(EdgeFailure::Denied(DenyReason::Unsupported)),
         EdgeStatus::Mode => Some(EdgeFailure::Mode),
         EdgeStatus::Display => Some(EdgeFailure::Display),
         EdgeStatus::Requested(_) | EdgeStatus::Disarmed => None,

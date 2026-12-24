@@ -32,6 +32,15 @@ pub(crate) fn effective_settings(persisted: Option<Settings>, cfg: &EngineConfig
             s
         }
     };
+    // Old profiles and hostnames can predate the editor's validation. Keep
+    // a usable DNS-SD instance and Hello name without changing the saved file.
+    settings.name.retain(|c| !invalid_device_name_char(c));
+    settings.name = clamp_bytes(settings.name.trim(), MAX_NAME_BYTES)
+        .trim_end()
+        .to_owned();
+    if settings.name.is_empty() {
+        settings.name = "Tetituts".into();
+    }
     if let Some(desktop) = cfg.desktop {
         if !desktop.session.supports_return_chord(&settings.chord) {
             settings.chord = crate::ports::Chord::default();
@@ -63,10 +72,24 @@ pub(crate) fn shared_only(s: &Settings) -> bool {
     shared_mode(s) && !s.controller
 }
 
+// Keep the joiners used in natural text and emoji. Reject invisible
+// directional overrides, line separators and nonprinting control codes.
+pub(super) fn invalid_device_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+        '\u{ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' |
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
 /// Validasi `Settings` dari UI sebelum dipakai.
 pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
     if s.name.trim().is_empty() {
         return Err(invalid("The device name cannot be empty."));
+    }
+    if s.name.chars().any(invalid_device_name_char) {
+        return Err(invalid(
+            "Remove control or directional characters from the device name.",
+        ));
     }
     if s.name.len() > MAX_NAME_BYTES {
         return Err(invalid("The device name is too long."));
@@ -81,14 +104,46 @@ pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
 
 impl Engine {
     pub(super) fn cmd_set_listening(&mut self, on: bool) -> Result<Reply, EngineError> {
-        let mut s = self.core.settings.clone();
-        if on && s.listening {
-            self.apply_listening()?;
-            self.dirty();
-            return Ok(Reply::Done);
+        if on && self.core.settings.listening {
+            return self.cmd_retry_listening(self.core.settings.port);
         }
+        let mut s = self.core.settings.clone();
         s.listening = on;
         self.apply_settings(s)?;
+        Ok(Reply::Done)
+    }
+
+    // The UI can still show a retry from the previous snapshot after another
+    // action disabled incoming connections. A retry never edits this choice.
+    pub(super) fn cmd_retry_listening(&mut self, port: u16) -> Result<Reply, EngineError> {
+        let saved = &self.core.settings;
+        if !saved.listening || saved.port != port {
+            return Err(engine_err(
+                api::codes::SETTINGS_CONFLICT,
+                "Incoming connections changed. Check the saved port and settings before retrying.",
+            ));
+        }
+        self.apply_listening()?;
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
+    pub(super) fn cmd_retry_bluetooth(&mut self) -> Result<Reply, EngineError> {
+        let saved = &self.core.settings;
+        if !saved.listening || !saved.integrations.ble || self.core.net.listening_port().is_none() {
+            return Err(engine_err(
+                api::codes::SETTINGS_CONFLICT,
+                "Check Bluetooth and incoming connections in Settings before retrying.",
+            ));
+        }
+        // A failed port change can leave the previous listener serving users.
+        // Retrying Bluetooth must not replace it or try to bind the busy port.
+        if self.core.net.ble_view().is_some() {
+            self.core.net.start_ble_advert();
+        } else {
+            self.ensure_ble()?;
+        }
+        self.dirty();
         Ok(Reply::Done)
     }
 
@@ -133,7 +188,9 @@ impl Engine {
             }
         };
         if previous != self.core.settings {
-            self.forward_to_hooks(&Cmd::UpdateSettings(self.core.settings.clone()));
+            let mut effective = self.core.settings.clone();
+            effective.clipboard_paused |= self.core.session_blocks.blocked();
+            self.forward_to_hooks(&Cmd::UpdateSettings(effective));
         }
         if let Some(error) = listener_error {
             self.notice(notice::LISTEN_FAILED, error.message);
@@ -186,30 +243,23 @@ impl Engine {
         self.core.cfg.diagnostics.configure(&new);
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
-            let advert = advert_name(&new.name, &self.core.cfg.profile);
-            self.core.net.set_advert_name(advert);
+            self.core.net.set_advert_name(new.name.clone());
         }
         let mut result = Ok(());
         // A radio change is independent of TCP. Stop before rebinding a port
         // so a disabled radio cannot start advertising in the meantime.
-        let radio_change = new.experimental.ble != old.experimental.ble;
-        if radio_change && !new.experimental.ble {
+        let radio_change = new.integrations.ble != old.integrations.ble;
+        if radio_change && !new.integrations.ble {
             self.core.net.detach_ble();
         }
         if new.listening != old.listening || new.port != old.port {
             result = self.apply_listening();
         }
-        if radio_change {
-            if new.experimental.ble {
-                if let Some(make) = self.core.cfg.ble_factory {
-                    if let Ok(transport) = make() {
-                        self.core.net.attach_ble(transport);
-                    }
-                }
-            }
-            let active = self.core.net.ble_view().is_some();
-            if let Some(desktop) = &mut self.core.cfg.desktop {
-                desktop.ble = active;
+        if radio_change && new.integrations.ble && self.core.cfg.ble_factory.is_some() {
+            // The user's choice is already saved. A disconnected adapter must
+            // neither roll back unrelated settings nor stop the TCP listener.
+            if let Err(error) = self.ensure_ble() {
+                self.notice("ble", error.message);
             }
         }
         if shared_mode(&new) != shared_mode(&old) {
@@ -224,6 +274,7 @@ impl Engine {
             self.ctl_cmd(CtlCmd::SharedOnly(shared_only(&new)));
         }
         if source_runs(&new) != source_runs(&old) {
+            self.core.capture = source_runs(&new).then_some(api::CaptureStatus::Starting);
             self.ctl_cmd(CtlCmd::SetController(source_runs(&new)));
             if source_runs(&new) {
                 self.push_layout();
@@ -233,8 +284,8 @@ impl Engine {
             self.core.pairing.keep_controller_off();
             self.refresh_target_roster();
         }
-        if old.controller != new.controller {
-            // The controller role is negotiated in Hello. Retire stale sessions
+        if old.controller != new.controller || shared_mode(&new) != shared_mode(&old) {
+            // The controller role and shared pointer capability are negotiated in Hello. Retire stale sessions
             // before a new focus can succeed and then drop at the next OS poll.
             self.refresh_advertised_caps();
         }
@@ -248,6 +299,25 @@ impl Engine {
         result
     }
 
+    /// Retry a missing adapter only on opt-in or an explicit search. Native
+    /// permission prompts belong to the transport worker, never to polling.
+    pub(super) fn ensure_ble(&mut self) -> Result<(), EngineError> {
+        if self.core.net.ble_view().is_some() {
+            return Ok(());
+        }
+        let Some(make) = self
+            .core
+            .cfg
+            .ble_factory
+            .filter(|_| self.core.settings.integrations.ble)
+        else {
+            return Err(EngineError::not_available());
+        };
+        let unavailable = EngineError::bluetooth_unavailable;
+        self.core.net.attach_ble(make().map_err(|_| unavailable())?);
+        self.core.net.ble_view().map(|_| ()).ok_or_else(unavailable)
+    }
+
     fn apply_listening(&mut self) -> Result<(), EngineError> {
         let (on, port) = (self.core.settings.listening, self.core.settings.port);
         if !on {
@@ -259,10 +329,7 @@ impl Engine {
             return Ok(());
         }
         match self.core.net.set_listening(true, port) {
-            Ok(_) => {
-                self.core.net.refresh_local_addresses();
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => Err(engine_err(
                 err::LISTEN,
                 format!(

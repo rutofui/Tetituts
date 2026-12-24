@@ -1,3 +1,4 @@
+import { connectionIssue } from "../../lib/device-label.js";
 import { clipboardAccess, clipboardScope, routeName, sharingName } from "../../lib/sharing.js";
 import { errText, setAriaFlag, setText, shout, transferElements } from "./view.js";
 
@@ -15,13 +16,17 @@ export function createClipboardSection(root, ctx, render) {
   const clipStatus = text("p", { "aria-live": "polite", "data-clip-status": "" }, "");
   const clipRoute = text("p", { "data-clip-route": "" }, "");
   const clipBox = h("div", {});
-  const pause = btn("Pause sharing", toggleClipboard, { "data-fk": "c|pause" });
+  const pause = btn("Pause sharing", event => {
+    if (event.detail > 1) return;
+    if (pausing?.recovery) return checkClipboard();
+    return toggleClipboard();
+  }, { "data-fk": "c|pause" });
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
   const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple devices, wherever your pointer is.");
   const clipHelp = h("details", { class: "clip-help" },
     text("summary", {}, "How sharing works"),
     text("p", {}, "“Send to” requests a single transfer. It cannot recall earlier copies."),
-    text("p", {}, "Text already on the clipboard at launch or copied while paused requires an explicit send. Files need separate file permissions and may follow the controlled device."));
+    text("p", {}, "After connecting, granting access or resuming, copy again or choose “Send to” to share existing content. Files need separate file permissions and may follow the controlled device."));
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
     h("div", { class: "transfer-head" }, title("tr-clip-judul", "clipboard", "Clipboard", { tabindex: "-1", "data-clipboard-title": "" }), pause),
     h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipAuto),
@@ -29,42 +34,101 @@ export function createClipboardSection(root, ctx, render) {
 
   function ingest(snapshot) {
     if (state?.clipboard && snapshot?.clipboard && state.clipboard.paused !== snapshot.clipboard.paused) clipMsg = "";
+    const wasBlocked = state?.session_blocked;
     state = snapshot;
-    if (pausing && state?.clipboard?.paused === pausing.on) {
-      clearTimeout(pausing.timer);
+    if (state?.session_blocked) {
+      clearTimeout(sendingClip?.timer);
+      sendingClip = null;
+      clipMsg = "";
+      // The session lock temporarily pauses sharing. It cannot confirm or
+      // cancel a saved policy change. Retire any read that crossed the lock.
+      if (pausing) {
+        clearTimeout(pausing.timer);
+        pausing.recovery = unknownStatus(false);
+      }
+      return;
+    }
+    const reported = state?.clipboard?.paused;
+    // The name or another setting may have changed while this command was
+    // pending. Only a revision after this specific write can supersede it.
+    // Older desktops return no receipt, so wait for the requested value.
+    const applied = pausing?.appliedRev;
+    const confirmed = pausing && reported === pausing.on &&
+      (applied == null || state.settings_rev >= applied);
+    const checked = pausing?.recovery?.afterReply && typeof reported === "boolean" &&
+      (pausing.error || (applied != null && state.settings_rev > applied));
+    if (pausing && (confirmed || checked)) {
+      const request = pausing;
+      clearTimeout(request.timer);
       pausing = null;
       ctx.refreshClipboard?.();
+      if (reported !== request.on) {
+        clipMsg = request.error || (request.on
+          ? "Clipboard sharing is still on. Pause sharing before copying sensitive text."
+          : "Clipboard sharing is still paused. Try resuming when you’re ready.");
+        if (root.hidden) ctx.notify?.(clipMsg);
+      }
+    } else if (wasBlocked && pausing?.finished) {
+      const request = pausing;
+      queueMicrotask(() => readStatus(request));
     }
   }
 
+  function unknownStatus(afterReply) {
+    return { afterReply, checking: false, message: "Clipboard status unknown. Check sharing before copying sensitive text." };
+  }
+
+  // A command reply does not describe the effective clipboard policy. A
+  // missing event must never leave a stale "Paused" label after Resume.
+  async function readStatus(request) {
+    if (dead || state?.session_blocked || request !== pausing || request.recovery?.checking) return;
+    clearTimeout(request.timer);
+    const afterReply = !!request.finished;
+    const check = request.recovery = { afterReply, checking: true, message: "Checking clipboard status… Avoid copying sensitive text." };
+    ctx.refreshClipboard?.();
+    render();
+    let received = false;
+    try {
+      // Full snapshots, including an event that wins this read, go through ingest.
+      await ctx.state.refresh();
+      received = true;
+    } catch { /* Keep the check available until a snapshot confirms the state. */ }
+    if (dead || pausing !== request || request.recovery !== check) return;
+    request.recovery = unknownStatus(afterReply);
+    // A reply that crossed this read deserves one new read, never a second write.
+    if (received && !afterReply && request.finished) return readStatus(request);
+    ctx.refreshClipboard?.();
+    render();
+  }
+
+  function checkClipboard() {
+    if (pausing?.recovery) return readStatus(pausing);
+  }
+
   async function toggleClipboard() {
-    if (dead || pausing || !state?.clipboard) return;
+    if (dead || pausing || !state?.clipboard || state.session_blocked) return;
     const on = !state.clipboard.paused;
     const request = pausing = { on };
     ctx.refreshClipboard?.();
     clipMsg = "";
     render();
-    const fail = message => {
-      if (dead || pausing !== request) return;
-      clearTimeout(request.timer);
-      pausing = null;
-      ctx.refreshClipboard?.();
-      clipMsg = message;
-      if (root.hidden) ctx.notify?.(clipMsg);
-      render();
-    };
-    // Cover both a stalled IPC request and a missing state update. Only the
-    // snapshot can confirm that sharing really paused or resumed.
-    request.timer = setTimeout(() => fail("Clipboard status did not change. Check sharing before copying sensitive text."), 5000);
+    request.timer = setTimeout(() => readStatus(request), 5000);
     request.timer.unref?.();
     try {
-      await ctx.ipc.invoke("clipboard_pause", { on });
+      const receipt = await ctx.ipc.invoke("clipboard_pause", { on });
+      if (Number.isSafeInteger(receipt?.settings_rev) && receipt.settings_rev >= 0) {
+        request.appliedRev = receipt.settings_rev;
+      }
     } catch (e) {
-      fail(`Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`);
+      if (dead || pausing !== request) return;
+      request.error = `Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`;
     }
+    if (dead || pausing !== request) return;
+    request.finished = true;
+    if (request.error || request.recovery) await readStatus(request);
   }
 
-  async function sendClipboard(peer, name, why, sig) {
+  async function sendClipboard(peer, session, name, why, sig) {
     if (dead || sig !== peerSignature || sendingClip || pausing) return;
     if (why) {
       clipMsg = "";
@@ -85,18 +149,17 @@ export function createClipboardSection(root, ctx, render) {
     request.timer = setTimeout(() => finish(`Send to ${name} not confirmed. Check the destination before trying again.`), 8000);
     request.timer.unref?.();
     try {
-      await ctx.ipc.invoke("clipboard_send", { peer });
+      await ctx.ipc.invoke("clipboard_send", { peer, ...(session && { session }) });
       finish();
     } catch (e) {
       finish(`Could not send to ${name}. ${errText(e)}`);
     }
   }
 
-  function clipboardRow(p, name, local, sig) {
+  function clipboardRow(p, name, local, sig, pendingHint) {
     const access = clipboardAccess(p, state.backends?.caps);
-    const unavailable = p.pending_pair ? "Finish pairing first" : !p.online ? "Device disconnected"
-      : !access.local ? "Clipboard sharing is unavailable on this computer"
-      : !access.text && !access.files ? "No compatible clipboard format is available with this device" : "";
+    const unavailable = connectionIssue(p) || (!access.local ? "Clipboard sharing is unavailable on this computer"
+      : !access.text && !access.files ? "No compatible clipboard format is available with this device" : "");
     const info = h("div", { class: "clip-info" });
     const fixes = h("div", { class: "clip-fixes" });
     const fix = (direction, label) => fixes.appendChild(btn(label, () => {
@@ -106,7 +169,7 @@ export function createClipboardSection(root, ctx, render) {
     if (unavailable) {
       info.appendChild(text("span", {}, unavailable));
       if (!access.connected) fixes.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: p.id }),
-        { class: "sharing-link", "data-fk": `c|open|${p.id}`, "aria-label": `Open Devices to connect ${name}` }));
+        { class: "sharing-link", "data-fk": `c|open|${p.id}`, "aria-label": `Open Devices for ${name}` }));
     } else {
       if (!p.my_perms?.clip_read) {
         outgoing = `Allow ${name} to read this clipboard`;
@@ -135,10 +198,14 @@ export function createClipboardSection(root, ctx, render) {
       if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files require separate permissions."));
       else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on this device."));
     }
-    const why = state.clipboard?.paused ? "Sharing paused" : !state.clipboard ? "Checking status" : outgoing;
+    const busy = state.clipboard?.status === "sending" && state.clipboard.recipient?.device === p.id;
+    const why = state.session_blocked ? "Waiting for an active, unlocked desktop" :
+      pendingHint || (state.clipboard?.paused ? "Sharing paused" : !state.clipboard ? "Checking status" :
+      busy ? "A clipboard send to this device is already in progress" :
+      sendingClip ? "Another clipboard send is in progress" : outgoing);
     if (fixes.children.length) info.appendChild(fixes);
-    const sendClip = btn(`Send to ${name}`, () => sendClipboard(p.id, name, why, sig), {
-      "data-fk": `c|send|${p.id}`, "aria-disabled": why || pausing || sendingClip ? "true" : null,
+    const sendClip = btn(`Send to ${name}`, () => sendClipboard(p.id, p.session, name, why, sig), {
+      "data-fk": `c|send|${p.id}`, "aria-disabled": why ? "true" : null,
       ...(why ? { "data-tooltip": why, "aria-label": `Send to ${name}, ${why}` } : {}),
     });
     return h("div", { class: "clipboard-peer", "data-clip-peer": p.id },
@@ -148,34 +215,46 @@ export function createClipboardSection(root, ctx, render) {
   function draw() {
     const cb = state.clipboard;
     const { automatic, summary } = clipboardScope(state);
-    const operation = !cb || cb.paused ? "" : ({
+    const operation = !cb || cb.paused || state.session_blocked ? "" : ({
       idle: "",
       sending: "Sending clipboard contents…",
       unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
+      timed_out: "Receiving text timed out. Your clipboard is unchanged. Check the connection and copy again on the other device.",
       receiving: "Preparing clipboard contents. You can still use your local clipboard.",
       applied: "Ready to paste",
       too_large: "Clipboard contents are too large to send",
-      failed: "Clipboard sharing failed. Check permissions and compatibility on both devices.",
+      failed: "The last copy wasn’t shared. Check access on both devices, then copy again or choose Send to.",
     })[cb.status] ?? "Unknown sharing status";
-    setText(clipScope, operation ? summary : "");
-    clipScope.hidden = !operation;
-    setText(clipStatus, operation || summary);
+    const pending = state.session_blocked ? null : pausing;
+    const recovery = pending?.recovery;
+    const showOperation = recovery ? "" : operation;
+    const showScope = showOperation && !pending;
+    setText(clipScope, showScope ? summary : "");
+    clipScope.hidden = !showScope;
+    setText(clipStatus, showOperation || (pending ? "" : summary));
+    clipStatus.hidden = !!pending && !showOperation;
     const o = routeName(state, cb?.origin, cb?.recipient), r = routeName(state, cb?.recipient, cb?.origin);
     setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
-    clipRoute.hidden = !operation || !(o || r);
-    clipAuto.hidden = !automatic;
-    setText(pause, cb?.paused ? "Resume sharing" : "Pause sharing");
-    setAriaFlag(pause, "aria-busy", pausing);
-    setAriaFlag(pause, "aria-disabled", !cb || pausing);
+    clipRoute.hidden = !showOperation || !(o || r);
+    clipAuto.hidden = !!pending || !automatic;
+    setText(pause, recovery ? "Check status" : state.session_blocked ? "Sharing paused" : cb?.paused ? "Resume sharing" : "Pause sharing");
+    if (recovery) pause.setAttribute("aria-label", "Check status of clipboard sharing");
+    else pause.removeAttribute("aria-label");
+    const waiting = recovery ? recovery.checking : !!pending;
+    setAriaFlag(pause, "aria-busy", waiting);
+    setAriaFlag(pause, "aria-disabled", waiting || (!recovery && (!cb || state.session_blocked)));
     const local = sharingName(state, state.me?.id);
     const rows = (state.peers ?? []).map(peer => ({ peer, name: sharingName(state, peer.id) }));
-    const sig = JSON.stringify([cb?.paused, !!pausing, !!sendingClip, local, state.me?.controller, state.backends?.caps,
-      rows.map(({ peer: p, name }) => [p.id, name, p.online, p.pending_pair, p.caps, p.my_perms, p.their_perms])]);
+    const pendingHint = !pausing ? "" : recovery?.checking === false
+      ? "Clipboard status unknown. Check sharing before sending" : "Checking clipboard status";
+    const sig = JSON.stringify([cb?.paused, state.session_blocked, cb?.status === "sending" && cb.recipient?.device,
+      pendingHint, !!sendingClip, local, state.me?.controller, state.backends?.caps,
+      rows.map(({ peer: p, name }) => [p.id, p.session, name, p.online, p.connecting, p.pending_pair, p.caps, p.my_perms, p.their_perms])]);
     if (sig !== peerSignature) blockedMsg = "";
-    setText(clipLive, pausing ? "Waiting for clipboard status…" : blockedMsg || clipMsg);
+    setText(clipLive, recovery?.message ?? (pending ? "Waiting for clipboard status…" : blockedMsg || clipMsg));
     if (sig === peerSignature) return;
     peerSignature = sig;
-    clipBox.replaceChildren(...rows.map(({ peer, name }) => clipboardRow(peer, name, local, sig)));
+    clipBox.replaceChildren(...rows.map(({ peer, name }) => clipboardRow(peer, name, local, sig, pendingHint)));
   }
 
   return {
@@ -183,6 +262,8 @@ export function createClipboardSection(root, ctx, render) {
     ingest,
     draw,
     toggleClipboard,
+    checkClipboard,
+    recovery: () => pausing?.recovery,
     pending: () => !!pausing,
     unmount() {
       dead = true;

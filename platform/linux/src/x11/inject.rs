@@ -386,10 +386,14 @@ impl InputSink for Sink {
     /// Melepas semua tuts/tombol tertahan (yang gagal tetap tercatat; galat pertama dikembalikan
     /// setelah semua dicoba), lalu pelepasan roda tertunda, dan membuang sisa akumulator scroll.
     fn finish_cleanup(&mut self) -> io::Result<()> {
+        self.scroll.reset();
+        if !self.cleanup_pending() {
+            // Nothing to inject. Keep the first local input after a handoff.
+            return Ok(());
+        }
         self.mark();
         let held_result = self.release_held();
         let scroll_result = self.release_scroll();
-        self.scroll.reset();
         self.mark();
         held_result.and(scroll_result)
     }
@@ -691,6 +695,58 @@ mod xvfb {
     }
 
     #[test]
+    #[ignore = "requires a private Xvfb with the evdev keycode set"]
+    fn xvfb_inject_extended_layout_buttons_and_cleanup() {
+        let o = observer();
+        let mut s = armed();
+        let win = o.window(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+        s.set_monitors(&full(&o));
+        s.dispatch(Input::MoveTo {
+            monitor: 0,
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+        for (usage, code) in [
+            (0x68, 191),
+            (0x73, 202),
+            (0x48, 127),
+            (0x65, 135),
+            (0x85, 129),
+            (0x87, 97),
+            (0x89, 132),
+            (0x8c, 103),
+            (0x90, 130),
+        ] {
+            let key = Control::Key(usage);
+            s.dispatch(Input::Down(key)).unwrap();
+            assert!(eventually(|| o.key_down(code)), "usage {usage:x}");
+            s.dispatch(Input::Up(key)).unwrap();
+            assert!(eventually(|| !o.key_down(code)));
+        }
+        o.drain();
+        for (logical, code) in [(4, 8), (5, 9)] {
+            s.dispatch(Input::Down(Control::Button(logical))).unwrap();
+            assert!(s.cleanup_pending());
+            s.finish_cleanup().unwrap();
+            let mut got = Vec::new();
+            assert!(eventually(|| {
+                got.extend(o.drain().into_iter().filter_map(|e| match e {
+                    Event::ButtonPress(b) if b.event == win => Some((b.detail, true)),
+                    Event::ButtonRelease(b) if b.event == win => Some((b.detail, false)),
+                    _ => None,
+                }));
+                got.len() >= 2
+            }));
+            assert_eq!(got, [(code, true), (code, false)]);
+        }
+        assert_eq!(s.unsupported_count(), 0);
+        assert!(!s.cleanup_pending());
+        o.c.destroy_window(win).unwrap();
+        o.c.sync().unwrap();
+    }
+
+    #[test]
     #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
     fn xvfb_inject_scroll_buttons() {
         let o = observer();
@@ -722,6 +778,12 @@ mod xvfb {
         assert!(o.drain().is_empty());
         assert_eq!(s.unsupported_count(), 0);
         assert!(!s.cleanup_pending());
+        s.finish_cleanup().unwrap();
+        assert_eq!(s.scroll.remainder(), (0, 0));
+        s.dispatch(Input::Scroll { dx: 0, dy: 60 }).unwrap();
+        o.c.sync().unwrap();
+        assert!(o.drain().is_empty(), "old lease's half step was replayed");
+        assert_eq!(s.scroll.remainder(), (0, 60));
         o.c.destroy_window(win).unwrap();
         o.c.sync().unwrap();
     }

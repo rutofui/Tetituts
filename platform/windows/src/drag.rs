@@ -1,15 +1,21 @@
-//! Native, copy-only OLE drag of an already published item. The Shell owns
-//! the drag loop and handles Escape, rejected drops and filename conflicts.
+//! Native, copy-only OLE drag of an already published item. The Shell
+//! owns the drag loop, the receiving application owns filename conflicts.
 
 use std::io;
 use std::path::Path;
 use windows::{
     core::HSTRING,
     Win32::{
-        Foundation::HWND,
+        Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, S_OK,
+        },
         System::{
             Com::{CoTaskMemFree, IDataObject},
-            Ole::{OleInitialize, OleUninitialize, DROPEFFECT_COPY},
+            Ole::{
+                IDropSource, IDropSourceNotify, IDropSourceNotify_Impl, IDropSource_Impl,
+                OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY,
+            },
+            SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS},
         },
         UI::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
@@ -17,10 +23,72 @@ use windows::{
                 BHID_DataObject, Common::ITEMIDLIST, SHCreateShellItemArrayFromIDLists,
                 SHDoDragDrop, SHParseDisplayName,
             },
-            WindowsAndMessaging::GetForegroundWindow,
+            WindowsAndMessaging::{GetForegroundWindow, IsChild, LoadCursorW, SetCursor, IDC_NO},
         },
     },
 };
+
+use windows_core::{implement, BOOL, HRESULT};
+
+// WebView2 registers a child drop target. Accepting our own drag there
+// would replace an unrelated send draft. OLE identifies the actual target
+// even when a window from another application overlaps the source.
+#[implement(IDropSource, IDropSourceNotify, Agile = false)]
+struct CopySource {
+    owner: HWND,
+    inside: std::cell::Cell<bool>,
+}
+
+impl CopySource {
+    fn for_window(owner: HWND) -> IDropSource {
+        Self {
+            owner,
+            inside: std::cell::Cell::new(false),
+        }
+        .into()
+    }
+}
+
+impl IDropSourceNotify_Impl for CopySource_Impl {
+    fn DragEnterTarget(&self, target: HWND) -> windows_core::Result<()> {
+        // SAFETY: IsChild only queries the two handles supplied by the UI thread.
+        self.inside
+            .set(self.owner == target || unsafe { IsChild(self.owner, target) }.as_bool());
+        Ok(())
+    }
+
+    fn DragLeaveTarget(&self) -> windows_core::Result<()> {
+        self.inside.set(false);
+        Ok(())
+    }
+}
+
+impl IDropSource_Impl for CopySource_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() || keys.0 & (MK_RBUTTON.0 | MK_MBUTTON.0) != 0 {
+            DRAGDROP_S_CANCEL
+        } else if keys.contains(MK_LBUTTON) {
+            S_OK
+        } else if self.inside.get() {
+            DRAGDROP_S_CANCEL
+        } else {
+            DRAGDROP_S_DROP
+        }
+    }
+
+    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        if self.inside.get() {
+            // SAFETY: this shared system cursor is borrowed only for this drag.
+            unsafe {
+                if let Ok(cursor) = LoadCursorW(None, IDC_NO) {
+                    SetCursor(Some(cursor));
+                    return S_OK;
+                }
+            }
+        }
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
 
 pub struct Drag {
     // OLE initialization and cleanup must run on the same STA thread.
@@ -95,9 +163,10 @@ impl Drag {
         if !ready() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        // SAFETY: HWND belongs to the active UI thread. The Shell supplies
-        // its default IDropSource. Never offer MOVE or DELETE.
-        unsafe { SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY) }
+        let source = CopySource::for_window(hwnd);
+        // SAFETY: both interfaces and HWND belong to this STA. The source
+        // stays alive for the entire call. Never offer MOVE or DELETE.
+        unsafe { SHDoDragDrop(Some(hwnd), &data, &source, DROPEFFECT_COPY) }
             .map(|_| ())
             .map_err(io::Error::other)
     }
@@ -136,6 +205,70 @@ mod tests {
         },
         UI::Shell::{DragQueryFileW, HDROP},
     };
+
+    #[test]
+    fn cancel_inside_source_and_resume_on_a_different_target() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WS_CHILD,
+        };
+        use windows_core::{w, Interface};
+
+        let _ole = Drag::new().unwrap();
+        // SAFETY: hidden message-only windows, created and destroyed here.
+        // No real mouse, cursor feedback or user's desktop is involved.
+        unsafe {
+            let window = |parent| {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = window(HWND_MESSAGE);
+            let child = window(owner);
+            let other = window(HWND_MESSAGE);
+            let source = CopySource::for_window(owner);
+            let notify: IDropSourceNotify = source.cast().unwrap();
+            for target in [owner, child] {
+                notify.DragEnterTarget(target).unwrap();
+                assert_eq!(source.QueryContinueDrag(false, MK_LBUTTON), S_OK);
+                assert_eq!(
+                    source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)),
+                    DRAGDROP_S_CANCEL
+                );
+                notify.DragLeaveTarget().unwrap();
+            }
+            notify.DragEnterTarget(other).unwrap();
+            assert_eq!(
+                source.QueryContinueDrag(true, MK_LBUTTON),
+                DRAGDROP_S_CANCEL
+            );
+            assert_eq!(
+                source.QueryContinueDrag(false, MK_RBUTTON),
+                DRAGDROP_S_CANCEL
+            );
+            assert_eq!(
+                source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)),
+                DRAGDROP_S_DROP
+            );
+            assert_eq!(
+                source.GiveFeedback(DROPEFFECT_COPY),
+                DRAGDROP_S_USEDEFAULTCURSORS
+            );
+            DestroyWindow(other).unwrap();
+            DestroyWindow(owner).unwrap();
+        }
+    }
 
     #[test]
     fn shell_names_preserve_dos_and_unc_but_reject_device_namespaces() {

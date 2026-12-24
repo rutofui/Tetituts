@@ -1,6 +1,6 @@
 # Contributing to Tetituts
 
-Tetituts currently prioritizes desktop stability on macOS and Windows x64. Linux is experimental. Bug reports, fixes, documentation, and test results from physical devices are welcome.
+Tetituts targets macOS, Windows x64 and Linux. Check the [capability matrix](docs/matriks-kemampuan.md) for platform coverage and the physical evidence still needed. Bug reports, fixes, documentation, and test results from physical devices are welcome.
 
 ## Open an issue
 
@@ -86,6 +86,31 @@ cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features \
 Use the [UI and UX test guide](docs/uji-ui-ux.md) for acceptance scenarios, accessibility checks and user testing. The [archive](docs/uji-ui-ux.md#arsip) links to earlier audits, screenshots and prototypes.
 
 The full local suite includes four quantitative link tests for latency and socket queues. Shared GitHub runners can introduce scheduling delays that affect these measurements. The automatic CI run keeps the functional link tests enabled. To collect the four measurements in Actions, run **CI** manually with **Include link latency and queue measurements** checked.
+
+### Large transfers and sustained sessions
+
+These opt-in loopback tests use temporary files and can take several minutes. Leave several GiB free. The first compares SHA-256 digests after transferring 1 GiB. The second runs on Windows and macOS. It alternates control between two peers for 240 rounds, transfers 240 MiB, and checks clipboard and keyboard delivery. It also refuses eight data connections and checks that the original session survives.
+
+```sh
+cargo test --locked --release --test engine_sharing -- --ignored --exact one_gib_transfer_hash_matches_source --nocapture --test-threads=1
+cargo test --locked --test engine_shared -- --ignored --exact traffic::sustained_shared_traffic --nocapture --test-threads=1
+```
+
+On Linux, use two headless peers and a recording sink to check input order, delays during a separate 1 GiB transfer, and release of held controls when either process freezes. Run the following commands in an isolated test environment with Python 3. They use a development build with scripted input. Keep it separate from distribution packages.
+
+```sh
+cargo build --locked --release --example headless_peer --features dev-hooks
+export HEADLESS_PEER="$PWD/target/release/examples/headless_peer"
+python3 -B -m unittest discover -s scripts/local -p test_lat.py
+sh scripts/local/latency.sh --report idle.txt
+sh scripts/local/latency.sh --under-load --report loaded.txt
+sh scripts/local/freeze.sh --report freeze.txt
+sh scripts/local/pair-restart.sh --report restart.txt
+```
+
+For a one-hour session, run `sh scripts/local/latency.sh --soak --report soak.txt`. The test requires at least an hour between the first and last input, with 100 events per second. Check `keyboard_order` and the sequence and latency fields. Add `--under-load` for one concurrent 1 GiB transfer. Loaded runs require the published copy to match the source hash. Recording writes are part of these measurements. Use `--logs DIR` to preserve the timing logs.
+
+### Physical verification
 
 For input, clipboard, pairing, or transfer changes, test on two physical devices if available. Record the OS versions, connection type, direction, and result. Note where your verification used a simulated peer, cross-compilation, or a single machine. [Hardware test procedures](docs/gerbang/README.md).
 

@@ -14,11 +14,16 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod reopen;
 
 /// The file stays in place. The OS releases ownership when this handle closes.
 pub struct ProfileLock {
+    // Stop accepting launches before the file is unlocked.
+    listener: Mutex<Option<reopen::Listener>>,
+    directory: PathBuf,
     _file: File,
 }
 
@@ -31,7 +36,75 @@ impl ProfileLock {
             wait,
             "This Tetituts profile is already open. Quit the other Tetituts instance and try again.",
         )?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            listener: Mutex::new(None),
+            directory: directory.to_owned(),
+            _file: file,
+        })
+    }
+
+    /// Register activation as soon as the profile is ours. Sign-in may take
+    /// longer than a second launch can wait for the profile lock.
+    pub fn open(
+        directory: &Path,
+        wait: Duration,
+        allow_raise: bool,
+        show: impl Fn() + Send + 'static,
+    ) -> io::Result<Option<Self>> {
+        let Some(owner) = Self::open_or_raise(directory, wait, allow_raise)? else {
+            return Ok(None);
+        };
+        if let Err(error) = owner.listen(show) {
+            eprintln!("Tetituts: could not register window activation: {error}");
+        }
+        Ok(Some(owner))
+    }
+
+    /// None means the existing owner was signalled. Keep lock contention
+    /// errors for explicit port overrides, upgrades and older versions.
+    fn open_or_raise(
+        directory: &Path,
+        wait: Duration,
+        allow_raise: bool,
+    ) -> io::Result<Option<Self>> {
+        let start = Instant::now();
+        let grace = if allow_raise {
+            wait.min(Duration::from_millis(150))
+        } else {
+            wait
+        };
+        match Self::acquire(directory, grace) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(e) if !allow_raise || e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+            Err(_) => (),
+        }
+        if reopen::request(directory).is_ok() {
+            return Ok(None);
+        }
+        // The other process might still be starting or quitting.
+        match Self::acquire(directory, wait.saturating_sub(start.elapsed())) {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock && reopen::request(directory).is_ok() =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn listen(&self, show: impl Fn() + Send + 'static) -> io::Result<()> {
+        let mut listener = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+        if listener.is_none() {
+            *listener = Some(reopen::Listener::start(&self.directory, show)?);
+        }
+        Ok(())
+    }
+
+    pub fn stop_listening(&self) {
+        self.listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -295,10 +368,15 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Profile, St
 impl Profile {
     /// Nama host untuk profil bawaan; `"<host> (<profil>)"` untuk lainnya.
     pub fn device_name(&self, host: &str) -> String {
-        match &self.name {
-            None => host.to_string(),
-            Some(name) => format!("{host} ({name})"),
-        }
+        // Keep the distinguishing suffix even for a long Unicode hostname.
+        const MAX: usize = tetituts::proto::MAX_NAME_BYTES;
+        let suffix = self
+            .name
+            .as_ref()
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
+        let end = host.floor_char_boundary(MAX.saturating_sub(suffix.len()));
+        format!("{}{suffix}", host[..end].trim_end())
     }
 
     /// Subdirektori profil di bawah `base` (profil bawaan = `base` apa adanya).
@@ -347,7 +425,10 @@ mod tests {
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             let dir = Path::new(&dir);
             let _usage = PackageUse::acquire(dir, &dir.join("package"), Duration::ZERO).unwrap();
-            let _held = ProfileLock::acquire(dir, Duration::ZERO).unwrap();
+            let held = ProfileLock::acquire(dir, Duration::ZERO).unwrap();
+            let opened = dir.join("opened");
+            held.listen(move || fs::write(&opened, []).unwrap())
+                .unwrap();
             fs::write(dir.join("ready"), []).unwrap();
             // The parent kills this process without running destructors.
             std::thread::sleep(Duration::from_secs(15));
@@ -377,6 +458,18 @@ mod tests {
             matches!(ProfileLock::acquire(&alias, Duration::from_millis(50)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
+        assert!(matches!(
+            ProfileLock::open_or_raise(&alias, Duration::ZERO, false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(!profile_dir.join("opened").exists());
+        assert!(ProfileLock::open_or_raise(&alias, Duration::ZERO, true)
+            .unwrap()
+            .is_none());
+        while !profile_dir.join("opened").exists() {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _other = ProfileLock::acquire(&temp.path().join("other"), Duration::ZERO).unwrap();
         let usage = PackageUse::acquire(&profile_dir, &package, Duration::ZERO).unwrap();
         assert!(matches!(
@@ -385,8 +478,114 @@ mod tests {
         ));
         child.kill().unwrap();
         child.wait().unwrap();
-        let _next = ProfileLock::acquire(&alias, Duration::ZERO).unwrap();
+        let next = ProfileLock::open_or_raise(&alias, Duration::ZERO, true)
+            .unwrap()
+            .unwrap();
+        next.listen(|| {}).unwrap(); // stale sockets are reclaimed by the new owner
+        next.stop_listening();
+        assert!(reopen::request(&alias).is_err());
         let _installer = usage.reserve_install().unwrap();
+    }
+
+    #[test]
+    fn launch_during_sign_in_reaches_the_owner_before_engine_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = ProfileLock::open(dir.path(), Duration::ZERO, true, move || {
+            tx.send(()).unwrap();
+        })
+        .unwrap()
+        .unwrap();
+        // No engine or window has been created. Explicit overrides must
+        // still fail without raising this profile.
+        assert!(matches!(
+            ProfileLock::open(dir.path(), Duration::ZERO, false, || {}),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(ProfileLock::open(dir.path(), Duration::ZERO, true, || {})
+            .unwrap()
+            .is_none());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(owner);
+        assert!(reopen::request(dir.path()).is_err());
+    }
+
+    #[test]
+    fn repeat_launch_only_raises_its_own_profile_and_stop_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let first = ProfileLock::acquire(&a, Duration::ZERO).unwrap();
+        let second = ProfileLock::acquire(&b, Duration::ZERO).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = tx.clone();
+        first.listen(move || tx.send("a").unwrap()).unwrap();
+        second.listen(move || other.send("b").unwrap()).unwrap();
+        for (directory, expected) in [(&a, "a"), (&b, "b"), (&a, "a")] {
+            assert!(ProfileLock::open_or_raise(directory, Duration::ZERO, true)
+                .unwrap()
+                .is_none());
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+        }
+        first.stop_listening();
+        first.stop_listening();
+        assert!(
+            matches!(ProfileLock::open_or_raise(&a, Duration::ZERO, true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(second);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_supports_long_private_paths_and_reclaims_stale_sockets() {
+        use std::os::unix::fs::FileTypeExt;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp
+            .path()
+            .join("Téti tuts ".repeat(12))
+            .join("profiles")
+            .join("a".repeat(MAX_NAME_LEN));
+        let socket = directory.join("reopen.sock");
+        assert!(socket.as_os_str().len() > 108);
+        let lock = ProfileLock::acquire(&directory, Duration::ZERO).unwrap();
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lock.listen(move || tx.send(()).unwrap()).unwrap();
+            assert!(fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket());
+            assert!(ProfileLock::open_or_raise(&directory, Duration::ZERO, true)
+                .unwrap()
+                .is_none());
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            lock.stop_listening();
+            assert!(!socket.try_exists().unwrap());
+            let stale = temp.path().join("stale.sock");
+            drop(std::os::unix::net::UnixDatagram::bind(&stale).unwrap());
+            fs::rename(stale, &socket).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_never_replaces_an_unrelated_file_or_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reopen.sock");
+        let target = temp.path().join("other");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let lock = ProfileLock::acquire(temp.path(), Duration::ZERO).unwrap();
+        assert!(lock.listen(|| {}).is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"keep").unwrap();
+        assert!(lock.listen(|| {}).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
     }
 
     #[test]

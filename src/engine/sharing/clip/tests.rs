@@ -1196,6 +1196,81 @@ fn lease_end_cancels_implicit_file_offer_and_rejects_later_implicit_text() {
 }
 
 #[test]
+fn a_file_announcement_cannot_be_reused_after_permissions_are_restored() {
+    let mut r = rig(true, FocusView::Local);
+    r.h.external_set_files(vec!["/tmp/first".into()]);
+    r.tick(300);
+    let key = RequestKey {
+        hub: HUB,
+        generation: 1,
+        offer: [5; 16],
+    };
+    assert!(r.part.request_token(cx!(r), key, 1).is_ok());
+    r.host.perms.get_mut(&HUB).unwrap().1.files_receive = false;
+    r.tick(600);
+    assert!(!r.part.announced.contains_key(&HUB));
+    r.host.sent.clear();
+    r.h.external_set_files(vec!["/tmp/while-denied".into()]);
+    r.tick(900);
+    r.host.perms.get_mut(&HUB).unwrap().1.files_receive = true;
+    r.tick(1200);
+    assert!(r.host.sent.is_empty());
+    for version in [1, 2] {
+        assert!(r.part.request_token(cx!(r), key, version).is_err());
+    }
+    r.h.external_set_files(vec!["/tmp/new".into()]);
+    r.tick(1500);
+    assert!(r.part.request_token(cx!(r), key, 3).is_ok());
+}
+
+#[test]
+fn a_controller_cannot_fetch_text_copied_while_it_declined_writes() {
+    let mut r = rig(true, FocusView::Local);
+    r.host.perms.get_mut(&HUB).unwrap().1.clip_write = false;
+    r.tick(300);
+    r.h.external_set_text(SECRET);
+    r.tick(600);
+    r.host.perms.get_mut(&HUB).unwrap().1.clip_write = true;
+    r.tick(900);
+    r.msg(HUB, Message::ClipFetch { version: 1 });
+    assert!(r.host.sent.is_empty());
+    r.h.external_set_text("new");
+    r.tick(1200);
+    r.msg(HUB, Message::ClipFetch { version: 2 });
+    assert!(matches!(r.sent_kinds()[..], [
+        Message::ClipAnnounce { version: 2, .. },
+        Message::ClipData { version: 2, text }
+    ] if text == "new"));
+}
+
+#[test]
+fn granting_file_access_cannot_restart_an_old_incoming_announcement() {
+    let mut r = rig(false, FocusView::Local);
+    let announce = |version| Message::ClipAnnounce {
+        version,
+        kind: crate::proto::ClipKind::Files {
+            count: 1,
+            total: 32,
+        },
+    };
+    assert!(matches!(
+        &r.msg(T1, announce(1))[..],
+        [ClipReqK2::NeedFiles { .. }]
+    ));
+    r.host.perms.get_mut(&T1).unwrap().0.files_receive = false;
+    r.tick(300);
+    assert!(!r.part.sync().has_latest());
+    assert!(r.msg(T1, announce(2)).is_empty());
+    r.host.perms.get_mut(&T1).unwrap().0.files_receive = true;
+    assert!(r.tick(600).is_empty());
+    assert!(r.msg(T1, announce(2)).is_empty());
+    assert!(matches!(
+        &r.msg(T1, announce(3))[..],
+        [ClipReqK2::NeedFiles { .. }]
+    ));
+}
+
+#[test]
 fn k2_request_retries_only_live_key() {
     let mut r = rig(true, FocusView::Local);
     let paths = vec![PathBuf::from("/tmp/item")];
@@ -1306,7 +1381,9 @@ fn k3_missing_file_permission_explains_and_recovers() {
         |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("permission to send files"))
     ));
     r.host.perms.insert(T1, (all(), all()));
-    assert!(matches!(&r.tick(600)[..], [ClipReqK2::NeedFiles { .. }]));
+    assert!(r.tick(600).is_empty(), "old files stay local after a grant");
+    r.h.external_set_files(vec![PathBuf::from("/tmp/fresh")]);
+    assert!(matches!(&r.tick(900)[..], [ClipReqK2::NeedFiles { .. }]));
 }
 
 #[test]

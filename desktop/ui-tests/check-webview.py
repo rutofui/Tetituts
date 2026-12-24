@@ -14,6 +14,9 @@ required.update(f"event:event_{event}" for event in (
 ))
 required.update({
     "fixtures", "shell-start", "state-snapshot", "file-drop-review", "transfer-edit-rename",
+    "lan-search-and-paging", "layout-keyboard-history", "file-selection-review", "file-batch-review", "preparation-progress",
+    "destination-progress", "save-progress", "file-offer-expiry", "pairing-decision-after-timeout",
+    "pairing-retry-from-devices",
     "pairing-prompt-from-connect", "pairing-review", "pairing-confirm-permissions", "pairing-repeat-review",
     "pairing-after-approval", "pairing-retry-after-close", "same-name-permission-and-address-shortcuts", "unmount", "console-errors",
 })

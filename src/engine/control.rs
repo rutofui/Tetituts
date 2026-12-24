@@ -105,8 +105,8 @@ use crate::layout::Geometry;
 use crate::lease::Input;
 use crate::link::MuxHandle;
 use crate::ports::{
-    CaptureControl, CaptureMode, Captured, Chord, ForceReason, InputSink, InputSource, SinkCaps,
-    SourceCaps, StopReason,
+    CaptureControl, CaptureMode, Captured, Chord, ForceReason, InputSink, InputSource,
+    RemoteInputStatus, SinkCaps, SourceCaps, StopReason,
 };
 use crate::proto::{
     DenyReason, DeviceId, EndReason, FocusTarget, FocusView, LeasePurpose, LeaseTiming,
@@ -148,6 +148,8 @@ pub(crate) struct PeerUp {
     pub class: RouteClass,
     /// `EngineConfig::lease_timing(class)`; `ControllerLease::new` menolaknya bila tak sah.
     pub timing: LeaseTiming,
+    /// Current `CONTROL_TARGET` availability on this connection.
+    pub input_ready: bool,
     /// `POINTER_ABSOLUTE` di `Hello.caps` peer.
     pub pointer_absolute: bool,
     /// `PeerOptions.swap_ctrl_cmd`.
@@ -181,6 +183,7 @@ pub(crate) enum CtlCmd {
     PeerParams {
         peer: DeviceId,
         gen: u64,
+        input_ready: bool,
         pointer_absolute: bool,
         swap_ctrl_cmd: bool,
         broadcast_approved: bool,
@@ -230,7 +233,8 @@ pub(crate) enum CtlCmd {
 
 /// Aktor atau pengendali -> thread tujuan.
 pub(crate) enum TgtCmd {
-    PollSink(SinkCaps),
+    PollSink(SinkCaps, Option<RemoteInputStatus>),
+    RetryRemoteInput,
     Fence {
         epoch: u64,
         until: Instant,
@@ -338,6 +342,7 @@ pub(crate) enum TargetEvent {
         gen: u64,
         why: EndReason,
         shared: bool,
+        interrupted_button: bool,
     },
     ApplyFailed(io::ErrorKind),
     ReleaseFailed(io::ErrorKind),
@@ -349,6 +354,7 @@ pub(crate) enum CtlEvent {
     EdgeFailed(EdgeFailure),
     RepeatedHeld,
     SinkCaps(SinkCaps),
+    RemoteInput(Option<RemoteInputStatus>),
     SourceCaps(SourceCaps),
     BroadcastStarted {
         attempt: u64,
@@ -557,6 +563,7 @@ pub(crate) struct Control {
     handle: ControlHandle,
     source_caps: SourceCaps,
     sink_caps: SinkCaps,
+    pub(super) remote_input: Option<RemoteInputStatus>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -581,6 +588,7 @@ impl Control {
         } = init;
         sink.set_monitors(&local_monitors);
         let sink_caps = sink.caps();
+        let remote_input = sink.remote_input_status();
         let latency = latency.map(Arc::new);
         let (ctl_tx, ctl_rx) = mpsc::channel();
         let (tgt_tx, tgt_rx) = mpsc::channel();
@@ -636,6 +644,7 @@ impl Control {
             handle,
             source_caps,
             sink_caps,
+            remote_input,
             threads: vec![t_ctl, t_tgt],
         })
     }
@@ -646,7 +655,8 @@ impl Control {
 
     /// Updated on the actor only, in the order that each owner reports changes.
     pub fn poll_caps(&self) {
-        self.handle.target(TgtCmd::PollSink(self.sink_caps));
+        self.handle
+            .target(TgtCmd::PollSink(self.sink_caps, self.remote_input));
         if self.source_caps == SourceCaps::default() {
             self.handle.controller(CtlCmd::PollSource);
         }

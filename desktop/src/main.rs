@@ -5,7 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use diagnostics::report as cmd_diagnostics;
-use tauri::Manager;
+use tauri::{generate_handler, Manager};
 
 mod app_rt;
 mod cmd_control;
@@ -21,6 +21,7 @@ mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
 mod diagnostics;
+mod dialogs;
 #[cfg(any(windows, target_os = "macos"))]
 mod edge_send;
 mod hex_arg;
@@ -29,10 +30,12 @@ mod ipc;
 #[cfg(test)]
 mod it_two_runtimes;
 mod lifecycle;
+mod login;
 mod profile;
 mod runtime;
 #[cfg(feature = "dev-hooks")]
 mod selftest_ui;
+mod startup;
 mod store;
 mod support;
 #[cfg(test)]
@@ -41,26 +44,31 @@ mod tray;
 #[cfg(target_os = "windows")]
 mod windows_update;
 
-/// Seluruh perintah ditambah `$extra` (`identify_monitors` yang terikat ke runtime
-/// Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
-/// aplikasi nyata dan tes runtime tiruan.
+/// Tauri dan tes izin memakai daftar handler yang sama. `desktop` menambahkan
+/// identifikasi monitor untuk Wry. Pemanggil dapat menambahkan perintah dev-hooks.
 macro_rules! app_handler {
-    ($($extra:path),*) => {
-        tauri::generate_handler![
+    (desktop, $emit:ident $(, $extra:path)*) => {
+        app_handler!(shared, $emit, identify::identify_monitors $(, $extra)*)
+    };
+    (shared, $emit:ident $(, $extra:path)*) => {
+        $emit![
             cmd_state::app_state,
             cmd_diagnostics::copy_diagnostics,
             cmd_diagnostics::open_log_folder,
             cmd_state::set_listening,
+            cmd_state::retry_listening,
             cmd_state::set_controller,
             cmd_state::os_permissions_status,
             cmd_state::os_permissions_request,
             cmd_state::app_reveal_location,
             cmd_state::app_relaunch,
             cmd_update::app_update_info,
+            cmd_update::app_open_downloads,
             cmd_update::app_update_check,
             cmd_update::app_update_install,
             cmd_pairing::pairing_open,
             cmd_pairing::pairing_close,
+            cmd_pairing::pairing_refresh,
             cmd_pairing::pair_with,
             cmd_pairing::pairing_confirm,
             cmd_peers::peer_connect,
@@ -73,6 +81,9 @@ macro_rules! app_handler {
             cmd_layout::layout_apply,
             cmd_control::focus_set,
             cmd_control::take_over,
+            tray::recover_control,
+            cmd_control::retry_capture,
+            cmd_control::retry_remote_input,
             cmd_control::broadcast_start,
             cmd_control::broadcast_stop,
             cmd_sharing::clipboard_send,
@@ -86,6 +97,7 @@ macro_rules! app_handler {
             cmd_net::ble_browse,
             cmd_net::tailscale_probe,
             cmd_net::diagnose,
+            cmd_settings::retry_autostart,
             cmd_settings::settings_get,
             cmd_settings::settings_set,
             cmd_settings::pick_receive_dir,
@@ -96,16 +108,22 @@ macro_rules! app_handler {
     };
 }
 
+#[cfg(test)]
+fn release_command_paths() -> &'static [&'static str] {
+    macro_rules! names {
+        ($($command:path),+ $(,)?) => {
+            &[$(stringify!($command)),+]
+        };
+    }
+    app_handler!(desktop, names)
+}
+
 /// Plugin hanya didaftarkan (tanpa pintasan, tanpa autostart aktif, tanpa tray; WS-40).
 fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
 }
 
 /// Plugin dan invoke handler aplikasi nyata: perintah, `identify_monitors`, dan
@@ -115,12 +133,13 @@ fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "dev-hooks")]
-    let builder = builder.invoke_handler(app_handler![
-        identify::identify_monitors,
+    let builder = builder.invoke_handler(app_handler!(
+        desktop,
+        generate_handler,
         dev_hooks::dev_fixtures
-    ]);
+    ));
     #[cfg(not(feature = "dev-hooks"))]
-    let builder = builder.invoke_handler(app_handler![identify::identify_monitors]);
+    let builder = builder.invoke_handler(app_handler!(desktop, generate_handler));
     builder
 }
 
@@ -130,9 +149,13 @@ fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
 #[cfg(test)]
 fn register_for_test<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     #[cfg(feature = "dev-hooks")]
-    let builder = builder.invoke_handler(app_handler![dev_hooks::dev_fixtures]);
+    let builder = builder.invoke_handler(app_handler!(
+        shared,
+        generate_handler,
+        dev_hooks::dev_fixtures
+    ));
     #[cfg(not(feature = "dev-hooks"))]
-    let builder = builder.invoke_handler(app_handler![]);
+    let builder = builder.invoke_handler(app_handler!(shared, generate_handler));
     builder
 }
 
@@ -213,6 +236,12 @@ fn context() -> tauri::Context<tauri::Wry> {
 fn shutdown_once<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
+    if let Some(first) = handle.try_state::<startup::FirstWindow>() {
+        first.cancel();
+    }
+    if let Some(lock) = handle.try_state::<profile::ProfileLock>() {
+        lock.stop_listening();
+    }
     if let Some(rt) = handle.try_state::<app_rt::Rt>() {
         if !DONE.swap(true, Ordering::SeqCst) {
             runtime::shutdown(&rt);
@@ -220,24 +249,60 @@ fn shutdown_once<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) {
     }
 }
 
+fn profile_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        error.to_string()
+    } else {
+        format!("Check that the Tetituts configuration folder is writable, then reopen Tetituts.\n\n{error}")
+    }
+}
+
 /// Start gagal (keyring ditolak/rusak, folder profil, engine): tampilkan dialog native lalu
 /// keluar dengan kode 1, tanpa panik. Bundel tidak punya terminal, jadi pesan harus terlihat.
 fn fail_start(app: &tauri::AppHandle, detail: &str) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     eprintln!("Tetituts: could not start: {detail}");
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
-    let handle = app.clone();
-    app.dialog()
-        .message(runtime::fatal_message(detail))
-        .title("Tetituts")
-        .kind(MessageDialogKind::Error)
-        .show(move |_| handle.exit(1));
+    let message = runtime::fatal_message(detail);
+    #[cfg(target_os = "linux")]
+    dialogs::startup_error(app, &message);
+    #[cfg(not(target_os = "linux"))]
+    {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        let handle = app.clone();
+        app.dialog()
+            .message(message)
+            .title("Tetituts")
+            .kind(MessageDialogKind::Error)
+            .show(move |_| handle.exit(1));
+    }
+}
+
+// Wry sends a WebviewWindow's native drops as WindowEvent, not the
+// WebviewEvent used for child webviews. Only a completed native drop on
+// the workspace grants the paths, independently of the JS review event.
+fn grant_native_drop<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
+    let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event else {
+        return;
+    };
+    if window.label() != tray::MAIN_LABEL {
+        return;
+    }
+    if let Some(rt) = window.try_state::<app_rt::Rt>() {
+        rt.selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_files(paths);
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
+    if let Some(code) = platform_windows::cursor::desktop_process(&args) {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "windows")]
     if let Some((transaction, repair)) = windows_update::helper_args(&args) {
         match windows_update::run_helper(transaction, repair) {
@@ -269,6 +334,11 @@ fn main() {
         .find_map(|arg| arg.strip_prefix("--reconcile-windows-manual-install="))
         .map(str::to_owned);
     // Argumen yang ditambahkan macOS/Tauri (mis. `-psn_...`) diabaikan oleh parse_args.
+    let allow_raise = !args
+        .iter()
+        .any(|arg| arg == "--port" || arg.starts_with("--port="));
+    #[cfg(target_os = "windows")]
+    let allow_raise = allow_raise && !update_successor && qa_version.is_none();
     let profile = match profile::parse_args(args) {
         Ok(profile) => profile,
         Err(message) => {
@@ -284,16 +354,30 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let builder = register(tauri::Builder::default())
+    let mut context = context();
+    let (first, wait) = startup::FirstWindow::prepare(context.config_mut());
+    let builder = startup::with_profile(register(tauri::Builder::default()), profile.clone())
+        .manage(first)
+        .on_page_load(|view, page| {
+            if view.label() == tray::MAIN_LABEL
+                && page.url().scheme() != "about"
+                && page.event() == tauri::webview::PageLoadEvent::Finished
+            {
+                view.state::<startup::FirstWindow>().loaded();
+            }
+        })
         .setup(move |app| {
-            let config_root = app.path().app_config_dir()?;
-            let package = std::env::current_exe()?;
-            #[cfg(target_os = "linux")]
-            let package = app
-                .env()
-                .appimage
-                .map(std::path::PathBuf::from)
-                .unwrap_or(package);
+            let Ok(config_root) = app.path().app_config_dir() else {
+                fail_start(app.handle(), "Could not locate the configuration folder. Check your home folder and reopen Tetituts.");
+                return Ok(());
+            };
+            let package = match startup::package(&app.env()) {
+                Ok(path) => path,
+                Err(message) => {
+                    fail_start(app.handle(), message);
+                    return Ok(());
+                }
+            };
             #[cfg(target_os = "windows")]
             {
                 let version = app.package_info().version.to_string();
@@ -357,15 +441,31 @@ fn main() {
                         app.handle().exit(2);
                         return Ok(());
                     }
-                    fail_start(app.handle(), &e.to_string());
+                    fail_start(app.handle(), &profile_error(&e));
                     return Ok(());
                 }
             };
             let directory = profile.subdir(&config_root);
-            match profile::ProfileLock::acquire(&directory, std::time::Duration::from_secs(2)) {
-                Ok(lock) => app.manage(lock),
+            let handle = app.handle().clone();
+            match profile::ProfileLock::open(
+                &directory,
+                std::time::Duration::from_secs(2),
+                allow_raise,
+                move || {
+                    let h = handle.clone();
+                    let _ = handle.run_on_main_thread(move || startup::FirstWindow::reopen(&h));
+                },
+            ) {
+                Ok(Some(lock)) => app.manage(lock),
+                Ok(None) => {
+                    if let Some(window) = app.get_webview_window(tray::MAIN_LABEL) {
+                        let _ = window.hide();
+                    }
+                    app.handle().exit(0);
+                    return Ok(());
+                }
                 Err(e) => {
-                    fail_start(app.handle(), &e.to_string());
+                    fail_start(app.handle(), &profile_error(&e));
                     return Ok(());
                 }
             };
@@ -373,6 +473,9 @@ fn main() {
             {
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
+            }
+            if profile.name.is_none() {
+                app.manage(login::LoginItem(package));
             }
             diagnostics::set_version(&app.package_info().version.to_string());
             #[cfg(feature = "dev-hooks")]
@@ -383,9 +486,12 @@ fn main() {
                 fail_start(app.handle(), &detail);
                 return Ok(());
             }
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window(tray::MAIN_LABEL) {
+                cmd_drag::exclude_own_copies(&window)?;
+            }
             #[cfg(target_os = "windows")]
             {
-                app.manage(profile.clone());
                 windows_update::qa_after_start(app.handle().clone(), qa_version.clone());
             }
             // A missing tray must not prevent the window from starting.
@@ -398,19 +504,12 @@ fn main() {
                         .push((NOTICE_NO_TRAY, NO_TRAY_MESSAGE.into()));
                 }
             }
+            if let Some(wait) = wait {
+                startup::FirstWindow::show_when_ready(app.handle(), wait);
+            }
             Ok(())
         })
-        .on_webview_event(|view, event| {
-            if view.label() == tray::MAIN_LABEL {
-                if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
-                    event
-                {
-                    if let Some(rt) = view.try_state::<app_rt::Rt>() {
-                        rt.selections.lock().unwrap().add_files(paths);
-                    }
-                }
-            }
-        })
+        .on_window_event(grant_native_drop)
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                 return;
@@ -420,6 +519,7 @@ fn main() {
                 return;
             }
             api.prevent_close();
+            app.state::<startup::FirstWindow>().cancel();
             if tray::can_reopen(app) {
                 if let Err(err) = window.hide() {
                     eprintln!("Tetituts: could not hide the window: {err}");
@@ -437,7 +537,7 @@ fn main() {
             }
         });
     // Galat setup (mis. jendela config gagal dibuat): pesan + kode keluar 1, tanpa panik.
-    let app = match builder.build(context()) {
+    let app = match builder.build(context) {
         Ok(app) => app,
         Err(e) => {
             eprintln!("Tetituts: could not run the application: {e}");
@@ -451,11 +551,21 @@ fn main() {
         // Klik ikon Dock saat jendela utama tersembunyi (ditutup = disembunyikan). Tidak
         // saat dialog fatal terbuka (`fail_start`, tanpa `Rt`): jendela itu tak berfungsi.
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } if handle.try_state::<app_rt::Rt>().is_some() => {
-            tray::show_main(handle, tray::Raise::User);
-        }
+        tauri::RunEvent::Reopen { .. } => startup::FirstWindow::reopen(handle),
         _ => {}
     });
+}
+
+const APP_ID: &str = "local.tetituts.desktop";
+const QA_ID: &str = "local.tetituts.desktop.qa";
+const QA_TITLE: &str = "Tetituts QA";
+
+fn app_title(identifier: &str) -> &'static str {
+    if identifier == QA_ID {
+        QA_TITLE
+    } else {
+        "Tetituts"
+    }
 }
 
 /// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
@@ -473,6 +583,50 @@ mod tests {
     use serde_json::{json, Value};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 
+    #[test]
+    fn package_update_policy_uses_the_active_profile_from_first_launch() {
+        for (args, expected) in [
+            (vec![], "default"),
+            (vec!["--profile=Office".to_owned()], "office"),
+        ] {
+            let profile = profile::parse_args(args).unwrap();
+            let app = startup::with_profile(register_for_test(mock_builder()), profile)
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let info = invoke(&webview, "app_update_info", json!({})).unwrap();
+            assert_eq!(info["profile"], expected);
+        }
+    }
+
+    #[test]
+    fn public_downloads_are_only_available_to_regular_manual_installations() {
+        for identifier in [APP_ID, QA_ID, "other"] {
+            let mut context = mock_context(noop_assets());
+            context.config_mut().identifier = identifier.into();
+            let app = startup::with_profile(register_for_test(mock_builder()), Default::default())
+                .build(context)
+                .unwrap();
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let info = invoke(&webview, "app_update_info", json!({})).unwrap();
+            assert_eq!(info["enabled"], false);
+            if identifier == APP_ID {
+                assert_eq!(
+                    info["download_page"],
+                    "https://github.com/rutofui/Tetituts/releases/latest"
+                );
+            } else {
+                assert!(info.get("download_page").is_none());
+                let error = invoke(&webview, "app_open_downloads", json!({})).unwrap_err();
+                assert_eq!(error, not_available());
+            }
+        }
+    }
+
     #[cfg(not(feature = "dev-hooks"))]
     #[test]
     fn packaged_ui_contains_main_assets_and_excludes_selftest() {
@@ -486,7 +640,32 @@ mod tests {
                 "aset UI kosong atau hilang: {path}"
             );
         }
-        assert!(assets.iter().all(|(key, _)| !key.starts_with("/selftest.")));
+        for (key, _) in assets.iter() {
+            let path = key.trim_start_matches('/');
+            assert!(!path.starts_with("selftest."), "self-test page in release");
+            assert_ne!(path, "lib/fixtures.js", "UI fixtures in release");
+            assert_ne!(
+                path, "lib/native-ipc.js",
+                "native transport must ship only at lib/ipc.js"
+            );
+        }
+        let ipc = assets
+            .get(&"lib/ipc.js".into())
+            .expect("missing IPC module");
+        let source = std::str::from_utf8(&ipc).unwrap();
+        assert_eq!(source, include_str!("../ui/lib/native-ipc.js"));
+        for test_api in [
+            "useFake",
+            "useReal",
+            "fake.listeners",
+            "dev_fixtures",
+            "function emit(",
+        ] {
+            assert!(
+                !source.contains(test_api),
+                "test transport in release: {test_api}"
+            );
+        }
         assert!(assets.get(&"indicator.html".into()).is_none());
     }
 
@@ -503,6 +682,62 @@ mod tests {
             diagnostics: Default::default(),
             startup_notices: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_the_completed_main_window_drop_grants_exact_paths_once() {
+        use tauri::{DragDropEvent, PhysicalPosition, WindowEvent};
+        let app = mock_builder()
+            .manage(idle_rt())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let make_window = |label| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+                .as_ref()
+                .window()
+        };
+        let window = make_window("main");
+        let other = make_window("indicator");
+        let paths = vec![std::env::temp_dir().join("Téti #1 %20 — 仕事.txt")];
+        let take = || {
+            app.state::<app_rt::Rt>()
+                .selections
+                .lock()
+                .unwrap()
+                .take_files(&paths)
+        };
+        let position = PhysicalPosition::new(42.0, 24.0);
+        let drop = WindowEvent::DragDrop(DragDropEvent::Drop {
+            paths: paths.clone(),
+            position,
+        });
+        grant_native_drop(&other, &drop);
+        grant_native_drop(
+            &window,
+            &WindowEvent::DragDrop(DragDropEvent::Enter {
+                paths: paths.clone(),
+                position,
+            }),
+        );
+        grant_native_drop(
+            &window,
+            &WindowEvent::DragDrop(DragDropEvent::Over { position }),
+        );
+        grant_native_drop(&window, &WindowEvent::DragDrop(DragDropEvent::Leave));
+        assert!(take().is_none());
+        grant_native_drop(
+            &window,
+            &WindowEvent::DragDrop(DragDropEvent::Drop {
+                paths: vec![paths[0].clone(), "relative".into()],
+                position,
+            }),
+        );
+        assert!(take().is_none());
+        grant_native_drop(&window, &drop);
+        assert!(take().is_some());
+        assert!(take().is_none());
     }
 
     fn call(cmd: &str, args: Value) -> Result<Value, Value> {
@@ -601,14 +836,22 @@ mod tests {
     #[test]
     fn snake_case_arguments_are_accepted_and_camel_case_is_not() {
         let peer = "aa".repeat(32);
-        let ok = json!({ "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false });
+        let before = json!({ "auto_connect": false, "swap_ctrl_cmd": false });
+        let ok = json!({
+            "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false, "before": before
+        });
         assert_eq!(call("peer_set_options", ok).unwrap_err(), not_available());
-        let files = json!({ "peer": peer, "files": { "edge_send": true, "accept_direct": false } });
+        let files = json!({
+            "peer": peer, "files": { "edge_send": true, "accept_direct": false },
+            "before": { "files": {} }
+        });
         assert_eq!(
             call("peer_set_options", files).unwrap_err(),
             not_available()
         );
-        let camel = json!({ "peer": peer, "autoConnect": true, "swapCtrlCmd": false });
+        let camel = json!({
+            "peer": peer, "autoConnect": true, "swapCtrlCmd": false, "before": before
+        });
         let err = call("peer_set_options", camel).unwrap_err();
         assert_ne!(
             err,
@@ -617,6 +860,29 @@ mod tests {
         );
         let missing = call("peer_set_options", json!({ "peer": peer })).unwrap_err();
         assert_ne!(missing, not_available());
+    }
+
+    #[test]
+    fn peer_writes_without_the_reviewed_group_never_reach_the_actor() {
+        let peer = "aa".repeat(32);
+        let perms = tetituts::proto::Perms::default();
+        for (command, args) in [
+            ("peer_set_perms", json!({ "peer": peer, "perms": perms })),
+            (
+                "peer_set_perms",
+                json!({ "peer": peer, "perms": perms, "before": { "control": true } }),
+            ),
+            (
+                "peer_set_options",
+                json!({ "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false }),
+            ),
+            (
+                "peer_set_options",
+                json!({ "peer": peer, "files": {}, "before": { "auto_connect": true, "swap_ctrl_cmd": false } }),
+            ),
+        ] {
+            assert_ne!(call(command, args).unwrap_err(), not_available());
+        }
     }
 
     #[test]
@@ -634,7 +900,18 @@ mod tests {
                 "{ok}"
             );
         }
+        assert_eq!(
+            call(
+                "diagnose",
+                json!({ "endpoint": "mac.local", "request_id": 17 })
+            )
+            .unwrap_err(),
+            not_available()
+        );
         for bad in [
+            json!({ "endpoint": "mac.local", "request_id": 0 }),
+            json!({ "endpoint": "mac.local", "request_id": 1u64 << 53 }),
+            json!({ "endpoint": "mac.local", "request_id": "17" }),
             json!({ "endpoint": { "type": "ip", "value": "192.0.2.1" } }),
             json!({ "endpoint": { "type": "ble", "value": "aa" } }),
             json!({ "endpoint": 24832 }),
@@ -706,6 +983,8 @@ mod tests {
         let cases: Vec<(&str, Value)> = vec![
             ("app_state", json!({})),
             ("set_listening", json!({ "on": true })),
+            ("retry_listening", json!({ "target": { "port": 25101 } })),
+            ("retry_listening", json!({ "target": "bluetooth" })),
             ("set_controller", json!({ "on": false })),
             ("os_permissions_status", json!({})),
             (
@@ -716,6 +995,7 @@ mod tests {
             ("app_relaunch", json!({})),
             ("pairing_open", json!({})),
             ("pairing_close", json!({})),
+            ("pairing_refresh", json!({})),
             ("pair_with", json!({ "endpoint": ip })),
             (
                 "pairing_confirm",
@@ -724,10 +1004,16 @@ mod tests {
             ("peer_connect", json!({ "peer": peer })),
             ("peer_disconnect", json!({ "peer": peer })),
             ("peer_forget", json!({ "peer": peer })),
-            ("peer_set_perms", json!({ "peer": peer, "perms": perms })),
+            (
+                "peer_set_perms",
+                json!({ "peer": peer, "perms": perms, "before": perms }),
+            ),
             (
                 "peer_set_options",
-                json!({ "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false }),
+                json!({
+                    "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false,
+                    "before": { "auto_connect": false, "swap_ctrl_cmd": false }
+                }),
             ),
             ("layout_get", json!({})),
             (
@@ -740,6 +1026,9 @@ mod tests {
             ),
             ("focus_set", json!({ "target": { "type": "local" } })),
             ("take_over", json!({})),
+            ("recover_control", json!({})),
+            ("retry_capture", json!({})),
+            ("retry_remote_input", json!({})),
             (
                 "broadcast_start",
                 json!({ "members": [{ "peer": peer, "monitor": 0 }], "mode": "both" }),
@@ -764,6 +1053,7 @@ mod tests {
             ("ble_browse", json!({ "on": true })),
             ("tailscale_probe", json!({})),
             ("diagnose", json!({ "endpoint": "192.0.2.1:24832" })),
+            ("retry_autostart", json!({})),
             ("settings_get", json!({})),
             (
                 "settings_set",
@@ -777,7 +1067,7 @@ mod tests {
                 json!({ "offer": "22".repeat(16), "peer": "11".repeat(32), "entry": "a" }),
             ),
         ];
-        assert_eq!(cases.len(), 39);
+        assert_eq!(cases.len(), 46);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine

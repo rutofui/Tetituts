@@ -6,10 +6,10 @@ Gate status: Pending. This gate requires physical devices. Local evidence alone 
 
 The desktop app supports two local gestures on Windows, macOS, X11 and Wayland. This works over the existing file transfer route and needs no remote control of the receiving computer. It is available independently of the single continuous gesture defined by GF-DRAG below.
 
-1. Pair the computers. In **Workspace → Devices**, allow sending on the source and receiving on the destination. Enable **Settings → General → Experimental features → Drag files between devices** and save on both computers. The setting takes effect immediately. Each computer can also use its half of the workflow independently.
-2. Drag a file and a folder from the file manager onto the intended computer in **Home** or **Sharing**. Verify that the correct device is highlighted. Move off it and check that the highlight disappears. Release over the device and check the recipient, route and filenames in **Sharing**. Check **Cancel sending** first. There should be no offer on the other computer.
+1. Pair the computers. In **Workspace → Devices**, allow sending on the source and receiving on the destination. Enable **Settings → General → Device integrations → Drag files between devices** and save on both computers. The setting takes effect immediately. Each computer can also use its half of the workflow independently.
+2. Drag a file and a folder from the file manager onto the intended computer in **Workspace** or **Sharing**. Repeat at 80%, 100% and 120% zoom and on displays with different scale factors. Verify that the correct device is highlighted. Move off it and check that the highlight disappears. Release over the device and check the recipient, route and filenames in **Sharing**. Check **Cancel sending** first. There should be no offer on the other computer.
 3. Repeat and choose **Send files**. Review the offer on the destination. Test rejection, acceptance and naming conflicts with a renamed item and a skipped item. Check the agreed receive directory, file hashes, Unicode names, nested folders and an empty file. Keep the original source intact.
-4. Once a file or folder has been saved, drag its handle in the receiving computer’s **Sharing** panel into another folder in the file manager. Only successfully saved items have handles. The published name, including a rename, must match the item copied. Try cancelling over a non-droppable area, then test Escape. Record whether the desktop forwards Escape during a drag. On Sway 1.9 the reliable cancellation is releasing over a non-droppable area. The existing saved copy must survive each action. If the desktop rejects the gesture, open the receive folder and copy the item there.
+4. Once a file or folder has been saved, drag its handle in the receiving computer’s **Sharing** panel into another folder in the file manager. Only successfully saved items have handles. The published name, including a rename, must match the item copied. Try cancelling over a non-droppable area, then test Escape. Record whether the desktop forwards Escape during a drag. On Sway 1.9 the reliable cancellation is releasing over a non-droppable area. Start another copy immediately after a cancellation and after a successful copy. Release over the source window with a different outgoing draft and verify that the draft survives. Search results by the renamed item and use **Show in folder** to select that exact item. The existing saved copy must survive each action. If the desktop rejects the gesture, open the receive folder and copy the item there.
 5. Repeat with a disconnected device, a revoked file permission and a direct route that changes to a relay during review. An invalid target must never send, and a route change for a targeted drop must require another choice. Cancel in progress and confirm there is no handle for an incomplete transfer. Remove a saved item or replace it with a symbolic link and verify that a drag is refused.
 6. Turn off the setting on each side. Check ordinary **Choose files…**, drop-to-review, acceptance and opening the receive folder. Record these results with the OS drop-zone checks. The two-step workflow does not advertise `DRAG_SOURCE` or `DRAG_TARGET` or start a local drag on request from a peer.
 
@@ -25,7 +25,7 @@ Under the user's Q-10 answer (b), at least one direction between different opera
 |---|---|
 | Devices | Use two physical devices for each OS pair and a physical mouse on the controller. Use two Macs for Mac-to-Mac. For cross-platform testing, use a Mac and a Windows PC or a Mac and a Linux PC in an X11 session, or test both pairs. Wayland has no native direction in this plan. |
 | OS gates | Run the relevant GF-MAC2, GF-WIN, and GF-X11 steps for controller and target on the same build. Verify basic control, pairing, file sharing permissions, and the receive folder. |
-| Implementation | Enable `experimental.drag_native` on both devices. It is disabled by default. Mac-to-Mac depends on the WS-75 feasibility probe and decision to proceed, then WS-76. If WS-75 stops, mark this direction `not-implemented`. For Windows or Linux X11 directions, Q-9(a) assigns implementation to WS-70/WS-71 in G-5 only if WS-75 proceeds. If WS-75 stops, Q-9(b) applies and WS-79 is deferred. Leave any direction with no implementation at `not-implemented` and wait to run its gate. |
+| Implementation | Check **Settings → General → Device integrations → Drag files between devices** on both computers. This setting also enables two-step copies. The single-gesture test requires the separate `DRAG_SOURCE` and `DRAG_TARGET` capabilities. If either is missing, keep that direction at `not-implemented`. See the direction table for the original WS-75, WS-76 and WS-79 dependencies. |
 | Drag port | The continuous gesture requires a separate source and target contract after WS-75. The current desktop command copies a saved local item and cannot assert either continuous gesture capability. |
 | File managers | Use Finder on macOS, Explorer on Windows, and the designated X11 file manager, such as Nautilus, Dolphin, or Thunar. Record the choices for both sides. Prepare test subfolders, for example `uji/a` and `uji/b`. |
 | Second session | Keep SSH or another terminal session open to each device so you can `kill` a process if the button or drag gets stuck. |
@@ -35,7 +35,7 @@ Under the user's Q-10 answer (b), at least one direction between different opera
 
 On each device, follow Step 0 of GF-MAC2, GF-WIN, or GF-X11. Build the desktop app without `dev-hooks` as for release, launch using the OS-specific method, and verify that the native adapter reports `CONTROL_SOURCE` and `CONTROL_TARGET`. Check that the adapter is active and that `dev-hooks-active.json` is absent.
 
-1. Enable **Settings → General → Experimental features → Drag files between devices** on both devices.
+1. Enable **Settings → General → Device integrations → Drag files between devices** on both devices.
 2. Verify `DRAG_SOURCE` on the source and `DRAG_TARGET` on the target using `Hello.caps` and the UI support labels. WS-40/WS-53 cover the viewer. If these capabilities are absent, mark the direction `not-implemented` and stop testing it.
 3. Record the OS version and file manager on each device.
 
@@ -50,7 +50,7 @@ Run the complete block for each direction. Repeat each step 10 times and record 
 - **GF-DRAG.5. Release before reaching a drop target.** Release the mouse button at the boundary, on the source display, or over a non-drop area. The drag must cancel cleanly without delivering the transfer to an unintended location.
 - **GF-DRAG.6. Disconnect before dropping.** Disable Wi-Fi, disconnect Ethernet, or terminate a process during the drag. Test the controller and the target separately. The drag must cancel without partial files, stuck drags, or stuck buttons. Control must recover and buttons must release within measured time + 200 ms ≤ 2 seconds under AP. Use the instant of disconnection or process termination as the reference. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
 - **GF-DRAG.7. Consent and binding.** (a) Revoke file sharing permission during a drag and confirm clean cancellation. (b) Change the target during a drag or begin a second gesture while the first drag transfer is still running. The original transfer must remain bound to one target and one gesture, and the additional gesture must not duplicate the transfer. (c) Repeat with an untrusted or revoked peer and confirm that no drag starts. (d) For a large file such as 1 GiB, the drop must complete the verified transfer before fulfilling the file promise or file, and input must remain responsive.
-- **GF-DRAG.8. Input recovery.** After each cancellation or failure, check for zero stuck keys and buttons. Release must meet measured time + 200 ms ≤ 2 seconds under AP. Disable `experimental.drag_native` and confirm that crossing the edge while holding a button again waits for release. Verify that this works without a restart, or record that one is required.
+- **GF-DRAG.8. Input recovery.** After each cancellation or failure, check for zero stuck keys and buttons. Release must meet measured time + 200 ms ≤ 2 seconds under AP. Turn off **Settings → General → Device integrations → Drag files between devices** and save. Without restarting, confirm that crossing the edge while holding a button waits for release.
 
 ## Directions
 
@@ -95,7 +95,7 @@ The proposed order is `X-DRAG-macos-macos` first, then at least one cross-OS dir
 - GF-DRAG.3–.8 leave zero misplaced or partial files, stuck drags, and stuck buttons. Escape cancels cleanly in all 10 trials. Disconnection cancels cleanly and release meets measured time + 200 ms ≤ 2 seconds under AP.
 - GF-DRAG.7 binds the transfer to one target, one gesture, and currently valid consent.
 - Mark a direction without code or equipment `not-implemented`. Mark a proven OS limitation `failed` with an “OS limit:” note and supporting evidence. Both conditions leave the grid cell `pending-validation` and require evidence. Skipped tests and the single-Mac WS-75/L-18 probe cannot pass this gate.
-- Q-10(b) requires at least one passing direction between different operating systems.
+- Q-10(b) requires at least one passing direction between different operating systems. Record its direction, route and physical results sheet in the [production QA receipt](../../desktop/packaging/README.md#qualify-and-promote-the-same-bytes). A two-step copy or a probe result cannot satisfy this requirement.
 
 ## Matrix cells covered
 
@@ -124,7 +124,7 @@ Direction (ID): X-DRAG-<source>-<target>
 Source device: OS/version / file manager / build:
 Target device: OS/version / file manager / build:
 Route: lan | tailscale | ble (one sheet per route; use only the LAN sheet for X-DRAG-*)   Network:
-Step 0:  no dev-hooks [ ]  experimental.drag_native enabled on both devices [ ]  DRAG_SOURCE/DRAG_TARGET reported [ ]
+Step 0:  no dev-hooks [ ]  Drag files between devices enabled on both devices [ ]  DRAG_SOURCE/DRAG_TARGET reported [ ]
 Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented):
  .1 (__/10)  .2+.3 (__/10)  .4 (__/10)  .5  .6 (source/target)  .7(a-d)  .8
 Misplaced files / partial files left behind / source changed / stuck input:

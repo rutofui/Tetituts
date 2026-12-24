@@ -11,6 +11,10 @@ dev-selftest
 tetituts-selftest
 # ui/selftest.html and ui/selftest.js (embedded by build.rs only with dev-hooks)
 selftest\.(html|js)
+# Tauri compresses script bodies but stores paths for embedded assets.
+# Production embeds the native implementation at /lib/ipc.js directly.
+/lib/fixtures\.js
+/lib/native-ipc\.js
 # Hook variables include SINK, SOURCE, RECORD_PATH, RECORD_DETAIL, SCRIPT_PATH, LATENCY_LOG, REQUIRE_TCC,
 # CLIPBOARD, CLIPBOARD_SEED, and CAPTURE_MAX_SECS. Distribution binaries contain no TETITUTS_ markers.
 TETITUTS_[A-Z_]{3,}

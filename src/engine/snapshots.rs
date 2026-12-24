@@ -32,6 +32,7 @@ impl Engine {
             let live = e.and_then(|e| e.live.as_ref()).filter(|l| l.exposed);
             let h = e.and_then(|e| e.last_hello.as_ref());
             peers.push(PeerView {
+                session: live.map(|l| l.gen.to_string()),
                 edge_session: live
                     .filter(|_| tp.options.files.edge_send || tp.options.files.cross_screen)
                     .map(|l| l.gen),
@@ -44,18 +45,9 @@ impl Engine {
                 online: live.is_some(),
                 pending_pair: tp.pending,
                 route: live.and_then(|session| {
-                    let mut route = self.core.net.active_route(*id)?;
+                    let mut route = self.core.net.socket_route(*id, session.remote)?;
                     route.class = session.lease_class;
                     route.rtt_ms = session.rtt_ms;
-                    if session
-                        .remote
-                        .is_some_and(|addr| is_tailscale_addr(addr.ip().to_canonical()))
-                    {
-                        route.kind = RouteKind::Tailscale;
-                    }
-                    if route.kind == RouteKind::Tailscale {
-                        route.direct = self.core.net.direct_for(session.remote);
-                    }
                     Some(route)
                 }),
                 addresses: self.core.net.persisted_addresses(*id),
@@ -72,7 +64,9 @@ impl Engine {
                 connecting: live.is_none()
                     && e.is_some_and(|e| {
                         !e.dial.hold
-                            && (e.live.is_some() || e.dial.inflight || self.dial_candidate(e))
+                            && (e.live.is_some()
+                                || e.dial.inflight.is_some()
+                                || self.dial_candidate(e))
                     }),
             });
         }
@@ -83,7 +77,7 @@ impl Engine {
             listening: listening_port.is_some(),
             port: listening_port.unwrap_or(self.core.settings.port),
             controller: self.core.settings.controller,
-            addresses: self.core.local_addresses.clone(),
+            addresses: self.core.net.local_addresses().to_vec(),
             tailscale: self.core.net.tailscale_view(),
         };
         let ids = self.trusted_id8();
@@ -91,11 +85,17 @@ impl Engine {
         let layout = self.layout_view(&self.core.layout);
         let pairing: PairingView = self.core.pairing.view(now, unix);
         let mut st = AppState::new(me, self.core.os_status, self.core.settings.clone());
-        st.backends = self.core.cfg.desktop.map(|desktop| api::BackendView {
-            named_profile: !self.core.cfg.profile.is_empty(),
-            desktop,
-            radio: self.core.net.ble_view(),
-            caps: self.local_caps(),
+        st.discovery = Some(self.core.net.discovery_view());
+        st.backends = self.core.cfg.desktop.map(|mut desktop| {
+            // A saved preference is not evidence that the radio started.
+            let radio = self.core.net.ble_view();
+            desktop.ble = radio.is_some();
+            api::BackendView {
+                named_profile: !self.core.cfg.profile.is_empty(),
+                desktop,
+                radio,
+                caps: self.local_caps(),
+            }
         });
         st.settings_rev = self.settings_rev();
         st.peers = peers;
@@ -106,6 +106,8 @@ impl Engine {
         st.broadcast_finished = self.core.broadcast_finished;
         st.controlled_by = self.core.controlled_by;
         st.session_blocked = self.core.session_blocks.blocked();
+        st.capture = self.core.capture;
+        st.remote_input = self.core.ctl.remote_input;
         st.shared_controllers = st
             .peers
             .iter()
@@ -116,7 +118,8 @@ impl Engine {
             })
             .collect();
         st.pointer_on = self.pointer_on();
-        // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.
+        // An OS pause is temporary. Settings still holds the user's choice.
+        st.clipboard.paused |= st.session_blocked;
         if let Some((t, c)) = &self.core.share {
             st.transfers = t.clone();
             st.refresh_answer_times(now);

@@ -10,11 +10,11 @@ const SUPPORT_MATRIX_JSON: &str = include_str!("../support-matrix.json");
 
 /// Nilai `os` yang sah di `support-matrix.json`:
 /// `macos`, `windows`, `linux` = nama serde `proto::Os` apa adanya (Linux = sesi X11,
-/// backend Linux v1), ditambah `linux_wayland` untuk sesi Wayland (eksperimental).
+/// backend Linux v1), ditambah `linux_wayland` untuk sesi Wayland.
 const MATRIX_OS: [&str; 4] = ["macos", "windows", "linux", "linux_wayland"];
 
-/// Fitur di `support-matrix.json`; `drag_native` = drag lintas layar native
-/// (bendera `experimental.drag_native`), `drop_zone` = zona drop di panel.
+/// The continuous file gesture and the in-app drop zone are separate.
+/// Only the latter uses the profile-wide drag integration switch.
 const MATRIX_FEATURES: [(&str, &str); 8] = [
     ("controller", "capture"),
     ("target", "inject"),

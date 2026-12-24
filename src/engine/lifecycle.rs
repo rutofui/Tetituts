@@ -86,8 +86,10 @@ impl Engine {
             || c.peers.values().any(|p| p.pending_deadline.is_some())
         {
             Some("Finish pairing or close the pairing window before continuing.")
+        } else if c.drags.busy(self.now()) {
+            Some("Finish or cancel the file drag before continuing.")
         } else if self.hooks.lifecycle_busy() || !c.hook_workers.is_empty() {
-            Some("Finish or cancel pending transfers in Files and wait for background work to finish.")
+            Some("Finish or cancel pending transfers in Sharing and wait for background work to finish.")
         } else if c.shutting_down {
             Some("The application is shutting down.")
         } else {

@@ -62,7 +62,7 @@ test("an acknowledged value is pinned per control until the matching revision", 
   assert.equal(draft.effective().port, 24991);
 });
 
-test("normalization preserves exact folder paths and ignores disabled experimental controls", () => {
+test("normalization preserves exact folder paths and ignores disabled integrations", () => {
   const { draft, edit } = editor(field => field !== "exp_ble");
   edit("port", "024832");
   edit("name", "Office ");
@@ -88,4 +88,53 @@ test("reverting a second control during Save clears its original value", () => {
   draft.observe({ ...confirmed, port: 26000 }, 7);
   edit("port", "26001");
   assert.deepEqual(draft.prepare().patch.port, {before: 26000, after: 26001});
+});
+
+test("state confirmation compares the complete shortcut, not just the edited checkbox", () => {
+  const { draft, edit } = editor();
+  edit("chord_shift", true);
+  const request = draft.prepare();
+  assert.equal(request.confirmed(), null);
+  draft.observe({ ...settings, chord: { ...settings.chord, shift: true, key: "KeyB" } }, 6, true);
+  assert.equal(request.confirmed(), null);
+  const saved = { ...settings, chord: { shift: true, key: "Escape", alt: false, meta: false, ctrl: true } };
+  draft.observe(saved, 7, true);
+  assert.deepEqual(request.confirmed(), { settings: saved, settings_rev: 7 });
+  request.accept(request.confirmed());
+  assert.equal(draft.hasChanges(), false);
+});
+
+test("state confirmation needs explicit flags and the exact selected folder", () => {
+  const { draft, edit } = editor();
+  draft.observe({ ...settings, experimental: { ble: true } }, 6);
+  edit("exp_ble", false);
+  edit("receive_dir", "/home/incoming ");
+  const request = draft.prepare();
+  const saved = { ...settings, receive_dir: "/home/incoming " };
+  draft.observe({ ...saved, experimental: {} }, 7, true);
+  assert.equal(request.confirmed(), null);
+  draft.observe(settings, 8, true);
+  assert.equal(request.confirmed(), null);
+  draft.observe(saved, 9, true);
+  assert.equal(request.confirmed().settings_rev, 9);
+});
+
+test("state confirmation does not infer a write from an unknown or superseded revision", () => {
+  const typed = { name: "Den" };
+  const draft = createSettingsDraft(f => typed[f]);
+  draft.observe(settings);
+  draft.edit("name");
+  const unknown = draft.prepare();
+  draft.observe({ ...settings, name: "Den" }, 5, true);
+  assert.equal(unknown.confirmed(), null);
+
+  const { draft: other, edit } = editor();
+  edit("name", "Suite");
+  other.prepare().accept({ settings_rev: 8 });
+  edit("name", "Den");
+  const pending = other.prepare();
+  other.observe({ ...settings, name: "Den" }, 7, true);
+  assert.equal(pending.confirmed(), null);
+  other.observe({ ...settings, name: "Den" }, 9, true);
+  assert.equal(pending.confirmed().settings_rev, 9);
 });

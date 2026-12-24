@@ -5,6 +5,9 @@ use super::*;
 #[serde(default, deny_unknown_fields)]
 pub struct FileOptions {
     pub edge_send: bool,
+    /// Explicitly opt in to starting a transfer before release on Windows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_contact: bool,
     pub cross_screen: bool,
     pub allow_drop: bool,
     pub accept_direct: bool,
@@ -15,6 +18,7 @@ impl FileOptions {
     // not revive an earlier opt-in when a direction is later enabled again.
     pub(crate) fn for_permissions(mut self, perms: Perms) -> Self {
         self.edge_send &= perms.files_send;
+        self.on_contact &= self.edge_send;
         self.cross_screen &= perms.files_send;
         self.allow_drop &= perms.files_receive;
         self.accept_direct &= perms.files_receive;
@@ -37,6 +41,7 @@ pub struct FileEdge {
     pub peer: DeviceId,
     pub name: String,
     pub receive_label: String,
+    pub on_contact: bool,
     pub cross_screen: bool,
     pub target_monitor: String,
     pub target_size: (u32, u32),
@@ -147,6 +152,7 @@ impl AppState {
                     SideName::Top | SideName::Bottom => i64::from(device.x) + i64::from(placed.x),
                 };
                 Some(FileEdge {
+                    on_contact: p.options.files.on_contact,
                     cross_screen,
                     target_size: (target.w, target.h),
                     target_offset: route.start - offset,

@@ -30,6 +30,10 @@ class PushPolicy < Minitest::Test
       end
     end
     steps = build.fetch("steps")
+    ui_check = steps.find_index { |s| s["run"].to_s.include?("verify_ui_assets.py") }
+    assert_operator ui_check, :>, steps.find_index { |s| s["name"] == "Build test packages" }
+    assert_operator ui_check, :<, steps.find_index { |s| s["name"] == "Upload test packages to Actions" }
+    assert_includes steps[ui_check]["run"], "--universal"
     %w[Configure\ packages Build\ test\ packages].each do |name|
       refute steps.find { |step| step.fetch("name", "") == name }.fetch("if", false)
     end
@@ -44,6 +48,9 @@ class PushPolicy < Minitest::Test
         out, status = Open3.capture2e(credentials.merge("VERSION" => "1.2.3"), "bash", "-ec", config, chdir: dir)
         assert status.success?, out
         result = JSON.parse(File.read(File.join(dir, "desktop/tauri.release.json")))
+        assert_equal "Tetituts-QA", result.fetch("productName")
+        assert_equal "tetituts-qa", result.fetch("mainBinaryName")
+        assert_equal "local.tetituts.desktop.qa", result.fetch("identifier")
         assert_equal false, result.dig("bundle","createUpdaterArtifacts")
         refute result.key?("plugins")
       end
@@ -65,6 +72,10 @@ class PushPolicy < Minitest::Test
     assert_equal %w[authorize reserve], jobs.fetch("compile").fetch("needs")
     refute_includes jobs.fetch("compile").to_json, "secrets."
     assert_includes jobs.fetch("compile").to_json, "--no-bundle"
+    compile = jobs.fetch("compile").fetch("steps").map { |step| step["run"] }.compact.join("\n")
+    assert_operator compile.index("verify_ui_assets.py"), :>, compile.index("--no-bundle")
+    assert_operator compile.index("verify_ui_assets.py"), :<, compile.index("cp \"target/$TRIPLE")
+    assert_includes compile, "--universal"
     refute_includes jobs.fetch("sign").to_json, "tauri.js build"
     assert_includes jobs.fetch("sign").to_json, "tauri.js bundle"
     assert_equal "inputs.mode == 'promote'", jobs.fetch("verify").fetch("if")

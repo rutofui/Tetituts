@@ -10,9 +10,9 @@
 //! `try_read` hanya mengembalikan byte yang sudah siap; selain itu
 //! `WouldBlock`. Jam: `DuplexOpts::clock = Some(ManualClock)` membuat waktu
 //! sepenuhnya deterministik (waker dipanggil dari `ManualClock::advance`);
-//! tanpa jam, waktu dinding dipakai dan satu thread pewaktu pendek (keluar
-//! bila tak ada potongan tertunda atau pasangan dijatuhkan) membangunkan
-//! pembaca.
+//! tanpa jam, satu pewaktu per pasangan melayani kedua arah. Pewaktu
+//! menunggu tanpa polling saat antrean kosong dan keluar saat kedua
+//! ujung ditutup atau pasangan dijatuhkan.
 //!
 //! Waker dipanggil (di luar kunci internal) saat data tiba, saat ruang
 //! tersedia setelah `WouldBlock` tulis, dan saat status berubah (putus/tutup).
@@ -22,7 +22,7 @@ use super::lock;
 use crate::ports::DuplexIo;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -118,7 +118,8 @@ struct State {
     total: usize,
     cut_after: Option<(usize, CutKind)>,
     cut: Option<CutKind>,
-    timer_running: bool,
+    timer: Option<mpsc::SyncSender<()>>,
+    timer_at: Option<Instant>,
 }
 
 struct Core {
@@ -161,7 +162,8 @@ pub fn duplex_pair_with_handle(opts: DuplexOpts) -> (MemDuplex, MemDuplex, Duple
         total: 0,
         cut_after: opts.cut_after_bytes,
         cut: None,
-        timer_running: false,
+        timer: None,
+        timer_at: None,
     };
     let core = Arc::new(Core {
         state: Mutex::new(state),
@@ -213,41 +215,52 @@ fn wake_ready(core: &Core) -> Option<Instant> {
                 }
             }
         }
-        // The OS may start the timer after even the last chunk became ready.
-        // Collect due readers and decide whether to retire under one lock, so
-        // a writer either joins this pass or starts a replacement timer.
-        let next = if st.timer_running {
-            let target = st
-                .pipes
-                .iter()
-                .flat_map(|p| p.chunks.iter())
-                .map(|c| c.ready_at)
-                .filter(|t| *t > now)
-                .min();
-            st.timer_running = target.is_some();
-            target
-        } else {
-            None
-        };
+        // Per-pipe deadlines are sorted. Inspect the next outstanding
+        // deadline under the same lock as the due readers so no wake is lost.
+        let next = st
+            .pipes
+            .iter()
+            .filter(|p| !p.reader_closed)
+            .filter_map(|p| {
+                let i = p.chunks.partition_point(|c| c.ready_at <= now);
+                p.chunks.get(i).map(|c| c.ready_at)
+            })
+            .min();
+        st.timer_at = next;
         (v, next)
     };
     call(wakers);
     next
 }
 
-fn spawn_timer(core: &Arc<Core>, st: &mut State) {
-    if core.opts.clock.is_some() || st.timer_running {
+fn schedule_timer(core: &Arc<Core>, st: &mut State, ready: Instant) {
+    if core.opts.clock.is_some() || st.timer_at.is_some_and(|t| t <= ready) {
         return;
     }
-    st.timer_running = true;
+    st.timer_at = Some(ready);
+    if let Some(timer) = &st.timer {
+        // A shorter message in the reverse direction can become due first.
+        // One outstanding notification always recomputes both deadlines.
+        let _ = timer.try_send(());
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    st.timer = Some(tx);
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || loop {
         let Some(core) = weak.upgrade() else { return };
-        let Some(target) = wake_ready(&core) else {
-            return;
-        };
+        let target = wake_ready(&core);
         drop(core);
-        std::thread::sleep(target.saturating_duration_since(Instant::now()));
+        match target {
+            Some(t) => {
+                let wait = t.saturating_duration_since(Instant::now());
+                if rx.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                    return;
+                }
+            }
+            None if rx.recv().is_err() => return,
+            None => {}
+        }
     });
 }
 
@@ -285,6 +298,9 @@ impl MemDuplex {
             let mut st = lock(&self.core.state);
             st.pipes[self.side].writer_closed = true;
             st.pipes[1 - self.side].reader_closed = true;
+            if st.pipes.iter().all(|p| p.reader_closed) {
+                st.timer.take();
+            }
             both(&st)
         };
         call(wakers);
@@ -422,7 +438,7 @@ impl DuplexIo for MemDuplex {
             pipe.buffered += n;
             st.total += n;
             if ready > now {
-                spawn_timer(&core, &mut st);
+                schedule_timer(&core, &mut st, ready);
             } else if let Some(w) = &st.wakers[1 - side] {
                 wakers.push(w.clone());
             }
@@ -458,6 +474,13 @@ impl DuplexHandle {
 
     pub fn is_cut(&self) -> bool {
         lock(&self.core.state).cut.is_some()
+    }
+
+    /// A quiet link alone does not prove the writer has run.
+    #[cfg(test)]
+    pub(super) fn writer_blocked(&self) -> bool {
+        let st = lock(&self.core.state);
+        st.cut.is_none() && st.pipes.iter().any(|pipe| pipe.writer_blocked)
     }
 
     /// Total byte yang diterima penulisan (kedua arah).
@@ -516,17 +539,21 @@ mod tests {
 
     #[test]
     fn full_buffer_blocks_then_wakes_writer() {
-        let (mut a, mut b) = duplex_pair(DuplexOpts {
+        let (mut a, mut b, handle) = duplex_pair_with_handle(DuplexOpts {
             capacity: 4,
             ..Default::default()
         });
         let wa = counter(&mut a);
+        assert!(!handle.writer_blocked());
         assert_eq!(a.try_write(b"abcdef").unwrap(), 4);
+        assert!(!handle.writer_blocked());
         assert_eq!(kind(a.try_write(b"ef")), io::ErrorKind::WouldBlock);
+        assert!(handle.writer_blocked());
         assert_eq!(wa.load(Ordering::SeqCst), 0);
         let mut buf = [0u8; 2];
         assert_eq!(b.try_read(&mut buf).unwrap(), 2);
         assert_eq!(wa.load(Ordering::SeqCst), 1);
+        assert!(!handle.writer_blocked());
         assert_eq!(a.try_write(b"ef").unwrap(), 2);
     }
 
@@ -589,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn late_first_timer_tick_wakes_the_reader_before_retiring() {
+    fn late_first_timer_tick_wakes_the_reader_after_the_last_deadline() {
         let clock = ManualClock::new();
         let (mut a, mut b) = duplex_pair(DuplexOpts {
             rate_bytes_per_sec: Some(1),
@@ -597,15 +624,15 @@ mod tests {
             ..Default::default()
         });
         let wb = counter(&mut b);
-        // Simulate the period between spawning a timer and its first poll.
-        lock(&a.core.state).timer_running = true;
+        // Simulate the gap between scheduling a wake and its first poll.
+        lock(&a.core.state).timer_at = Some(clock.now() + Duration::from_secs(1));
         a.try_write(b"x").unwrap();
         let mut buf = [0];
         assert_eq!(kind(b.try_read(&mut buf)), io::ErrorKind::WouldBlock);
         assert_eq!(wb.load(Ordering::SeqCst), 0);
         clock.advance(Duration::from_secs(2));
         assert_eq!(wb.load(Ordering::SeqCst), 1);
-        assert!(!lock(&a.core.state).timer_running);
+        assert!(lock(&a.core.state).timer_at.is_none());
         assert_eq!(b.try_read(&mut buf).unwrap(), 1);
         assert_eq!(buf, [b'x']);
     }
@@ -636,6 +663,48 @@ mod tests {
             }
         }
         assert_eq!(&buf[..got], b"ping");
+    }
+
+    #[test]
+    fn earlier_timer_deadline_wakes_the_worker_and_later_writes_coalesce() {
+        let (a, b) = duplex_pair(DuplexOpts::default());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        {
+            let mut st = lock(&a.core.state);
+            st.timer = Some(tx);
+            st.timer_at = Some(now + Duration::from_secs(3));
+            schedule_timer(&a.core, &mut st, now + Duration::from_secs(1));
+            assert_eq!(rx.try_recv(), Ok(()));
+            schedule_timer(&b.core, &mut st, now + Duration::from_secs(2));
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert_eq!(st.timer_at, Some(now + Duration::from_secs(1)));
+        }
+        let handle = a.handle();
+        drop((a, b));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(handle.bytes_written(), 0);
+    }
+
+    #[test]
+    fn timed_writes_reuse_the_same_worker_across_idle_gaps() {
+        let (mut a, mut b) = duplex_pair(DuplexOpts {
+            rate_bytes_per_sec: Some(100),
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.set_waker(Arc::new(move || {
+            let _ = tx.send(std::thread::current().id());
+        }));
+        let mut first = None;
+        for byte in *b"test" {
+            a.try_write(&[byte]).unwrap();
+            let id = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(id, *first.get_or_insert(id));
+            let mut buf = [0];
+            assert_eq!(b.try_read(&mut buf).unwrap(), 1);
+            assert_eq!(buf, [byte]);
+        }
     }
 
     #[test]

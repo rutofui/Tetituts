@@ -48,8 +48,12 @@ define_class!(
     // SAFETY: matches the required NSDraggingSource selector.
     unsafe impl NSDraggingSource for CopySource {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
-        fn operation(&self, _: &NSDraggingSession, _: NSDraggingContext) -> NSDragOperation {
-            NSDragOperation::Copy
+        fn operation(&self, _: &NSDraggingSession, context: NSDraggingContext) -> NSDragOperation {
+            if context == NSDraggingContext::OutsideApplication {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
         }
     }
 );

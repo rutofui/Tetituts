@@ -4,11 +4,11 @@
 The goal is to copy files directly from Explorer to Finder or back in one gesture, leaving the originals on the sending computer.
 
 <a id="versi-uji-windows-dan-macos"></a>
-## Windows and macOS test builds
+## Drag between Explorer and Finder
 
-1. Run the same test build on both computers and connect them directly. On the sender, open **Workspace → Arrange displays**, place the destination display against the correct side and choose **Apply**.
+1. Run the same version of Tetituts on both computers and connect them directly. On the sender, open **Workspace → Arrange displays**, place the destination display against the correct side and choose **Apply**.
 2. On each computer, open **Workspace → Devices → Permissions and settings** for its partner. Allow sending on A and receiving on B. This gesture does not require Tetituts remote control permission.
-3. In **Quick file transfers**, enable **Drag files across screens to …** on A and **Let … drop files into open folders** on B. For both directions, enable both options and both file permissions on each computer. On Windows this mode disables immediate edge sending in the same direction.
+3. In **Quick file transfers**, enable **Drag files across screens to …** on A and **Let … drop files into open folders** on B. For both directions, enable both options and both file permissions on each computer. On Windows this mode disables sending to the incoming folder at that edge.
 4. On the Mac, check **Settings → System permissions**. **Accessibility** identifies Finder folders and **Input Monitoring** tracks drags from Finder. When Accessibility omits the location, **Automation → Tetituts → Finder** allows lookup by the Finder window ID at the drop point. An ambiguous ID or a changed location cancels the transfer. Reopen the app if macOS asks.
 5. Open a local folder on B. Using a local mouse or the shared pointer, hold the primary button and drag a file from A across the boundary. Keep moving the same mouse even when the original cursor stops at A’s edge. Follow the **+ Copy** pointer on B and release over empty space in the destination folder. Press **Esc** before release to cancel.
 6. On B, check the folder name and select **Accept**. Optional automatic acceptance also covers direct manual offers from that computer. Check the global acceptance setting. Track progress and resolve name conflicts in **Sharing**.
@@ -20,7 +20,7 @@ If disconnected during copying, leave both apps open and reconnect within the wa
 <a id="cara-kerja-dan-cakupan-pengujian"></a>
 ### Implementation and test coverage
 
-The [Windows adapter](../platform/windows/src/edge_drop.rs) captures the Explorer selection and follows the mouse. The [desktop bridge](../desktop/src/edge_send/across.rs) forwards relative positions to the adjacent monitor. The [destination adapter](../platform/windows/src/folder_drop.rs) checks the Shell window and object under the drop point. The [Mac adapter](../platform/macos/src/edge_drop/native.rs) accepts file drags from Finder. The [Finder lookup](../platform/macos/src/folder_drop/finder.rs) uses Accessibility to identify the folder at the drop point. Its path stays on B. The [engine](../src/engine/folder_drag.rs) checks permissions, session, deadline and gesture ID. A direct `Purpose::Drag` offer needs one-time folder approval bound to that peer and session. This path uses `FOLDER_DRAG`, separate from the native dragging experiment below.
+The [Windows adapter](../platform/windows/src/edge_drop.rs) captures the Explorer selection and follows the mouse. The [desktop bridge](../desktop/src/edge_send/across.rs) forwards relative positions to the adjacent monitor. The [destination adapter](../platform/windows/src/folder_drop.rs) checks the Shell window and object under the drop point. The [Mac adapter](../platform/macos/src/edge_drop/native.rs) accepts file drags from Finder. The [Finder lookup](../platform/macos/src/folder_drop/finder.rs) uses Accessibility to identify the folder at the drop point. Its path stays on B. The [engine](../src/engine/folder_drag.rs) checks permissions, session, deadline and gesture ID. A direct `Purpose::Drag` offer needs one-time folder approval bound to that peer and session. This path uses `FOLDER_DRAG`, separate from the [native drag contract](gerbang/GF-DRAG.md).
 
 Automated tests cover simulated OLE, Retina coordinates, cancellation and two engines identifying as Windows and macOS in both directions. In a physical Windows 11 → macOS check over Tailscale, the Mac trackpad moved the shared pointer from Explorer into a visible Finder folder. The file arrived with a matching SHA-256. Covering Finder with another app canceled the transfer. The reverse direction, multiple tabs and display scaling variations still need physical testing. The 100× target remains unmeasured.
 
@@ -31,14 +31,14 @@ This mode sends directly to B’s incoming folder. The setting applies to every 
 
 1. On A, open **Workspace → Arrange displays**, place B against the correct side and choose **Apply**.
 2. In **Workspace → Devices**, open **Permissions and settings** for B. Allow A to send files. On B, allow receipt from A. Connect the PCs directly.
-3. On A, enable **Quick file transfers → Send files at the screen edge to …**. Check the indicated edge and destination. The experimental drag setting is independent.
-4. In Explorer, drag a local file to the thin line on the edge toward B. Touching the line starts the request. Release there. Use **Sharing** to check progress or cancel.
+3. On A, enable **Quick file transfers → Send files at the screen edge to …**. Check the indicated edge and destination. **Drag files between devices** controls drops inside Tetituts separately.
+4. In Explorer, drag a local file to the thin line on the edge toward B. Release there to send a copy. To cancel before sending, move off the strip or press **Esc**. If **Send immediately on contact, before release** is enabled for B, touching the strip starts the request. Older setups retain that preference. Check **Sharing** for progress or cancellation.
 5. On B, choose **Accept**. If you own both PCs, **Automatically accept direct file transfers from …** for A also covers manual direct transfers from A. The global Settings option still applies if enabled.
 
 <a id="hasil-pengujian-lokal"></a>
 ### Local results
 
-- Windows COM tests used real Shell data objects and simulated a held button. Entering the drop zone produced one request. Releasing afterward produced no second request. Move-only operations were rejected.
+- Windows COM tests used real Shell data objects and simulated a held button. With immediate sending turned on, entering the drop zone produced one request. Releasing afterward produced no second request. Move-only operations were rejected.
 - Two engines on one PC transferred a Unicode folder, an empty subfolder and another file together with one-way file permissions only. Contents arrived intact. Other scenarios covered refusal, layout changes, permission revocation and relayed offers.
 - A separate ordinary transfer test verified the hash of a 1 GiB file. It did not measure the edge gesture.
 - Physical Explorer interaction on two PCs, response time and the proposed 100× speedup remain unmeasured.
@@ -59,7 +59,7 @@ Use the existing layout in **Workspace → Arrange displays**. Select the A → 
 | Proposed mode | On reaching the edge | When files are saved |
 |---|---|---|
 | **Drag across screens** | The file icon follows the held mouse onto B. | After release over a receptive folder and successful verification. |
-| **Send at the edge** | Start one send immediately on contact with the active segment. Show “Sending 3 files to Laptop · Downloads” and **Cancel**. | In B’s incoming folder after approval and verification. |
+| **Send at the edge** | Release on the selected segment to send. Immediate sending on contact requires a separate opt-in. Show “Sending 3 files to Laptop · Downloads” and **Cancel**. | In B’s incoming folder after approval and verification. |
 | **Off** | Ordinary mouse behavior continues. | Manual transfers remain available. |
 
 For two personally owned PCs, B could authorize **Automatically accept from A into this folder** once. Otherwise A immediately proposes the transfer and B can accept or decline. Preserve existing preferences, explain the scope of any global grant and never enable it automatically. Apply revocations immediately.
@@ -71,9 +71,9 @@ Show the destination name before triggering when possible. Offer a 300 ms dwell 
 
 The original report described files appearing but targeting or sending failing. The cause on the two affected PCs was unconfirmed. Distinguish three stages.
 
-1. **Target selection.** In simulated Home, files appeared without a selected PC if experimental targeting was off or the drop missed. In Sharing, selecting A before adding files and then missing B could leave “Send files to A” visible. The simulation sent no files. See [dropAt, stage and sendFiles](../desktop/ui/panels/transfer.js).
+1. **Target selection.** In simulated Home, files appeared without a selected PC if device targeting was off or the drop missed. In Sharing, selecting A before adding files and then missing B could leave “Send files to A” visible. The simulation sent no files. See [selection and sending](../desktop/ui/panels/transfer/send.js).
 2. **Delivery.** File permissions, connection, local selection, route, relay session and folder can change. [Recipient checks](../desktop/ui/lib/sharing.js), [local access](../desktop/src/app_rt.rs) and [route checks](../src/engine/hooks.rs) run at different stages. An offer ID alone does not establish that a file was saved.
-3. **Screen crossing.** The [Windows implementation](../platform/windows/src/drag.rs) starts a local drag from saved files. The [router](../src/router.rs) guards transitions with a held button. The [transfer engine](../src/engine/sharing/xfer.rs) originally rejected `Purpose::Drag`. The experimental switch alone could not provide a single cross-PC gesture.
+3. **Screen crossing.** The [Windows implementation](../platform/windows/src/drag.rs) starts a local drag from saved files. The [router](../src/router.rs) guards transitions with a held button. The [transfer engine](../src/engine/sharing/xfer.rs) originally rejected `Purpose::Drag`. The switch for in-app dragging alone could not provide a single cross-PC gesture.
 
 <a id="urutan-pekerjaan"></a>
 ## Work sequence

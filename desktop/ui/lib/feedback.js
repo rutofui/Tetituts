@@ -1,13 +1,16 @@
-import { element } from "./dom.js";
+import { element, liveStatus } from "./dom.js";
 
 // Keep brief confirmations separate from actionable notices and their lifetime.
 export function mountFeedback(doc) {
   const win = doc.defaultView;
-  const toastBox = element(doc, "div", { class: "shell-toast", role: "status", "aria-atomic": "true", "data-toast": "" });
+  const toastBox = element(doc, "div", { class: "shell-toast", ...liveStatus, "data-toast": "" });
   const tipId = "shell-tooltip";
   const tip = element(doc, "div", { class: "shell-tooltip", role: "tooltip", id: tipId });
   tip.hidden = true;
-  doc.querySelector("body").append(toastBox, tip);
+  // Keep feedback in the main landmark and outside individual panels, which
+  // can be hidden or replaced while a message is still visible.
+  const surface = doc.querySelector("main") ?? doc.querySelector("body");
+  surface.append(toastBox, tip);
   let toastTimer, showTimer, leaveTimer, owner;
   const cleanup = [];
   function on(target, type, fn, capture = false) {
@@ -39,9 +42,11 @@ export function mountFeedback(doc) {
 
   // One tooltip, shared by controls that are rebuilt as device state changes.
   // Descriptions supplied by the panel (permissions, warnings, etc.) stay intact.
+  function available() {
+    return owner && doc.contains(owner) && !owner.closest("[hidden]") && !owner.closest("[inert]");
+  }
   const observer = win?.MutationObserver && new win.MutationObserver(() => {
-    if (owner && (!doc.contains(owner) || owner.closest("[hidden]") ||
-        owner.getAttribute("data-tooltip") !== tip.textContent)) hide();
+    if (!available() || owner.getAttribute("data-tooltip") !== tip.textContent) hide();
   });
   function hide() {
     clearTimeout(showTimer);
@@ -58,10 +63,13 @@ export function mountFeedback(doc) {
   }
   function reveal() {
     const text = owner?.getAttribute("data-tooltip");
-    if (!text || !doc.contains(owner) || !owner.getClientRects?.().length) return hide();
+    if (!text || !available() || !owner.getClientRects?.().length) return hide();
+    const rect = owner.getBoundingClientRect();
+    const bounds = surface.contains(owner) ? surface.getBoundingClientRect?.() : null;
+    if (rect.bottom <= (bounds?.top ?? 0) || rect.top >= (bounds?.bottom ?? win.innerHeight) ||
+        rect.right <= (bounds?.left ?? 0) || rect.left >= (bounds?.right ?? win.innerWidth)) return hide();
     tip.textContent = text;
     tip.hidden = false;
-    const rect = owner.getBoundingClientRect();
     const { offsetWidth: w, offsetHeight: h } = tip;
     const above = rect.top - h - 7;
     const below = rect.bottom + 7;
@@ -72,7 +80,7 @@ export function mountFeedback(doc) {
     if (text !== owner.getAttribute("aria-label")) {
       owner.setAttribute("aria-describedby", [owner.getAttribute("aria-describedby"), tipId].filter(Boolean).join(" "));
     }
-    observer?.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["hidden", "data-tooltip"] });
+    observer?.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["hidden", "inert", "data-tooltip"] });
   }
   function enter(e) {
     if (e.pointerType === "touch" || e.buttons) return;
@@ -100,7 +108,13 @@ export function mountFeedback(doc) {
   on(doc, "focusout", leave);
   on(doc, "keydown", e => { if (e.key === "Escape") hide(); }, true);
   on(doc, "pointerdown", hide, true);
-  on(doc, "scroll", e => { if (e.target !== tip) hide(); }, true);
+  on(doc, "scroll", e => {
+    if (e.target === tip) return;
+    // Tabbing can scroll the newly focused control into view just after
+    // focusin. Let the pending keyboard hint measure its final position.
+    if (tip.hidden && owner?.contains(doc.activeElement) && owner.matches?.(":focus-visible")) return;
+    hide();
+  }, true);
   on(win, "resize", () => { hide(); avoidFocus(); });
   on(win, "blur", hide);
   return {

@@ -139,7 +139,7 @@ fn offline(state: &AppState, id: &DeviceId) -> bool {
 
 pub fn status_text(state: &AppState) -> String {
     if state.session_blocked {
-        return "Remote input paused until the desktop is unlocked".into();
+        return "Remote input and clipboard sharing paused until the desktop is active and unlocked".into();
     }
     if !state.shared_controllers.is_empty() {
         let mut names = state
@@ -240,6 +240,23 @@ impl Recovery {
     }
 }
 
+// The webview may have no snapshot after a listener or initial read failure.
+// Use the same native state as the tray. Acknowledging a request does not
+// confirm the next engine state, and the renderer cannot select a destination.
+#[tauri::command(async)]
+pub fn recover_control(
+    rt: tauri::State<'_, Rt>,
+) -> Result<bool, tetituts::engine::api::EngineError> {
+    let Some(action) = rt
+        .read_state(recovery)
+        .ok_or_else(crate::ipc::state_unavailable)?
+    else {
+        return Ok(false);
+    };
+    rt.done(action.command())?;
+    Ok(true)
+}
+
 fn recovery(state: &AppState) -> Option<Recovery> {
     if state.controlled_by.is_some() || !state.shared_controllers.is_empty() {
         return Some(Recovery::TakeBack);
@@ -310,6 +327,15 @@ pub fn chord_accelerator(chord: &Chord) -> Option<String> {
 /// pengendali ikut diinjeksikan ke tujuan dan memicu Ambil alih di sana.
 pub fn desired_shortcut(state: &AppState) -> Option<String> {
     if state.controlled_by.is_none() && state.shared_controllers.is_empty() {
+        return None;
+    }
+    // The Linux global shortcut plugin uses an X11 grab. On a native
+    // Wayland seat it can report success even without an X server. The
+    // focused workspace handles the receiver chord on that seat.
+    if state
+        .backends
+        .is_some_and(|b| b.desktop.session == tetituts::engine::api::DesktopSession::Wayland)
+    {
         return None;
     }
     chord_accelerator(&state.settings.chord)
@@ -387,7 +413,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     let _indicator = load_indicator()?;
     let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
-    let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
+    let title = crate::app_title(&app.config().identifier);
+    let show = MenuItem::with_id(app, ID_SHOW, format!("Open {title}"), true, None::<&str>)?;
     let recover = MenuItem::with_id(app, ID_RECOVER, LOCAL_LABEL, false, None::<&str>)?;
     let pair = MenuItem::with_id(app, ID_PAIR, ALLOW_PAIRING, true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
@@ -419,7 +446,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     // `icon_templated` = `icon` di Windows/Linux; di macOS gambar dipakai sebagai template.
     let builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Tetituts")
+        .tooltip(title)
         .icon_templated(tray_image(TrayGlyph::Idle))
         .menu(&menu)
         .show_menu_on_left_click(!cfg!(target_os = "windows"))
@@ -458,7 +485,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     if let Some(sync) = app.try_state::<AppSyncState>() {
-        apply_autostart(app, &sync, state);
+        let _ = apply_autostart(app, &sync, state, false);
         apply_shortcut(app, &sync, state);
     }
     let Some(ctl) = app.try_state::<TrayCtl<R>>() else {
@@ -505,7 +532,8 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
         log("pause", ctl.pause.set_checked(v.pause_checked));
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(format!("Tetituts: {}", v.status)));
+        let title = crate::app_title(&app.config().identifier);
+        let _ = tray.set_tooltip(Some(format!("{title}: {}", v.status)));
         let glyph_changed = app.try_state::<TrayCtl<R>>().is_none_or(|ctl| {
             let mut lg = ctl.last_glyph.lock().unwrap_or_else(|e| e.into_inner());
             if *lg == Some(v.glyph) {
@@ -529,6 +557,7 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
 struct LoginSync {
     applied: Option<bool>,
     retry: Option<(bool, std::time::Instant)>,
+    failure: Option<std::io::ErrorKind>,
     ui_ready: bool,
     reported: bool,
 }
@@ -570,6 +599,9 @@ impl LoginSync {
                 Ok(())
             }
             Err(e) => {
+                // The OS may have applied part of the change. Recheck even
+                // when the user reverts to the last successful preference.
+                self.applied = None;
                 self.retry = Some((want, now + std::time::Duration::from_secs(30)));
                 Err(e)
             }
@@ -583,52 +615,82 @@ impl AppSyncState {
         let mut login = self.autostart.lock().unwrap_or_else(|e| e.into_inner());
         login.ui_ready = true;
         if login.take_failure() {
+            let message = login_message(login.failure);
             drop(login);
-            login_notice(rt);
+            rt.notice("autostart_failed", message);
         }
     }
 }
 
-fn login_notice(rt: &Rt) {
-    rt.notice("autostart_failed", "Could not apply launch at sign-in. Check your system’s startup permissions and retry in Settings.");
+fn login_message(kind: Option<std::io::ErrorKind>) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        Some(ErrorKind::AlreadyExists) => "A custom startup entry uses the same name. Review it in your system’s startup settings, then try again.",
+        Some(ErrorKind::InvalidInput) => "This app location cannot be used at sign-in. Move Tetituts to a shorter path without special characters and reopen it.",
+        _ => "Could not update launch at sign-in. Check your system’s startup permissions, then try again.",
+    }
 }
 
-fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, state: &AppState) {
-    let Some(mgr) = app.try_state::<tauri_plugin_autostart::AutoLaunchManager>() else {
-        return;
+pub(crate) fn retry_autostart<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+) -> Result<(), tetituts::engine::api::EngineError> {
+    let sync = app
+        .try_state::<AppSyncState>()
+        .ok_or_else(crate::ipc::state_unavailable)?;
+    if state.backends.is_none_or(|v| v.named_profile)
+        || app.try_state::<crate::login::LoginItem>().is_none()
+    {
+        return Err(crate::ipc::unavailable(
+            "Manage launch at sign-in from the default profile.",
+        ));
+    }
+    apply_autostart(app, &sync, state, true)
+        .map_err(|err| crate::ipc::unavailable(login_message(Some(err.kind()))))
+}
+
+fn apply_autostart<R: Runtime>(
+    app: &AppHandle<R>,
+    sync: &AppSyncState,
+    state: &AppState,
+    retry: bool,
+) -> std::io::Result<()> {
+    let Some(mgr) = app.try_state::<crate::login::LoginItem>() else {
+        return Ok(());
     };
-    let result = sync
-        .autostart
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .reconcile(
-            state.backends.is_some_and(|view| view.named_profile),
-            state.settings.autostart,
-            std::time::Instant::now(),
-            |want| {
-                if mgr.is_enabled().is_ok_and(|now| now == want) {
-                    return Ok(());
-                }
-                if want {
-                    mgr.enable()
-                } else {
-                    mgr.disable()
-                }
-            },
-        );
-    if let Err(e) = result {
-        eprintln!("Tetituts: could not change startup settings: {e}");
-        if let Some(rt) = app.try_state::<Rt>() {
-            if sync
-                .autostart
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take_failure()
-            {
-                login_notice(&rt);
-            }
+    let mut login = sync.autostart.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let want = state.settings.autostart;
+    if retry {
+        // A newer settings snapshot or an automatic retry may have won.
+        match login.retry {
+            Some((pending, _)) if pending == want => login.retry = Some((want, now)),
+            Some(_) => return Err(std::io::Error::other("Startup preference changed")),
+            None => return Ok(()),
         }
     }
+    let reported = login.reported;
+    let result = login.reconcile(
+        state.backends.is_none_or(|v| v.named_profile),
+        want,
+        now,
+        |want| mgr.apply(app, want),
+    );
+    if let Err(e) = &result {
+        login.failure = Some(e.kind());
+        eprintln!("Tetituts: could not change startup settings: {e}");
+    }
+    let failure = login.take_failure().then(|| login_message(login.failure));
+    let recovered = reported && login.retry.is_none();
+    drop(login);
+    if let Some(rt) = app.try_state::<Rt>() {
+        if let Some(message) = failure {
+            rt.notice("autostart_failed", message);
+        } else if recovered {
+            rt.notice("autostart_restored", "Launch at sign-in updated.");
+        }
+    }
+    result
 }
 
 #[derive(Default)]
@@ -698,7 +760,7 @@ fn shortcut_failed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     if reg.attempts == 1 && reg.desired.is_some() {
         drop(reg);
         if let Some(rt) = app.try_state::<Rt>() {
-            rt.notice("shortcut_failed", "The return shortcut is unavailable. Choose Take back control in the Tetituts tray menu.");
+            rt.notice("shortcut_failed", "The return shortcut is unavailable. Open Tetituts and choose Take back control at the top of the window.");
         }
     }
 }
@@ -1378,6 +1440,65 @@ mod tests {
         );
         s.settings.chord.key = "Nope".into();
         assert_eq!(desired_shortcut(&s), None);
+    }
+
+    #[test]
+    fn wayland_receivers_do_not_advertise_an_x11_global_shortcut() {
+        use tetituts::engine::api::{BackendView, DesktopBackend, DesktopSession};
+
+        let mut s = fixture();
+        s.controlled_by = Some(ControlledBy {
+            peer: peer_id(&s, "Mac Mini"),
+            broadcast: true,
+        });
+        s.backends = Some(BackendView {
+            named_profile: false,
+            desktop: DesktopBackend {
+                session: DesktopSession::Wayland,
+                wayland: true,
+                ble: false,
+            },
+            radio: None,
+            caps: Default::default(),
+        });
+        assert_eq!(desired_shortcut(&s), None);
+        s.backends.as_mut().unwrap().desktop.session = DesktopSession::X11;
+        assert!(desired_shortcut(&s).is_some());
+    }
+
+    #[test]
+    fn recovery_uses_the_last_native_snapshot_when_the_workspace_is_unavailable() {
+        use crate::testkit::Harness;
+
+        let h = Harness::new();
+        assert!(recover_control(h.rt()).is_err());
+        let mut s = h.set_state();
+        s.controlled_by = None;
+        s.shared_controllers.clear();
+        s.pointer_on = None;
+        s.focus.mode = FocusMode::Local;
+        h.rt().publish_state(s.clone());
+        assert!(!recover_control(h.rt()).unwrap());
+        assert!(h.sent().is_empty());
+        for mode in [FocusMode::Remote, FocusMode::Broadcast] {
+            s.focus.mode = mode;
+            h.rt().publish_state(s.clone());
+            assert!(recover_control(h.rt()).unwrap());
+        }
+        s.controlled_by = Some(ControlledBy {
+            peer: [9; 32],
+            broadcast: false,
+        });
+        h.rt().publish_state(s);
+        assert!(recover_control(h.rt()).unwrap());
+        assert_eq!(
+            h.sent(),
+            vec![
+                EngineCommand::Focus(FocusTarget::Local),
+                EngineCommand::BroadcastStop,
+                EngineCommand::TakeOver,
+            ]
+        );
     }
 
     #[test]

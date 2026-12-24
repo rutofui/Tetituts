@@ -33,6 +33,12 @@ test("a saved shared pointer setting doesn't suppress local control on Linux", (
   const saved = { ...state, settings: { ...state.settings, shared_pointer: true } };
   assert.equal(sessionView(saved, "linux").kind, "local");
   assert.equal(showControl(saved, one, "linux"), true);
+  for (const session of ["wayland", "x11", "headless"]) {
+    const runtime = { ...saved, backends: { session } };
+    assert.equal(sessionView(runtime, "windows").kind, "local");
+    assert.equal(showControl(runtime, one, "windows"), true);
+  }
+  assert.equal(sessionView({ ...saved, backends: { session: "windows" } }, "linux").kind, "unknown");
   for (const os of ["macos", "windows"]) {
     assert.equal(sessionView(saved, os).kind, "unknown");
     assert.equal(showControl(saved, one, os), false);

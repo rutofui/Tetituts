@@ -56,9 +56,9 @@ impl SettingsPatch {
         apply(&mut s.diagnostics, self.diagnostics)?;
         apply(&mut s.autostart, self.autostart)?;
         apply(&mut s.shared_pointer, self.shared_pointer)?;
-        apply(&mut s.experimental.drag_native, self.exp_drag_native)?;
-        apply(&mut s.experimental.ble, self.exp_ble)?;
-        apply(&mut s.experimental.wayland, self.exp_wayland)?;
+        apply(&mut s.integrations.drag_native, self.exp_drag_native)?;
+        apply(&mut s.integrations.ble, self.exp_ble)?;
+        apply(&mut s.integrations.wayland, self.exp_wayland)?;
         Ok(s)
     }
 }

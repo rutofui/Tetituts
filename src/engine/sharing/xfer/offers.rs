@@ -22,6 +22,18 @@ impl XferPart {
     ) {
         let now = cx.now();
         let Some(incoming) = ReceivedOffer::from_message(peer, msg) else {
+            if let Message::TransferPreparing { offer, .. } = msg {
+                if !cx
+                    .negotiated_caps(peer)
+                    .contains(super::Caps::TRANSFER_PREPARATION)
+                    || !self.meta.get(offer).is_some_and(|m| {
+                        m.leg(peer)
+                            .is_some_and(|leg| Self::session_ok(cx, peer, m.gen[leg]))
+                    })
+                {
+                    return;
+                }
+            }
             if let Message::TransferAnswer {
                 offer,
                 accept: false,
@@ -32,6 +44,16 @@ impl XferPart {
                     self.ev("park_declined_dropped");
                 }
             }
+            let cancel;
+            let msg = if let Message::TransferCancel { offer, why } = msg {
+                cancel = Message::TransferCancel {
+                    offer: *offer,
+                    why: why.for_session(cx.negotiated_caps(peer)),
+                };
+                &cancel
+            } else {
+                msg
+            };
             let effects = self.mgr.on_message(now, peer, msg);
             self.run(cx, effects);
             return;
@@ -169,6 +191,7 @@ impl XferPart {
             }),
             entries: None,
             gen: [gen, 0],
+            pending_placement: None,
             at: now,
             saved_dir: None,
             drop_dir: None,

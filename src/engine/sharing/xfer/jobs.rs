@@ -4,7 +4,7 @@ use super::{Bridge, Kind, XferPart, VERIFIED_TIMEOUT};
 use crate::engine::api::{EngineEvent, HookCtx};
 use crate::proto::{DeviceId, OfferId, Purpose};
 use crate::transfer_manifest::{is_source_changed, SourceSet, ValidatedManifest};
-use crate::transfer_mgr::{DataFailure, ManifestOutcome, SetupError};
+use crate::transfer_mgr::{DataFailure, FileLimitError, ManifestOutcome, SetupError};
 use crate::transfer_storage::{PublishOutcome, Receiver};
 use crate::transport::Connection;
 use std::any::Any;
@@ -26,6 +26,13 @@ pub(super) enum Job {
         offer: OfferId,
         gen: u64,
         res: io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)>,
+    },
+    Preparing {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        prepared: u32,
     },
     ReceiverReady {
         offer: OfferId,
@@ -118,7 +125,7 @@ pub(super) fn classify_receive(e: &io::Error) -> DataFailure {
 
 impl XferPart {
     /// Sesi kendali `peer` masih hidup dengan generasi `gen`.
-    fn session_ok(cx: &HookCtx<'_>, peer: DeviceId, gen: u64) -> bool {
+    pub(super) fn session_ok(cx: &HookCtx<'_>, peer: DeviceId, gen: u64) -> bool {
         cx.binding(peer)
             .is_some_and(|b| b.is_alive() && b.generation() == gen)
     }
@@ -204,6 +211,16 @@ impl XferPart {
                         run.source = Some(Arc::new(source));
                         ManifestOutcome::Ready { manifest, hashes }
                     }
+                    Err(e)
+                        if e.get_ref()
+                            .is_some_and(|source| source.is::<FileLimitError>()) =>
+                    {
+                        cx.emit(EngineEvent::Notice {
+                            code: "file_too_large",
+                            message: e.to_string(),
+                        });
+                        ManifestOutcome::Failed("file_too_large".into())
+                    }
                     Err(e) if is_source_changed(&e) => ManifestOutcome::SourceChanged,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         self.ev("manifest_cancelled");
@@ -218,6 +235,18 @@ impl XferPart {
                 };
                 let eff = self.mgr.manifest_ready(now, offer, outcome);
                 self.run(cx, eff);
+            }
+            Job::Preparing {
+                offer,
+                peer,
+                gen,
+                attempt,
+                prepared,
+            } => {
+                if self.fresh(cx, offer, peer, gen, attempt) {
+                    let eff = self.mgr.receiver_preparing(now, offer, attempt, prepared);
+                    self.run(cx, eff);
+                }
             }
             Job::ReceiverReady {
                 offer,
@@ -493,6 +522,7 @@ impl XferPart {
                 // The receiver retains the original names through publication.
                 // Only clipboard success needs a list of paths for the OS.
                 let clip_entries = (clipboard && res.is_ok()).then(|| receiver.top_level());
+                run.saving = None;
                 run.receiver = Some(receiver);
                 match res {
                     Ok(results) => {
@@ -518,7 +548,12 @@ impl XferPart {
                         if clipboard {
                             self.bridges.push(Bridge::Failed { from: peer, offer });
                         }
-                        let why = if e.kind() == io::ErrorKind::Unsupported {
+                        let why = if matches!(
+                            e.kind(),
+                            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                        ) {
+                            "no_space"
+                        } else if e.kind() == io::ErrorKind::Unsupported {
                             let message = if clipboard {
                                 "The clipboard cache cannot safely save these files. Try sending them from Files instead."
                             } else {

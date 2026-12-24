@@ -110,6 +110,7 @@ impl Engine {
         let cmd = CtlCmd::PeerParams {
             peer,
             gen: live.gen,
+            input_ready: h.caps.contains(Caps::CONTROL_TARGET),
             pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
             swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
             broadcast_approved: h.perms.broadcast && h.perms.control,
@@ -135,6 +136,7 @@ impl Engine {
         self.require_peer(&peer)?;
         let e = self.entry_mut(peer);
         e.dial.hold = true;
+        e.dial.stop_retries();
         e.dial.forced = false;
         self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
         self.dirty();
@@ -172,13 +174,40 @@ impl Engine {
         });
         self.end_session(peer, Some(bye), CloseWhy::Local);
         self.core.net.forget(peer);
-        self.core.swap_default.remove(&peer);
         self.core.peers.remove(&peer);
         self.core.outgoing.remove(&peer);
         self.refresh_target_roster();
         self.core.peers_dirty = true;
         self.push_layout();
         self.dirty();
+    }
+
+    pub(super) fn cmd_edit_peer(
+        &mut self,
+        peer: DeviceId,
+        edit: api::PeerEdit,
+    ) -> Result<Reply, EngineError> {
+        let current = self.require_peer(&peer)?;
+        match edit {
+            api::PeerEdit::Permissions(e) if e.before == current.perms => {
+                self.cmd_set_perms(peer, e.after)
+            }
+            api::PeerEdit::Files(e) if e.before == current.options.files => {
+                self.cmd_set_file_options(peer, e.after)
+            }
+            api::PeerEdit::Connection {
+                auto_connect,
+                swap_ctrl_cmd,
+            } if auto_connect.before == current.options.auto_connect
+                && swap_ctrl_cmd.before == current.options.swap_ctrl_cmd =>
+            {
+                self.cmd_set_peer_options(peer, auto_connect.after, swap_ctrl_cmd.after)
+            }
+            _ => Err(engine_err(
+                api::codes::SETTINGS_CONFLICT,
+                "These device settings changed. Review the current values before trying again.",
+            )),
+        }
     }
 
     pub(super) fn cmd_set_perms(
@@ -201,7 +230,7 @@ impl Engine {
     /// SetPerms dan pairing ulang hanya boleh mengubah sesi setelah izin tersimpan.
     pub(super) fn apply_committed_perms(&mut self, peer: DeviceId, old: Perms, perms: Perms) {
         if old.files_receive != perms.files_receive || old.files_send != perms.files_send {
-            self.core.drags.revoke(peer);
+            self.core.revoke_drags(peer);
         }
         if old.control && !perms.control {
             self.tgt_cmd(TgtCmd::EndPeer {
@@ -246,6 +275,7 @@ impl Engine {
         let mut candidate = self.require_peer(&peer)?;
         if candidate.pending
             || (files.edge_send && files.cross_screen)
+            || (files.on_contact && !files.edge_send)
             || ((files.edge_send || files.cross_screen) && !candidate.perms.files_send)
             || (files.allow_drop && !candidate.perms.files_receive)
             || (files.accept_direct && !candidate.perms.files_receive)
@@ -255,7 +285,7 @@ impl Engine {
         candidate.options.files = files;
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;
-        self.core.drags.revoke(peer);
+        self.core.revoke_drags(peer);
         self.dirty();
         Ok(Reply::Done)
     }
@@ -268,6 +298,9 @@ impl Engine {
     ) -> Result<Reply, EngineError> {
         let mut candidate = self.require_peer(&peer)?;
         let old = candidate.options;
+        // Save the user's keyboard choice and cancel the automatic
+        // first-Hello mapping in the same transaction.
+        candidate.awaiting_peer_os = false;
         candidate.options = PeerOptions {
             auto_connect,
             swap_ctrl_cmd,
@@ -275,8 +308,6 @@ impl Engine {
         };
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;
-        // Only a saved user choice overrides the first Hello default.
-        self.core.swap_default.remove(&peer);
         if auto_connect && !old.auto_connect {
             let e = self.entry_mut(peer);
             e.dial.hold = false;
@@ -295,7 +326,7 @@ impl PeerEntry {
             live: None,
             dial: DialState {
                 backoff: Backoff::new(backoff),
-                inflight: false,
+                inflight: None,
                 forced: false,
                 hold: false,
             },

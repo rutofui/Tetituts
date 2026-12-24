@@ -153,14 +153,32 @@ impl Node {
     }
 
     fn pairing_event(&self, kind: &str) -> Value {
-        wait_for(kind, || {
+        // A terminal result cannot produce another prompt. Report it promptly
+        // without dumping the recorded events, device identifiers or codes.
+        let event = wait_for(kind, || {
             self.events
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(name, v)| name == EV_PAIRING && v["type"] == kind)
+                .find(|(name, v)| {
+                    name == EV_PAIRING && (v["type"] == kind || v["type"] == "pairing_result")
+                })
                 .map(|(_, v)| v.clone())
-        })
+        });
+        if event["type"] == "pairing_result" && event["ok"] != true {
+            let cause = match event["why"].as_str() {
+                Some("connection_timeout") => "connection timeout before the code",
+                Some("target_window_closed") => "pairing window closed",
+                Some("expired") => "code expired",
+                Some("rejected") => "declined",
+                Some("access_changed") => "access changed",
+                Some("gagal_simpan") => "could not save",
+                _ => "session ended",
+            };
+            panic!("Pairing stopped while waiting for {kind} ({cause})");
+        }
+        assert!(event["type"] == kind, "Pairing completed without {kind}");
+        event
     }
 
     fn stop(self) {
@@ -211,7 +229,25 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     wait_for("kedua komputer menunggu keputusan", || {
         (a.state().pairing.awaiting_decision && b.state().pairing.awaiting_decision).then_some(())
     });
-    assert_eq!(json!(b.state().pairing)["awaiting_decision"], true);
+    let waiting = json!(b.state().pairing);
+    assert_eq!(waiting["awaiting_decision"], true);
+    assert_eq!(waiting["incoming_attempt"], prompt_b["attempt"]);
+    assert!(waiting.get("incoming_review").is_none());
+    assert!(waiting.get("preferred_attempt").is_none());
+    assert!(json!(a.state().pairing).get("incoming_attempt").is_none());
+    for key in ["code", "fingerprint", "request"] {
+        assert!(waiting.get(key).is_none());
+    }
+    // Simulate a webview joining after both comparison events were sent.
+    for (node, prompt) in [(&a, &prompt_a), (&b, &prompt_b)] {
+        node.events
+            .lock()
+            .unwrap()
+            .retain(|(event, _)| event != EV_PAIRING);
+        assert!(node.invoke("pairing_refresh", json!({})).unwrap().is_null());
+        assert!(node.pairing_event("pairing_prompt") == *prompt);
+        assert!(json!(node.state().pairing).get("code").is_none());
+    }
     let request = json!({
         "control": true, "clipboard": true, "files": true, "shared_pointer": false
     });
@@ -229,9 +265,25 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     let review = b.pairing_event("pairing_review");
     assert_eq!(review["attempt"], prompt_b["attempt"]);
     assert_eq!(review["request"], request);
-    wait_for("hanya penerima yang masih meninjau", || {
-        (!a.state().pairing.awaiting_decision && b.state().pairing.awaiting_decision).then_some(())
+    b.events
+        .lock()
+        .unwrap()
+        .retain(|(event, _)| event != EV_PAIRING);
+    assert!(b.invoke("pairing_refresh", json!({})).unwrap().is_null());
+    assert!(b.pairing_event("pairing_prompt") == prompt_b);
+    assert!(b.pairing_event("pairing_review") == review);
+    // PairingReview is delivered immediately. The receiver's rate-limited
+    // snapshot can still describe the comparison before the request arrived.
+    let reviewing = wait_for("penerima meninjau permintaan akses", || {
+        let receiver = b.state().pairing;
+        (!a.state().pairing.awaiting_decision
+            && receiver.awaiting_decision
+            && receiver.incoming_review.is_some())
+        .then(|| json!(receiver))
     });
+    assert_eq!(reviewing["incoming_attempt"], prompt_b["attempt"]);
+    assert_eq!(reviewing["incoming_review"]["attempt"], prompt_b["attempt"]);
+    assert!(reviewing.get("request").is_none());
     assert!(a.state().peers.is_empty() && b.state().peers.is_empty());
 
     // Keputusan lokal b mengecualikan clipboard. `request` tetap opsional di IPC.
@@ -247,6 +299,10 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     )
     .expect("confirm b");
 
+    for (node, prompt) in [(&a, &prompt_a), (&b, &prompt_b)] {
+        let result = node.pairing_event("pairing_result");
+        assert_eq!(result["attempt"], prompt["attempt"]);
+    }
     wait_for("a dan b saling online", || {
         (sees(&a, &id_b, true) && sees(&b, &id_a, true)).then_some(())
     });
@@ -254,6 +310,7 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     assert_eq!(b.state().peers[0].my_perms, grants_b);
     assert!(!b.state().pairing.awaiting_decision);
     assert!(json!(b.state().pairing).get("awaiting_decision").is_none());
+    assert!(json!(b.state().pairing).get("incoming_attempt").is_none());
     assert!(!a
         .events
         .lock()
@@ -315,6 +372,190 @@ fn two_runtimes_pair_connect_and_survive_restart() {
 /// `runtime::saved_receive_dir` menyalin aturan privat
 /// `effective_settings` engine. Tripwire: folder yang dipakai engine (dari settings.json
 /// tersimpan) == aturan desktop, untuk folder terisi dan string kosong.
+fn open_both_directions(a: &Node, b: &Node) {
+    for node in [a, b] {
+        node.invoke("pairing_open", json!({})).unwrap();
+    }
+    for (sender, receiver) in [(a, b), (b, a)] {
+        let endpoint = json!({ "type": "ip", "value": format!("127.0.0.1:{}", receiver.port()) });
+        sender
+            .invoke("pair_with", json!({ "endpoint": endpoint }))
+            .unwrap();
+    }
+    for node in [a, b] {
+        wait_for("both pairing prompts", || {
+            let events = node.events.lock().unwrap();
+            (events
+                .iter()
+                .filter(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_prompt")
+                .count()
+                == 2)
+                .then_some(())
+        });
+        wait_for("both decisions in state", || {
+            let view = node.state().pairing;
+            (view.incoming_attempt.is_some() && view.outgoing_review.is_some()).then_some(())
+        });
+    }
+}
+
+fn recover_selected(node: &Node) -> Value {
+    let state = json!(node.state().pairing);
+    let selected = state["preferred_attempt"].as_u64().unwrap();
+    for key in ["code", "name", "fingerprint", "request"] {
+        assert!(state.get(key).is_none());
+    }
+    {
+        let mut events = node.events.lock().unwrap();
+        assert!(!events
+            .iter()
+            .any(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_result"));
+        events.retain(|(name, _)| name != EV_PAIRING);
+    }
+    assert!(node.invoke("pairing_refresh", json!({})).unwrap().is_null());
+    let prompt = node.pairing_event("pairing_prompt");
+    assert_eq!(prompt["attempt"], selected);
+    assert!(node.state().peers.is_empty());
+    prompt
+}
+
+#[test]
+fn crossed_pairing_recovers_one_shared_code_and_saves_only_explicit_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Node::start("a", &tmp.path().join("a"), Identity::generate().unwrap());
+    let b = Node::start("b", &tmp.path().join("b"), Identity::generate().unwrap());
+    open_both_directions(&a, &b);
+    let (first, second) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+    let send = recover_selected(first);
+    let receive = recover_selected(second);
+    assert_eq!(send["initiator"], true);
+    assert_eq!(receive["initiator"], false);
+    assert!(send["code"].as_str().is_some_and(|s| s.len() == 6));
+    assert!(send["code"] == receive["code"]);
+    let grants = Perms {
+        files_send: true,
+        ..Perms::default()
+    };
+    first.invoke(
+        "pairing_confirm",
+        json!({ "attempt": send["attempt"], "accept": true, "perms": grants,
+          "make_controller": false,
+          "request": { "control": false, "clipboard": false, "files": true, "shared_pointer": false } }),
+    ).unwrap();
+    // Accepting one comparison retires the duplicate link for that peer.
+    // Its result must not be mistaken for the selected link's decision.
+    wait_for("access request on the selected link", || {
+        second
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, v)| {
+                name == EV_PAIRING
+                    && v["type"] == "pairing_review"
+                    && v["attempt"] == receive["attempt"]
+                    && v["request"]["files"] == true
+            })
+            .then_some(())
+    });
+    assert!(first.state().peers.is_empty() && second.state().peers.is_empty());
+    second.invoke(
+        "pairing_confirm",
+        json!({ "attempt": receive["attempt"], "accept": true, "perms": Perms::default(), "make_controller": false }),
+    ).unwrap();
+    wait_for("paired over one connection", || {
+        (sees(first, &second.id(), true) && sees(second, &first.id(), true)).then_some(())
+    });
+    for (node, prompt, perms) in [(first, send, grants), (second, receive, Perms::default())] {
+        wait_for("both links ended", || {
+            let events = node.events.lock().unwrap();
+            (events
+                .iter()
+                .filter(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_result")
+                .count()
+                == 2)
+                .then_some(())
+        });
+        let state = node.state();
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[0].my_perms, perms);
+        assert!(!state.pairing.awaiting_decision);
+        assert!(state.pairing.preferred_attempt.is_none());
+        let events = node.events.lock().unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_result")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .any(|(_, v)| v["attempt"] == prompt["attempt"] && v["ok"] == true));
+        assert!(results
+            .iter()
+            .any(|(_, v)| v["attempt"] != prompt["attempt"] && v["ok"] == false));
+    }
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn different_pairing_peers_still_use_the_newest_code_and_can_decline_separately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Node::start("a", &tmp.path().join("a"), Identity::generate().unwrap());
+    let b = Node::start("b", &tmp.path().join("b"), Identity::generate().unwrap());
+    let c = Node::start("c", &tmp.path().join("c"), Identity::generate().unwrap());
+    for (sender, receiver) in [(&a, &b), (&b, &c)] {
+        receiver.invoke("pairing_open", json!({})).unwrap();
+        let endpoint = json!({ "type": "ip", "value": format!("127.0.0.1:{}", receiver.port()) });
+        sender
+            .invoke("pair_with", json!({ "endpoint": endpoint }))
+            .unwrap();
+        receiver.pairing_event("pairing_prompt");
+    }
+    wait_for("two different peers", || {
+        let view = b.state().pairing;
+        (view.incoming_attempt == Some(1) && view.outgoing_review.is_some_and(|x| x.attempt == 2))
+            .then_some(())
+    });
+    for (id, other) in [(2, &c), (1, &a)] {
+        assert!(json!(b.state().pairing).get("preferred_attempt").is_none());
+        b.events
+            .lock()
+            .unwrap()
+            .retain(|(name, _)| name != EV_PAIRING);
+        b.invoke("pairing_refresh", json!({})).unwrap();
+        let prompt = b.pairing_event("pairing_prompt");
+        assert_eq!(prompt["attempt"], id);
+        assert!(prompt["fingerprint"] == other.id());
+        b.invoke(
+            "pairing_confirm",
+            json!({ "attempt": id, "accept": false,
+             "perms": Perms::default(), "make_controller": false }),
+        )
+        .unwrap();
+        wait_for("only selected link ended", || {
+            b.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, v)| {
+                    name == EV_PAIRING
+                        && v["type"] == "pairing_result"
+                        && v["attempt"] == id
+                        && v["ok"] == false
+                })
+                .then_some(())
+        });
+    }
+    for node in [a, b, c] {
+        wait_for("no remaining comparison", || {
+            (!node.state().pairing.awaiting_decision).then_some(())
+        });
+        assert!(node.state().peers.is_empty());
+        node.stop();
+    }
+}
+
 #[test]
 fn saved_receive_dir_matches_the_engine_rule() {
     for chosen in ["pilihan", ""] {

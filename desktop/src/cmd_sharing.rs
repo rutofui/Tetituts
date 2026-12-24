@@ -12,6 +12,7 @@
 //! - `transfer_reveal`: perlihatkan berkas yang diterima tawaran itu di pengelola berkas. Lokasi
 //!   diambil dari `TransferView.saved_dir` snapshot terakhir (folder terbit aktual, bukan
 //!   pengaturan saat ini); hanya transfer masuk dengan entri terbit.
+//!   Optional `entry` names one published item after any rename, never an arbitrary path.
 //! - Engine produksi selalu memasang kait berbagi (TIKET T1), jadi `runtime::build`
 //!   menyalakan `Rt::sharing`. Penjaga `belum_tersedia` (Notice, tanpa memanggil engine) tetap
 //!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
@@ -22,11 +23,11 @@ use crate::ipc::{check_abs_path, invalid, unexpected};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tetituts::engine::api::{
-    codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, RelayRoute,
-    Reply, ResolveAction,
+    codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, FileReview,
+    RelayRoute, Reply, ResolveAction,
 };
 
-const MAX_PATHS: usize = 10_000;
+const MAX_PATHS: usize = crate::app_rt::Selections::MAX_PATHS;
 const MAX_ACTIONS: usize = 10_000;
 const NOT_INSTALLED: &str = "Clipboard and file sharing are unavailable in this build.";
 
@@ -40,20 +41,20 @@ pub(crate) fn require_sharing(rt: &Rt) -> Result<(), EngineError> {
 }
 
 /// Select files (default) or one folder. Sending still requires a separate review.
-#[tauri::command(async)]
-pub fn pick_send_files<R: tauri::Runtime>(
+#[tauri::command]
+pub async fn pick_send_files<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     rt: tauri::State<'_, Rt>,
     folder: Option<bool>,
 ) -> Result<Vec<String>, EngineError> {
-    use tauri_plugin_dialog::DialogExt;
+    use crate::dialogs::{choose, Pick};
     require_sharing(&rt)?;
-    let picker = window.dialog().file().set_parent(&window);
-    let selected = if folder == Some(true) {
-        picker.blocking_pick_folder().into_iter().collect()
+    let kind = if folder == Some(true) {
+        Pick::Folder
     } else {
-        picker.blocking_pick_files().unwrap_or_default()
+        Pick::Files
     };
+    let selected = choose(window, kind).await?;
     register_selection(&rt, selected)
 }
 
@@ -89,17 +90,37 @@ fn register_selection(
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn clipboard_send(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
+pub fn clipboard_send(
+    rt: tauri::State<'_, Rt>,
+    peer: PeerArg,
+    session: Option<String>,
+) -> Result<(), EngineError> {
     require_sharing(&rt)?;
-    rt.done(EngineCommand::ClipboardSend {
-        peer: peer.device_id(),
-    })
+    let peer = peer.device_id();
+    let cmd = if let Some(value) = session {
+        let session = crate::ipc::session_id(&value)
+            .ok_or_else(|| invalid("Choose a connected device again."))?;
+        EngineCommand::ClipboardSendOnSession { peer, session }
+    } else {
+        EngineCommand::ClipboardSend { peer }
+    };
+    rt.done(cmd)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn clipboard_pause(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
+pub fn clipboard_pause(rt: tauri::State<'_, Rt>, on: bool) -> Result<Value, EngineError> {
     require_sharing(&rt)?;
-    rt.done(EngineCommand::ClipboardPause(on))
+    match rt.call(EngineCommand::ClipboardPause(on))? {
+        Reply::SettingsPatched {
+            settings_rev,
+            settings,
+        } if settings.clipboard_paused == on => {
+            rt.cache_settings(settings, Some(settings_rev));
+            Ok(json!({ "settings_rev": settings_rev }))
+        }
+        Reply::Done => Ok(Value::Null),
+        _ => Err(unexpected()),
+    }
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -109,6 +130,7 @@ pub fn files_send(
     paths: Vec<String>,
     relayed: Option<bool>,
     via: Option<RelayRoute>,
+    review: Option<FileReview>,
 ) -> Result<Value, EngineError> {
     require_sharing(&rt)?;
     if paths.is_empty() || paths.len() > MAX_PATHS {
@@ -122,26 +144,46 @@ pub fn files_send(
     if via.is_some() && relayed != Some(true) {
         return Err(invalid("Choose a controller only for relayed transfers."));
     }
-    if !rt.selections.lock().unwrap().take_files(&paths) {
-        return Err(invalid(
-            "Select these local files again using the file picker or drag and drop.",
-        ));
+    if let Some(expected) = &review {
+        if relayed != Some(via.is_some())
+            || expected.receive_label.len() > tetituts::proto::MAX_LABEL_BYTES
+            || crate::ipc::session_id(&expected.session).is_none()
+            || via
+                .as_ref()
+                .is_some_and(|route| route.session != expected.session)
+        {
+            return Err(invalid(
+                "Review the connection and destination folder again.",
+            ));
+        }
     }
+    let Some(deadlines) = rt.selections.lock().unwrap().take_files(&paths) else {
+        return Err(invalid(
+            "Select these local files again using the file picker or drag and drop. Selections expire after 10 minutes.",
+        ));
+    };
     let paths_for_retry = paths.clone();
-    let cmd = match (relayed, via) {
-        (Some(true), Some(via)) => EngineCommand::SendFilesVia { peer, paths, via },
-        (_, Some(_)) => return Err(invalid("Choose a controller only for relayed transfers.")),
-        (Some(relayed), None) => EngineCommand::SendFilesOnRoute {
+    let cmd = match (review, via, relayed) {
+        (Some(review), via, _) => EngineCommand::SendReviewedFiles {
+            peer,
+            paths,
+            via,
+            review,
+        },
+        (None, Some(via), _) => EngineCommand::SendFilesVia { peer, paths, via },
+        (None, None, Some(relayed)) => EngineCommand::SendFilesOnRoute {
             peer,
             paths,
             relayed,
         },
-        (None, None) => EngineCommand::SendFiles { peer, paths },
+        (None, None, None) => EngineCommand::SendFiles { peer, paths },
     };
-    let selected = paths_for_retry;
     let result = rt.call(cmd);
     if result.is_err() {
-        rt.selections.lock().unwrap().add_files(&selected);
+        rt.selections
+            .lock()
+            .unwrap()
+            .restore_files(paths_for_retry, deadlines);
     }
     match result? {
         Reply::Offer { offer } => Ok(json!({ "offer": hexid::encode(&offer) })),
@@ -229,12 +271,54 @@ pub fn transfer_cancel(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
     })
 }
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 const REVEAL_FAILED: &str = "buka_folder_gagal";
 
-/// Berkas atau folder yang diperlihatkan untuk tawaran `offer`: entri terbit pertama yang masih
-/// ada di folder terbitnya, atau folder itu sendiri. Nama entri dari engine satu komponen
-/// (divalidasi saat terbit), tetap diperiksa agar tidak keluar dari folder.
-fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineError> {
+pub(crate) fn published(entry: &tetituts::engine::api::EntryResult) -> Option<&str> {
+    match &entry.outcome {
+        EntryOutcomeView::Published { renamed } => Some(renamed.as_deref().unwrap_or(&entry.entry)),
+        _ => None,
+    }
+}
+
+// A completed transfer is a receipt, not a permanent filesystem grant.
+// Refuse links, junctions and redirected parent directories after publication.
+pub(crate) fn current_item(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if !dir.is_absolute()
+        || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() || m.is_dir())
+        || dir.canonicalize().as_deref().ok() != Some(dir)
+        || path.canonicalize().as_deref().ok() != Some(path)
+    {
+        return false;
+    }
+    // The Shell spelling strips the verbatim prefix. It must name the same item.
+    #[cfg(windows)]
+    if platform_windows::drag::shell_path(path)
+        .and_then(std::fs::canonicalize)
+        .as_deref()
+        .ok()
+        != Some(path)
+    {
+        return false;
+    }
+    true
+}
+
+/// For an explicit item never fall back to another file. The original
+/// offer-level action still locates the first saved item or its folder.
+fn reveal_target(
+    state: &AppState,
+    offer: [u8; 16],
+    entry: Option<&str>,
+) -> Result<PathBuf, EngineError> {
     let gone = || EngineError::new(REVEAL_FAILED, "This file's folder could not be found.");
     let t = state
         .transfers
@@ -244,48 +328,58 @@ fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineErr
     let (Some(entries), Some(dir)) = (t.received_results(), &t.saved_dir) else {
         return Err(invalid("No saved files are available for this transfer."));
     };
-    let names: Vec<&str> = entries
-        .iter()
-        .filter_map(|e| match &e.outcome {
-            EntryOutcomeView::Published { renamed } => Some(renamed.as_deref().unwrap_or(&e.entry)),
-            _ => None,
-        })
-        .collect();
-    if names.is_empty() {
+    let mut names = entries.iter().filter_map(published).peekable();
+    if names.peek().is_none() {
         return Err(invalid("No files were saved for this transfer."));
     }
-    // Folder terbit harus masih direktori sungguhan (bukan symlink pengganti).
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !dir.is_absolute()
+        || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || dir.canonicalize().as_deref().ok() != Some(dir)
+    {
         return Err(gone());
     }
-    // Entri terbit pertama yang masih ada sebagai berkas/folder sungguhan (symlink tidak
-    // diikuti; nama harus satu komponen); bila tidak ada, folder terbitnya.
-    let file = names.iter().find_map(|name| {
-        let mut parts = Path::new(name).components();
-        let (Some(std::path::Component::Normal(n)), None) = (parts.next(), parts.next()) else {
-            return None;
-        };
-        let f = dir.join(n);
-        f.symlink_metadata()
-            .is_ok_and(|m| m.is_file() || m.is_dir())
-            .then_some(f)
-    });
-    Ok(file.unwrap_or_else(|| dir.clone()))
+    let locate = |name: &str| {
+        tetituts::transfer_storage::validate_publish_name(name).ok()?;
+        let path = dir.join(name);
+        current_item(&path).then_some(path)
+    };
+    if let Some(name) = entry {
+        if !names.any(|saved| saved == name) {
+            return Err(invalid("Choose a saved item from this transfer."));
+        }
+        return locate(name).ok_or_else(|| {
+            EngineError::new(
+                REVEAL_FAILED,
+                "This saved item is unavailable. It may have been moved, renamed or deleted.",
+            )
+        });
+    }
+    Ok(names.find_map(locate).unwrap_or_else(|| dir.clone()))
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), EngineError> {
-    // Linux: pengelola berkas hanya menerima nama jalur lewat `xdg-open`, yang dapat
-    // menjalankan berkas bila jalur ditukar di antara pemeriksaan dan pembukaan.
-    if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
-        return Err(EngineError::new(
-            codes::NOT_AVAILABLE,
-            "Showing files in the file manager is unavailable on this system.",
-        ));
-    }
+#[tauri::command(rename_all = "snake_case")]
+pub async fn transfer_reveal(
+    rt: tauri::State<'_, Rt>,
+    offer: OfferArg,
+    entry: Option<String>,
+) -> Result<(), EngineError> {
     let state = rt.state().ok_or_else(crate::ipc::state_unavailable)?;
-    let target = reveal_target(&state, offer.offer_id())?;
-    crate::cmd_state::reveal_path(&target, REVEAL_FAILED)
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = reveal_target(&state, offer.offer_id(), entry.as_deref())?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::reveal(&target)
+        }
+        #[cfg(not(target_os = "linux"))]
+        crate::cmd_state::reveal_path(&target, REVEAL_FAILED)
+    })
+    .await
+    .map_err(|_| {
+        EngineError::new(
+            REVEAL_FAILED,
+            "Could not show the received files. Try again.",
+        )
+    })?
 }
 
 #[cfg(test)]
@@ -333,6 +427,7 @@ mod tests {
         t.partial = Some(tetituts::engine::api::PartialTransfer {
             total: 2,
             entries: vec![published("a.txt", Some("a (2).txt"))],
+            unfinished: vec!["b.txt".into()],
         });
         for state in [
             TransferState::Conflict {
@@ -346,14 +441,33 @@ mod tests {
             t.state = state;
             set(&mut st, &t);
             assert_eq!(
-                reveal_target(&st, [0x22; 16]).unwrap(),
+                reveal_target(&st, [0x22; 16], None).unwrap(),
                 dir.join("a (2).txt")
             );
         }
         t.partial = None;
+        t.state = done(vec![
+            published("a.txt", None),
+            published("renamed.txt", Some("a (2).txt")),
+            published("moved.txt", None),
+            EntryResult {
+                entry: "skipped.txt".into(),
+                outcome: EntryOutcomeView::Skipped,
+            },
+        ]);
+        set(&mut st, &t);
+        let exact = |name| reveal_target(&st, [0x22; 16], Some(name));
+        assert_eq!(exact("a (2).txt").unwrap(), dir.join("a (2).txt"));
+        for name in ["renamed.txt", "skipped.txt", "../a.txt", "unknown", ""] {
+            assert_eq!(code(exact(name)), "argumen_tidak_valid");
+        }
+        assert_eq!(code(exact("moved.txt")), REVEAL_FAILED);
         t.state = done(vec![published("a.txt", None)]);
         set(&mut st, &t);
-        assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir.join("a.txt"));
+        assert_eq!(
+            reveal_target(&st, [0x22; 16], None).unwrap(),
+            dir.join("a.txt")
+        );
         t.state = done(vec![
             EntryResult {
                 entry: "lewat".into(),
@@ -363,7 +477,7 @@ mod tests {
         ]);
         set(&mut st, &t);
         assert_eq!(
-            reveal_target(&st, [0x22; 16]).unwrap(),
+            reveal_target(&st, [0x22; 16], None).unwrap(),
             dir.join("a (2).txt")
         );
         // Entri pertama sudah dipindah: entri terbit berikutnya yang masih ada.
@@ -372,12 +486,15 @@ mod tests {
             published("a.txt", None),
         ]);
         set(&mut st, &t);
-        assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir.join("a.txt"));
+        assert_eq!(
+            reveal_target(&st, [0x22; 16], None).unwrap(),
+            dir.join("a.txt")
+        );
         // Berkas sudah dipindah, atau nama tidak satu komponen: folder terbitnya.
         for name in ["hilang.txt", "../luar.txt"] {
             t.state = done(vec![published(name, None)]);
             set(&mut st, &t);
-            assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir, "{name}");
+            assert_eq!(reveal_target(&st, [0x22; 16], None).unwrap(), dir, "{name}");
         }
         // Tidak ada yang tersimpan, arah kirim, belum selesai, tanpa folder, tawaran tak dikenal.
         t.state = done(vec![EntryResult {
@@ -385,46 +502,131 @@ mod tests {
             outcome: EntryOutcomeView::Failed,
         }]);
         set(&mut st, &t);
-        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        assert_eq!(
+            code(reveal_target(&st, [0x22; 16], None)),
+            "argumen_tidak_valid"
+        );
         t.state = done(vec![published("a.txt", None)]);
         let mut send = t.clone();
         send.direction = TransferDirection::Send;
         set(&mut st, &send);
-        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        assert_eq!(
+            code(reveal_target(&st, [0x22; 16], None)),
+            "argumen_tidak_valid"
+        );
         let mut running = t.clone();
         running.state = TransferState::Running;
         set(&mut st, &running);
-        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        assert_eq!(
+            code(reveal_target(&st, [0x22; 16], None)),
+            "argumen_tidak_valid"
+        );
         let mut clip = t.clone();
         clip.saved_dir = None;
         set(&mut st, &clip);
-        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        assert_eq!(
+            code(reveal_target(&st, [0x22; 16], None)),
+            "argumen_tidak_valid"
+        );
         set(&mut st, &t);
-        assert_eq!(code(reveal_target(&st, [0x33; 16])), "argumen_tidak_valid");
+        assert_eq!(
+            code(reveal_target(&st, [0x33; 16], None)),
+            "argumen_tidak_valid"
+        );
         // Entri terbit diganti symlink ke luar folder: tidak diikuti, foldernya yang diperlihatkan.
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
             std::fs::remove_file(dir.join("a.txt")).unwrap();
             std::os::unix::fs::symlink(outside.path(), dir.join("a.txt")).unwrap();
-            assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir);
+            assert_eq!(reveal_target(&st, [0x22; 16], None).unwrap(), dir);
+            assert_eq!(
+                code(reveal_target(&st, [0x22; 16], Some("a.txt"))),
+                REVEAL_FAILED
+            );
             // Folder terbit sendiri diganti symlink: ditolak.
             let moved = dir.with_extension("asli");
             std::fs::rename(&dir, &moved).unwrap();
             std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
-            assert_eq!(code(reveal_target(&st, [0x22; 16])), REVEAL_FAILED);
+            assert_eq!(code(reveal_target(&st, [0x22; 16], None)), REVEAL_FAILED);
             std::fs::remove_file(&dir).unwrap();
             std::fs::rename(&moved, &dir).unwrap();
         }
         // Folder terbit sudah dihapus.
         drop(tmp);
-        assert_eq!(code(reveal_target(&st, [0x22; 16])), REVEAL_FAILED);
+        assert_eq!(code(reveal_target(&st, [0x22; 16], None)), REVEAL_FAILED);
+    }
+
+    #[test]
+    fn clipboard_send_checks_the_exact_decimal_connection_id() {
+        let h = Harness::new();
+        for invalid in ["", "01", "+1", "18446744073709551616"] {
+            assert!(clipboard_send(h.rt(), P, Some(invalid.into())).is_err());
+        }
+        assert!(h.sent().is_empty());
+        clipboard_send(h.rt(), P, Some(u64::MAX.to_string())).unwrap();
+        assert_eq!(
+            h.sent(),
+            [EngineCommand::ClipboardSendOnSession {
+                peer: [0x11; 32],
+                session: u64::MAX
+            }]
+        );
+    }
+
+    #[test]
+    fn clipboard_receipt_preserves_newer_settings_and_live_session_state() {
+        for paused in [false, true] {
+            let mut older = crate::testkit::fixture_state();
+            older.settings_rev = 13;
+            older.settings.clipboard_paused = !paused;
+            older.clipboard.paused = !paused;
+            older.session_blocked = false;
+            let mut saved = older.settings.clone();
+            saved.name = "Studio East".into();
+            saved.clipboard_paused = paused;
+            let h = Harness::with_reply(move |_| {
+                Ok(Reply::SettingsPatched {
+                    settings_rev: 14,
+                    settings: saved.clone(),
+                })
+            });
+            *h.rt().last_state.lock().unwrap() = Some(older.clone());
+            assert_eq!(
+                clipboard_pause(h.rt(), paused).unwrap(),
+                json!({ "settings_rev": 14 })
+            );
+            assert_eq!(h.rt().state().unwrap().clipboard.paused, paused);
+            assert!(h.events.lock().unwrap().is_empty());
+
+            for blocked in [true, false] {
+                older.session_blocked = blocked;
+                h.rt().publish_state(older.clone());
+                let state = h.rt().state().unwrap();
+                assert_eq!(state.settings_rev, 14);
+                assert_eq!(state.settings.name, "Studio East");
+                assert_eq!(state.settings.clipboard_paused, paused);
+                assert_eq!(state.session_blocked, blocked);
+                assert_eq!(state.clipboard.paused, paused || blocked);
+                let events = h.events.lock().unwrap();
+                let payload = &events.last().unwrap().1;
+                assert_eq!(payload["settings_rev"], 14);
+                assert_eq!(payload["clipboard"]["paused"], paused || blocked);
+            }
+
+            older.settings_rev = 15;
+            h.rt().publish_state(older);
+            clipboard_pause(h.rt(), paused).unwrap();
+            let state = h.rt().state().unwrap();
+            assert_eq!(state.settings_rev, 15);
+            assert_eq!(state.clipboard.paused, !paused);
+        }
     }
 
     #[test]
     fn simple_commands_are_forwarded() {
         let h = Harness::new();
-        clipboard_send(h.rt(), P).unwrap();
+        clipboard_send(h.rt(), P, None).unwrap();
         clipboard_pause(h.rt(), true).unwrap();
         transfer_answer(h.rt(), O, false, "1".into()).unwrap();
         transfer_cancel(h.rt(), O).unwrap();
@@ -447,9 +649,9 @@ mod tests {
     fn without_sharing_hooks_every_command_notices_and_never_reaches_engine() {
         let h = Harness::without_sharing();
         let results = [
-            clipboard_send(h.rt(), P),
-            clipboard_pause(h.rt(), true),
-            files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false), None).map(|_| ()),
+            clipboard_send(h.rt(), P, None),
+            clipboard_pause(h.rt(), true).map(|_| ()),
+            files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false), None, None).map(|_| ()),
             transfer_answer(h.rt(), O, true, "1".into()),
             transfer_resolve(h.rt(), O, Vec::new()),
             transfer_cancel(h.rt(), O),
@@ -479,10 +681,18 @@ mod tests {
         let selected = register_selection(&h.rt(), vec![path.clone().into()]).unwrap();
         assert_eq!(selected, [path.to_str().unwrap()]);
         assert!(register_selection(&h.rt(), vec![]).unwrap().is_empty());
-        assert!(files_send(h.rt(), P, vec![child.to_str().unwrap().into()], None, None).is_err());
+        assert!(files_send(
+            h.rt(),
+            P,
+            vec![child.to_str().unwrap().into()],
+            None,
+            None,
+            None
+        )
+        .is_err());
         assert!(h.sent().is_empty());
-        files_send(h.rt(), P, selected.clone(), Some(false), None).unwrap();
-        assert!(files_send(h.rt(), P, selected, Some(false), None).is_err());
+        files_send(h.rt(), P, selected.clone(), Some(false), None, None).unwrap();
+        assert!(files_send(h.rt(), P, selected, Some(false), None, None).is_err());
         assert_eq!(
             h.sent(),
             [EngineCommand::SendFilesOnRoute {
@@ -500,12 +710,13 @@ mod tests {
         for invalid_path in [PathBuf::from("relative"), PathBuf::from(abs("/"))] {
             let selected = vec![path.clone().into(), invalid_path.into()];
             assert!(register_selection(&h.rt(), selected).is_err());
-            assert!(!h
+            assert!(h
                 .rt()
                 .selections
                 .lock()
                 .unwrap()
-                .take_files(std::slice::from_ref(&path)));
+                .take_files(std::slice::from_ref(&path))
+                .is_none());
         }
     }
 
@@ -521,6 +732,7 @@ mod tests {
             h.rt(),
             P,
             vec![abs("/tmp/a.txt"), abs("/tmp/d")],
+            None,
             None,
             None,
         )
@@ -547,7 +759,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .add_files(&[abs("/tmp/test").into()]);
-            files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed), None).unwrap();
+            files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed), None, None).unwrap();
             assert_eq!(
                 h.sent(),
                 vec![EngineCommand::SendFilesOnRoute {
@@ -578,6 +790,7 @@ mod tests {
                 vec![abs("/tmp/test")],
                 Some(relayed),
                 Some(via.clone()),
+                None,
             )
         };
         assert!(send(false).is_err());
@@ -585,6 +798,59 @@ mod tests {
         assert!(
             matches!(h.sent().as_slice(), [EngineCommand::SendFilesVia { via: r, .. }] if *r == via)
         );
+    }
+
+    #[test]
+    fn invalid_destination_review_does_not_consume_the_selection() {
+        let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
+        let path = abs("/tmp/test");
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .add_files(&[path.clone().into()]);
+        let via = RelayRoute {
+            controller: [7; 32],
+            session: "123".into(),
+        };
+        let send = |session: &str, label: &str, relayed| {
+            files_send(
+                h.rt(),
+                P,
+                vec![path.clone()],
+                relayed,
+                Some(via.clone()),
+                Some(FileReview {
+                    session: session.into(),
+                    receive_label: label.into(),
+                }),
+            )
+        };
+        for session in ["", "0123", "124", "1.23"] {
+            assert!(send(session, "Downloads", Some(true)).is_err());
+        }
+        assert!(send("123", "Downloads", None).is_err());
+        assert!(send(
+            "123",
+            &"x".repeat(tetituts::proto::MAX_LABEL_BYTES + 1),
+            Some(true)
+        )
+        .is_err());
+        assert!(h.sent().is_empty());
+        send("123", "Downloads", Some(true)).unwrap();
+        assert_eq!(
+            h.sent(),
+            vec![EngineCommand::SendReviewedFiles {
+                peer: [0x11; 32],
+                paths: vec![path.clone().into()],
+                via: Some(via.clone()),
+                review: FileReview {
+                    session: "123".into(),
+                    receive_label: "Downloads".into()
+                }
+            }]
+        );
+        assert!(send("123", "Downloads", Some(true)).is_err());
     }
 
     #[test]
@@ -601,7 +867,7 @@ mod tests {
             too_many,
         ] {
             assert_eq!(
-                files_send(h.rt(), P, paths, Some(true), None)
+                files_send(h.rt(), P, paths, Some(true), None, None)
                     .unwrap_err()
                     .code,
                 "argumen_tidak_valid"

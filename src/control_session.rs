@@ -529,6 +529,13 @@ enum CState {
     Closed,
 }
 
+// A challenge already in flight can trigger one last scheduled response
+// after the target stops. Reserve a slow heartbeat (400 ms) inside the
+// 1500 ms budget for that response. The controller still tolerates a full
+// 750 ms round trip plus scheduling jitter. Target and grant timers are
+// independent, and faster routes keep their shorter deadlines.
+const MAX_CHALLENGE_WAIT: Duration = Duration::from_millis(1100);
+
 /// Sisi pengendali: SATU instance per koneksi kendali (satu permintaan tertunda per
 /// koneksi, D-05 butir 4). Loop pemanggil: `tick(now)` pada `next_deadline()`, kirim
 /// isi `Out::send` berurutan, tangani `Out::events`.
@@ -538,7 +545,7 @@ enum CState {
 /// memberi seq monoton mulai 0.
 pub struct ControllerLease {
     heartbeat: Duration,
-    lifetime: Duration,
+    challenge_timeout: Duration,
     grant_timeout: Duration,
     state: CState,
     queued: Option<LeasePurpose>,
@@ -548,7 +555,7 @@ impl ControllerLease {
     /// `None` bila `timing` tak sah (lihat `TargetLease::new`).
     pub fn new(timing: LeaseTiming) -> Option<Self> {
         valid_timing(timing).then_some(Self {
-            lifetime: timing.0,
+            challenge_timeout: timing.0.min(MAX_CHALLENGE_WAIT),
             heartbeat: timing.1,
             grant_timeout: timing.2,
             state: CState::Idle,
@@ -621,7 +628,7 @@ impl ControllerLease {
         match frame {
             Frame::Grant { id } => match &self.state {
                 CState::Requested { .. } => {
-                    let Some(challenge_by) = now.checked_add(self.lifetime) else {
+                    let Some(challenge_by) = now.checked_add(self.challenge_timeout) else {
                         out.frame(Frame::End { id });
                         self.state = CState::Idle;
                         return out;
@@ -717,9 +724,9 @@ impl ControllerLease {
                         a.due = None;
                         a.last_response = Some(now);
                         out.frame(Frame::Response { id: a.id, nonce });
-                        // Satu masa sejak Response BENAR-BENAR dikirim, bukan
-                        // sejak jadwalnya: `tick` yang terlambat tidak memperpendek tenggat.
-                        a.challenge_by = now.checked_add(self.lifetime).unwrap_or(now);
+                        // Start at the actual response. A delayed tick does
+                        // not consume time reserved for the next challenge.
+                        a.challenge_by = now.checked_add(self.challenge_timeout).unwrap_or(now);
                     }
                 } else if now >= a.challenge_by {
                     let cause = if a.first {

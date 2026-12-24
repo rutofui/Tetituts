@@ -48,6 +48,7 @@ pub fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 /// Teks deterministik `len` karakter (tidak termampatkan trivial).
 pub fn big_text(len: usize, salt: usize) -> String {
+    let salt = salt % 26;
     (0..len)
         .map(|i| char::from(b'a' + ((i * 7 + salt) % 26) as u8))
         .collect()
@@ -74,7 +75,7 @@ pub fn wait_stalled(handle: &DuplexHandle, quiet: Duration, limit: Duration) -> 
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(2));
         let now = handle.bytes_written();
-        if now != last {
+        if now != last || !handle.writer_blocked() {
             last = now;
             since = Instant::now();
         } else if since.elapsed() >= quiet {

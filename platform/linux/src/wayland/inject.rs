@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::io;
 use tetituts::layout::denormalize;
 use tetituts::lease::{Control, Input};
-use tetituts::ports::{InputSink, SinkCaps};
+use tetituts::ports::{InputSink, RemoteInputStatus, SinkCaps};
 use tetituts::proto::MonitorInfo;
 
 #[cfg(target_os = "linux")]
@@ -117,14 +117,8 @@ impl Avail {
 
 /// Hanya device `resumed` yang dihitung. Absolut: tiap monitor harus termuat penuh dalam salah satu
 /// region device absolut (semua-atau-tidak, KT-2 A4); tanpa monitor -> false.
-// ponytail: monitor harus muat dalam SATU region (bukan gabungan region); region EIS lazimnya per
-// output, jadi cukup. Naikkan ke penutupan gabungan bila compositor nyata memberi region terpecah.
 pub(crate) fn avail_from(devices: &[DeviceDesc], monitors: &[MonitorInfo]) -> Avail {
     let live = || devices.iter().filter(|d| d.resumed);
-    let regions: Vec<Rect> = live()
-        .filter(|d| d.pointer_absolute)
-        .flat_map(|d| d.regions.iter().copied())
-        .collect();
     let absolute = !monitors.is_empty()
         && monitors.iter().all(|m| {
             let mon = Rect {
@@ -133,7 +127,9 @@ pub(crate) fn avail_from(devices: &[DeviceDesc], monitors: &[MonitorInfo]) -> Av
                 w: m.w,
                 h: m.h,
             };
-            m.w > 0 && m.h > 0 && regions.iter().any(|r| r.contains(&mon))
+            m.w > 0
+                && m.h > 0
+                && live().any(|d| d.pointer_absolute && d.regions.iter().any(|r| r.contains(&mon)))
         });
     Avail {
         keyboard: live().any(|d| d.keyboard),
@@ -149,15 +145,34 @@ pub(crate) fn avail_from(devices: &[DeviceDesc], monitors: &[MonitorInfo]) -> Av
 pub(crate) enum Phase {
     /// Sesi belum berdiri (dialog portal/handshake berjalan) atau tak pernah berdiri.
     Pending,
-    /// Sesi berdiri dan sedikitnya satu device `resumed`.
+    /// Keyboard, relative pointer and buttons are all available.
     Ready,
-    /// Sesi berdiri tetapi semua device dijeda/hilang.
+    /// A previously usable session lost a required device.
     Paused,
     /// Sesi berakhir. `established` = pernah berdiri.
     Closed {
         kind: io::ErrorKind,
         established: bool,
     },
+}
+
+impl Phase {
+    fn status(self) -> RemoteInputStatus {
+        match self {
+            Self::Pending => RemoteInputStatus::Starting,
+            Self::Paused => RemoteInputStatus::Paused,
+            Self::Ready => RemoteInputStatus::Ready,
+            Self::Closed {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            } => RemoteInputStatus::PermissionDenied,
+            Self::Closed {
+                kind: io::ErrorKind::Unsupported,
+                ..
+            } => RemoteInputStatus::Unsupported,
+            Self::Closed { .. } => RemoteInputStatus::Failed,
+        }
+    }
 }
 
 /// Sambungan ke sesi ei (lapisan OS atau tiruan tes).
@@ -248,6 +263,13 @@ impl<L: Link> Core<L> {
     }
 
     pub(crate) fn dispatch(&mut self, input: Input) -> io::Result<()> {
+        // Once the EIS connection is gone the compositor drops its devices,
+        // including held keys. A retrying lease must be able to acknowledge
+        // those releases before a new permission request can be made.
+        if matches!(input, Input::Up(_)) && matches!(self.link.phase(), Phase::Closed { .. }) {
+            self.held.clear();
+            return Ok(());
+        }
         if !self.ready()? {
             self.unsupported += 1;
             return Ok(());
@@ -374,6 +396,8 @@ type DefaultLink = NullLink;
 
 pub struct Sink {
     core: Core<DefaultLink>,
+    #[cfg(target_os = "linux")]
+    clipboard: Option<super::clipboard::portal::Client>,
 }
 
 impl Sink {
@@ -386,6 +410,8 @@ impl Sink {
         let link = NullLink;
         Ok(Sink {
             core: Core::new(link, Mapping::keymap()),
+            #[cfg(target_os = "linux")]
+            clipboard: None,
         })
     }
 
@@ -394,12 +420,30 @@ impl Sink {
         clipboard: Option<super::clipboard::portal::Client>,
     ) -> io::Result<Self> {
         Ok(Self {
-            core: Core::new(os::OsLink::spawn(clipboard)?, Mapping::keymap()),
+            core: Core::new(os::OsLink::spawn(clipboard.clone())?, Mapping::keymap()),
+            clipboard,
         })
     }
 }
 
 impl InputSink for Sink {
+    #[cfg(target_os = "linux")]
+    fn remote_input_status(&self) -> Option<RemoteInputStatus> {
+        Some(self.core.link.phase().status())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retry_remote_input(&mut self) -> io::Result<()> {
+        if !self.core.link.phase().status().can_retry() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // The compositor released the previous EIS session. Never replay
+        // its key state or clipboard selection into a fresh grant.
+        self.core.finish_cleanup()?;
+        self.core.link = os::OsLink::spawn(self.clipboard.clone())?;
+        Ok(())
+    }
+
     fn caps(&self) -> SinkCaps {
         self.core.caps()
     }
@@ -429,6 +473,27 @@ impl InputSink for Sink {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_a_closed_remote_session_is_retryable() {
+        for phase in [Phase::Pending, Phase::Ready, Phase::Paused] {
+            assert!(!phase.status().can_retry());
+        }
+        for established in [false, true] {
+            let closed = |kind| Phase::Closed { kind, established }.status();
+            assert_eq!(
+                closed(io::ErrorKind::PermissionDenied),
+                RemoteInputStatus::PermissionDenied
+            );
+            assert_eq!(closed(io::ErrorKind::BrokenPipe), RemoteInputStatus::Failed);
+            assert_eq!(
+                closed(io::ErrorKind::Unsupported),
+                RemoteInputStatus::Unsupported
+            );
+            assert!(!closed(io::ErrorKind::Unsupported).can_retry());
+            assert!(closed(io::ErrorKind::TimedOut).can_retry());
+        }
+    }
 
     #[derive(Clone)]
     struct Fake {
@@ -616,6 +681,25 @@ mod tests {
         assert!(!c.cleanup_pending());
         c.finish_cleanup().unwrap();
         assert_eq!(f.sent.lock().unwrap().len(), 1); // hanya press awal
+    }
+
+    #[test]
+    fn compositor_disconnection_completes_pending_key_ups() {
+        let (mut c, f) = core(Phase::Ready, ALL);
+        for control in [Control::Key(4), Control::Button(1)] {
+            c.dispatch(Input::Down(control)).unwrap();
+        }
+        *f.phase.lock().unwrap() = Phase::Closed {
+            kind: io::ErrorKind::BrokenPipe,
+            established: true,
+        };
+        for control in [Control::Key(4), Control::Button(1)] {
+            c.dispatch(Input::Up(control)).unwrap();
+        }
+        assert!(c.held.is_empty());
+        assert!(!c.cleanup_pending());
+        assert!(c.dispatch(Input::Down(Control::Key(4))).is_err());
+        assert_eq!(f.sent.lock().unwrap().len(), 2);
     }
 
     #[test]

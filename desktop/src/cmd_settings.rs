@@ -1,4 +1,4 @@
-//! Perintah pengaturan: settings_get, settings_set, pick_receive_dir.
+//! Perintah pengaturan: settings_get, settings_set, retry_autostart, pick_receive_dir.
 //!
 //! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
@@ -8,7 +8,7 @@
 //!   Validasi nilai baru di batas IPC: `name` 1..=63 byte tanpa karakter kontrol,
 //!   `port` 1..=65535, `receive_dir` jalur absolut tanpa `..`, `chord` sah (`Chord::is_valid`:
 //!   memakai Ctrl, Alt, atau Meta; Shift saja akan memakan ketikan huruf besar di perangkat tujuan).
-//! - `settings_get` -> `state.settings` (snapshot terakhir; `belum_tersedia` bila belum ada).
+//! - `settings_get` -> `state.settings`. Dengan `with_revision`, nilai dan revisi dibaca dari snapshot yang sama.
 //! - `pick_receive_dir` -> `{ path, label }` atau `null` bila dibatalkan; jalur hasil pemilih divalidasi
 //!   (absolut, direktori). Tidak menyimpan apa pun: UI memanggil `settings_set` sesudahnya.
 
@@ -16,15 +16,31 @@ use crate::app_rt::Rt;
 use crate::ipc::{check_abs_path, invalid, to_json, unexpected};
 use serde_json::{json, Value};
 use std::path::Path;
-use tauri_plugin_dialog::DialogExt;
 use tetituts::engine::api::{Chord, EngineCommand, EngineError, Reply, Settings, SettingsPatch};
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
-    let settings = rt
-        .read_state(|state| state.settings.clone())
+pub fn settings_get(
+    rt: tauri::State<'_, Rt>,
+    with_revision: Option<bool>,
+) -> Result<Value, EngineError> {
+    let (settings, revision) = rt
+        .read_state(|state| (state.settings.clone(), state.settings_rev))
         .ok_or_else(crate::ipc::state_unavailable)?;
-    to_json(&settings)
+    if with_revision == Some(true) {
+        Ok(json!({ "settings": settings, "settings_rev": revision }))
+    } else {
+        to_json(&settings)
+    }
+}
+
+/// Retry the last failed OS change. The UI cannot choose a path or a command.
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn retry_autostart<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    rt: tauri::State<'_, Rt>,
+) -> Result<(), EngineError> {
+    let state = rt.state().ok_or_else(crate::ipc::state_unavailable)?;
+    crate::tray::retry_autostart(&app, &state)
 }
 
 fn validate_for(
@@ -121,20 +137,7 @@ pub fn settings_set(
         }
         _ => return Err(invalid("Provide either a settings patch or full settings.")),
     };
-    // Snapshot tersimpan langsung memuat hasil Simpan (tanpa dipancarkan): snapshot yang
-    // dipancarkan ulang sebelum engine menerbitkan yang baru (mis. saat izin OS berubah)
-    // tidak boleh membawa pengaturan lama kembali ke UI. Snapshot tersimpan yang sudah
-    // berevisi sama/lebih tinggi (lebih baru dari Simpan ini) tidak ditimpa.
-    rt.patch_state(|st| {
-        if rev.is_none_or(|r| st.settings_rev < r) {
-            st.clipboard.paused = saved.clipboard_paused;
-            st.settings = saved;
-            if let Some(r) = rev {
-                st.settings_rev = r;
-            }
-        }
-        false
-    });
+    rt.cache_settings(saved, rev);
     Ok(reply)
 }
 
@@ -158,13 +161,15 @@ fn picked(path: Option<std::path::PathBuf>) -> Result<Value, EngineError> {
     Ok(json!({ "path": text, "label": label }))
 }
 
-/// Pemilih folder native. Memblokir thread pool (bukan thread utama; `async`).
-#[tauri::command(async, rename_all = "snake_case")]
-pub fn pick_receive_dir<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
+/// Validate the selected folder before authorizing a settings change.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pick_receive_dir<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
     rt: tauri::State<'_, Rt>,
 ) -> Result<Value, EngineError> {
-    let chosen = app.dialog().file().blocking_pick_folder();
+    let chosen = crate::dialogs::choose(window, crate::dialogs::Pick::Destination)
+        .await?
+        .pop();
     let path = match chosen {
         None => None,
         Some(p) => Some(
@@ -172,10 +177,16 @@ pub fn pick_receive_dir<R: tauri::Runtime>(
                 .map_err(|e| invalid(format!("Invalid selected path: {e}")))?,
         ),
     };
-    if let Some(p) = &path {
-        rt.selections.lock().unwrap().choose_dir(p.clone());
-    }
-    picked(path)
+    let Some(path) = path else {
+        return Ok(Value::Null);
+    };
+    let (reply, path) =
+        tauri::async_runtime::spawn_blocking(move || (picked(Some(path.clone())), path))
+            .await
+            .map_err(|_| invalid("Could not check the receiving folder. Select it again."))?;
+    let reply = reply?;
+    rt.selections.lock().unwrap().choose_dir(path);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -191,11 +202,18 @@ mod tests {
     #[test]
     fn settings_get_returns_state_settings() {
         let h = Harness::new();
-        assert_eq!(settings_get(h.rt()).unwrap_err().code, "belum_tersedia");
+        assert_eq!(
+            settings_get(h.rt(), None).unwrap_err().code,
+            "belum_tersedia"
+        );
         let state = h.set_state();
         assert_eq!(
-            settings_get(h.rt()).unwrap(),
+            settings_get(h.rt(), None).unwrap(),
             serde_json::to_value(&state.settings).unwrap()
+        );
+        assert_eq!(
+            settings_get(h.rt(), Some(true)).unwrap(),
+            json!({ "settings": state.settings, "settings_rev": state.settings_rev })
         );
         assert!(h.sent().is_empty());
     }

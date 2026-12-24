@@ -54,7 +54,10 @@ pub(super) fn bluetooth_error(code: i32) -> io::Result<()> {
             NotConnected,
             "Bluetooth is off or the adapter is unavailable. Turn on Bluetooth.",
         ),
-        2 => (ResourceBusy, "sumber daya Bluetooth sedang dipakai"),
+        2 => (
+            ResourceBusy,
+            "Bluetooth is busy. Wait a moment and try again.",
+        ),
         3 => (NotConnected, "The device is not connected"),
         5 => (PermissionDenied, "Bluetooth is disabled by system policy"),
         6 | 9 => (Unsupported, "The adapter does not support this operation"),
@@ -68,7 +71,7 @@ pub(super) fn bluetooth_error(code: i32) -> io::Result<()> {
         ),
         _ => (Other, "Unknown Bluetooth error"),
     };
-    Err(io::Error::new(kind, format!("ble: {text} (kode {code})")))
+    Err(io::Error::new(kind, format!("ble: {text} (code {code})")))
 }
 
 /// `GattCommunicationStatus` (nilai mentah) -> `Ok` bila Success.
@@ -77,13 +80,13 @@ pub(super) fn comm_status(code: i32, what: &str) -> io::Result<()> {
     let (kind, text) = match code {
         0 => return Ok(()),
         1 => (NotConnected, "The device is unreachable"),
-        2 => (Other, "galat protokol GATT"),
+        2 => (Other, "GATT protocol error"),
         3 => (PermissionDenied, "Access denied"),
         _ => (Other, "Unknown GATT status"),
     };
     Err(io::Error::new(
         kind,
-        format!("ble: {what}: {text} (kode {code})"),
+        format!("ble: {what}: {text} (code {code})"),
     ))
 }
 

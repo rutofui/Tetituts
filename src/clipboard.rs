@@ -244,6 +244,17 @@ impl Clipboard {
         Ok(())
     }
 
+    /// A change in access must never make a previously refused version
+    /// eligible. Record only the live session and leave unrelated work alone.
+    pub(crate) fn decline_version(&mut self, peer: DeviceId, version: u64) {
+        if let Some(&session) = self.sessions.get(&peer) {
+            self.limits
+                .entry((peer, session))
+                .and_modify(|v| *v = (*v).max(version))
+                .or_insert(version);
+        }
+    }
+
     /// Admit and stage one authenticated offer. Order: trusted, paused,
     /// permission, session, focus (unless explicit), size, stale. A newer version
     /// supersedes older ones of the same (source, session) even if cancelled later.

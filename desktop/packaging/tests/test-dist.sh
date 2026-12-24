@@ -115,7 +115,7 @@ if [[ -n "${TETITUTS_DEVHOOKS_BIN:-}" && -x "${TETITUTS_DEVHOOKS_BIN}" ]]; then
   joined=$(printf '%s\n' ${caught[@]+"${caught[@]}"})
   # nit-2: every pattern must bite on a real dev-hooks binary (dev-selftest only exists in debug builds).
   # The fixed list catches a line deleted from hook-markers.txt (the file alone cannot vouch for itself).
-  required=(dev_fixtures selftest_ui_report 'dev-hooks-active\.json' tetituts-selftest 'selftest\.(html|js)' 'TETITUTS_[A-Z_]{3,}')
+  required=(dev_fixtures selftest_ui_report 'dev-hooks-active\.json' tetituts-selftest 'selftest\.(html|js)' '/lib/fixtures\.js' '/lib/native-ipc\.js' 'TETITUTS_[A-Z_]{3,}')
   missed=""
   for m in "${markers[@]}" "${required[@]}"; do
     [[ $m == dev-selftest ]] || grep -qF "contains hook name '$m'" <<<"$joined" || missed+=" $m"

@@ -89,10 +89,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libdbus-1-dev \
+            build-essential binutils pkg-config libssl-dev libdbus-1-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
             libgtk-3-dev libx11-dev libxtst-dev libxi-dev libfuse2 patchelf xdg-utils \
-            desktop-file-utils file xvfb xauth xdotool gnome-keyring
+            desktop-file-utils file xvfb xauth xdotool gnome-keyring at-spi2-core python3-pyatspi python3-xlib
 
       - name: Configure packages
         env:
@@ -108,11 +108,18 @@ jobs:
               '/usr/share/doc/libayatana-appindicator3-1/copyright': '/usr/share/doc/libayatana-appindicator3-1/copyright',
             } } };
           }
+          if (process.platform === 'win32') {
+            bundle.windows = { nsis: { installerHooks: null } };
+          }
           if (process.platform === 'darwin') {
             bundle.macOS = { signingIdentity: '-' };
           }
           const config = {
             version: process.env.VERSION,
+            // NSIS install paths and Debian application files also depend on
+            // the product and executable names. Leave the regular app intact.
+            productName: "Tetituts-QA",
+            mainBinaryName: "tetituts-qa",
             identifier: "local.tetituts.desktop.qa",
             bundle,
           };
@@ -131,11 +138,24 @@ jobs:
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
 
+      - name: Verify the test build's runtime UI assets
+        working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          exe=tetituts-qa
+          flags=()
+          case "$TARGET" in
+            universal-apple-darwin) flags+=(--universal) ;;
+            x86_64-pc-windows-msvc) exe=tetituts-qa.exe ;;
+          esac
+          python3 -B packaging/verify_ui_assets.py "${flags[@]}" "target/$TARGET/release/$exe"
+
       - name: Launch the Linux Debian package and extracted AppImage
         if: runner.os == 'Linux'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION"
+        run: dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION" local.tetituts.desktop.qa
 
       - name: Record test package SHA-256 hashes
         env:
@@ -169,7 +189,7 @@ jobs:
         if: ${{ !inputs.linux_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Tetituts-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          name: Tetituts-QA-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
           path: |
             desktop/target/${{ matrix.target }}/release/bundle/test-package.json
             desktop/target/${{ matrix.target }}/release/bundle/dmg/*.dmg

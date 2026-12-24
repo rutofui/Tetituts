@@ -12,6 +12,17 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub(crate) fn begin_with_progress(
+        _: &Path,
+        _: ValidatedManifest,
+        _: Vec<[u8; 32]>,
+        _: u64,
+        _: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
+        _: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(crate) fn begin_recorded(
         _: &Path,
         _: ValidatedManifest,
@@ -56,6 +67,16 @@ impl Receiver {
 
     pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
         Vec::new()
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn publish_with_progress(
+        &mut self,
+        actions: &[(u32, PublishAction)],
+        authorize: impl FnMut() -> io::Result<()>,
+        _: impl FnMut(u32),
+    ) -> io::Result<Vec<(u32, PublishOutcome)>> {
+        self.publish_entries(actions, authorize)
     }
 
     pub fn publish_entries(

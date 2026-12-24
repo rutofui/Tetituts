@@ -15,20 +15,34 @@ On `DragEnter`, the probe checks `MK_LBUTTON` and the current button state, requ
 
 Both modes read names only. The probe leaves the source intact. It performs no file-content reads, destination folder selection, file writes, or input injection. Once the cursor leaves the probe, the target under the cursor controls the next drop.
 
+## Build on Windows x64
+
+From the repository root, use a Windows Rust toolchain with the MSVC build tools. These commands build the standalone example and print its checksum. They leave Explorer and the running app alone.
+
+```powershell
+cargo build --locked --manifest-path platform/windows/Cargo.toml --example drag_probe
+if ($LASTEXITCODE -ne 0) { throw "The Windows probe did not build." }
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "platform/windows/target" }
+$probe = Join-Path $target "debug/examples/drag_probe.exe"
+Get-FileHash -LiteralPath $probe -Algorithm SHA256
+```
+
+Keep the checksum with the operator's results. The example compiled on Windows x64 with the locked dependencies. The hover and cancellation trials still need a separate interactive run.
+
 ## Build from a Mac
 
 Use the Rust target `x86_64-pc-windows-gnu`. Linking requires a MinGW-w64 x86-64 host toolchain with `x86_64-w64-mingw32-dlltool` and the GCC linker. Run from the checkout root.
 
 ```sh
-rtk proxy /Users/ahmadluthfi/.codex/skills/orchestrator/scripts/jalankan-aman.sh --label WS-5/explorer -- rtk proxy cargo check -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
-rtk proxy /Users/ahmadluthfi/.codex/skills/orchestrator/scripts/jalankan-aman.sh --label WS-5/explorer -- rtk proxy cargo build -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
+cargo check -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
+cargo build -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
 ```
 
 With the default target directory, the build produces `platform/windows/target/x86_64-pc-windows-gnu/debug/examples/drag_probe.exe`. Record its SHA-256 when handing off the binary. The Mac build for this run stopped before linking because `dlltool` was unavailable.
 
-## HYPE-R operator session
+## Interactive Explorer session
 
-The physical session requires the binary and approval to run the probe. Automated builds and tests on HYPE-R are waiting for the Windows safety wrapper.
+Run these checks only in a dedicated test folder. The log contains full paths. Use disposable files and review the log before sharing it.
 
 1. Use an interactive Windows 11 desktop with a physical mouse whose primary button is on the left. Run Explorer and the probe with standard user privileges. Record the Windows build, binary SHA-256, and display layout. Create a test folder with local files, a multi-file selection, and a folder with a Unicode name. Record the initial paths and file hashes. The probe prints the full names in its log.
 2. From PowerShell in the binary directory, run `.\drag_probe.exe copy | Tee-Object copy.log`. Drag the selection from Explorer to the blank space below the probe window's title. Hold the mouse button and stop moving. Compare the full path list with the selection while **still holding the button**. Confirm that DragEnter runs on the STA thread and that `held_before=true`, `held_after=true`, and `hover_effect=1`. Then release the button over the blank space and record `Drop … effect=NONE`.

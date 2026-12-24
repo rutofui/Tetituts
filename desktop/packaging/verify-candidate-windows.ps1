@@ -17,6 +17,8 @@ Invoke-Checked $setup[0].FullName '/S' 0
 $appDir = Join-Path $env:LOCALAPPDATA 'Tetituts'
 $app = Join-Path $appDir 'tetituts-desktop.exe'
 Test-Publisher $app
+python -B (Join-Path $PSScriptRoot 'verify_ui_assets.py') $app
+if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed the UI asset check' }
 $info = (Get-Item -LiteralPath $app).VersionInfo
 if ("$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart)" -ne $env:VERSION) {
     throw 'Installed executable product version mismatch'

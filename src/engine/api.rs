@@ -36,6 +36,7 @@ use std::any::Any;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +54,11 @@ pub use crate::proto::{
     LEASE_SLOW_DEFAULT,
 };
 pub use file_edge::{DragNotice, FileEdge, FileOptions};
+
+/// The sender and the receiving file manager share a confirmation window
+/// after button-up. A live preview has a shorter heartbeat timeout.
+pub const FOLDER_DROP_WAIT: Duration = Duration::from_secs(5);
+pub const FOLDER_PREVIEW_IDLE: Duration = Duration::from_secs(2);
 
 /// Alias nama K-4: tampilan konflik = `layout_doc::Conflict`.
 pub type ConflictView = Conflict;
@@ -192,10 +198,10 @@ impl EngineConfig {
 mod settings_patch;
 pub use settings_patch::{SettingEdit, SettingsPatch};
 
-/// Fitur eksperimental. Semua mati secara bawaan.
+/// Desktop integrations require an explicit choice on this computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Experimental {
+pub struct Integrations {
     pub drag_native: bool,
     pub ble: bool,
     pub wayland: bool,
@@ -216,7 +222,6 @@ impl DesktopSession {
     /// macOS emits Caps Lock as flagsChanged, not a normal key down.
     pub fn unsupported_return_keys(self) -> &'static [&'static str] {
         match self {
-            Self::Windows => &["Pause"],
             Self::Macos => &[
                 "CapsLock",
                 "Pause",
@@ -227,10 +232,7 @@ impl DesktopSession {
                 "F23",
                 "F24",
             ],
-            Self::X11 => &[
-                "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
-            ],
-            Self::Wayland | Self::Headless => &[],
+            Self::Windows | Self::X11 | Self::Wayland | Self::Headless => &[],
         }
     }
 
@@ -297,7 +299,10 @@ pub struct Settings {
     #[serde(skip_serializing_if = "is_true")]
     pub diagnostics: bool,
     pub autostart: bool,
-    pub experimental: Experimental,
+    // Preserve the settings.json and K-5 wire key so a rollback also keeps
+    // all three choices. The key is not a release or capability status.
+    #[serde(rename = "experimental", alias = "integrations")]
+    pub integrations: Integrations,
     /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
     /// Tidak diserialkan selagi mati agar berkas/fixture lama tetap identik.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -311,7 +316,7 @@ fn is_true(on: &bool) -> bool {
 impl Settings {
     /// Nilai bawaan keamanan: `listening` hidup; `controller`,
     /// `auto_accept_files`, `autostart`, `clipboard_paused`, `shared_pointer`
-    /// dan semua `experimental` mati.
+    /// dan semua integrasi mati.
     pub fn secure_defaults(name: impl Into<String>, port: u16, receive_dir: PathBuf) -> Self {
         Settings {
             version: SETTINGS_VERSION,
@@ -325,7 +330,7 @@ impl Settings {
             auto_accept_files: false,
             diagnostics: true,
             autostart: false,
-            experimental: Experimental::default(),
+            integrations: Integrations::default(),
             shared_pointer: false,
         }
     }
@@ -360,8 +365,16 @@ pub struct PeerRecord {
     /// Bawaan: mati.
     #[serde(default)]
     pub swap_ctrl_cmd: bool,
+    /// This new pairing has not received its first Hello or an explicit
+    /// keyboard preference yet. Absent on older, already configured peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_peer_os: bool,
     #[serde(default, skip_serializing_if = "FileOptions::disabled")]
     pub files: FileOptions,
+    /// Kept outside the older, strict FileOptions structure. Older apps
+    /// must ignore a release-only edge, never convert it to a contact send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release_at_edge: bool,
     /// Pairing belum selesai dikonfirmasi.
     #[serde(default)]
     pub pending: bool,
@@ -438,6 +451,9 @@ impl EngineError {
     /// Engine belum berjalan (kerangka WS-00 / `EngineHandle::disconnected`).
     pub fn not_available() -> Self {
         Self::new(codes::NOT_AVAILABLE, "The engine is unavailable.")
+    }
+    pub fn bluetooth_unavailable() -> Self {
+        Self::new("ble", "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find devices in Network to retry.")
     }
     pub fn stopped() -> Self {
         Self::new(codes::ENGINE_STOPPED, "The engine has stopped.")
@@ -563,6 +579,15 @@ pub struct BroadcastMember {
     pub monitor: u16,
 }
 
+/// The user reviewed this monitor on this connection. Only the existing
+/// peer-local monitor index is transmitted to the receiving computer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayReview {
+    pub session: String,
+    pub monitor_id: String,
+}
+
 impl From<BroadcastMember> for (DeviceId, u16) {
     fn from(m: BroadcastMember) -> Self {
         (m.peer, m.monitor)
@@ -615,6 +640,18 @@ pub struct PairingRequest {
     pub shared_pointer: bool,
 }
 
+/// A desktop edit replaces only the group the user reviewed. Compare
+/// against the actor's current copy before committing or changing access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerEdit {
+    Permissions(SettingEdit<Perms>),
+    Connection {
+        auto_connect: SettingEdit<bool>,
+        swap_ctrl_cmd: SettingEdit<bool>,
+    },
+    Files(SettingEdit<FileOptions>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
     GetEdgeAttempts,
@@ -624,11 +661,26 @@ pub enum EngineCommand {
     ReleaseLifecycle(u64),
     ShutdownLifecycle(u64),
     SetListening(bool),
+    /// Retry the reviewed port only while incoming connections remain enabled.
+    RetryListening(u16),
+    /// Restart advertising on the active listener without rebinding TCP.
+    RetryBluetooth,
     /// Jendela 60 detik, aksi eksplisit.
     OpenPairing,
     ClosePairing,
+    /// Re-emit the current comparison and review to a reloaded local UI.
+    RefreshPairing,
     PairWith {
         endpoint: Endpoint,
+    },
+    /// Local UI approval. A first pairing expects no saved permissions.
+    /// A repeat pairing must include exactly the grants displayed for review.
+    AcceptPairing {
+        attempt: u64,
+        before: Option<Perms>,
+        perms: Perms,
+        make_controller: bool,
+        request: Option<PairingRequest>,
     },
     /// Disimpan atomik bersama entri kepercayaan.
     ConfirmPairing {
@@ -646,6 +698,10 @@ pub enum EngineCommand {
     },
     Forget {
         peer: DeviceId,
+    },
+    EditPeer {
+        peer: DeviceId,
+        edit: PeerEdit,
     },
     SetPerms {
         peer: DeviceId,
@@ -682,15 +738,28 @@ pub enum EngineCommand {
         request_id: u64,
     },
     TakeOver,
+    /// Restart only an enabled input adapter whose last attempt failed.
+    RetryCapture,
+    /// Request access again after the desktop closed or denied a session.
+    RetryRemoteInput,
     /// `members`: (peer, indeks monitor tujuan).
     BroadcastStart {
         members: Vec<(DeviceId, u16)>,
+        mode: Mode,
+    },
+    BroadcastReviewed {
+        members: Vec<(BroadcastMember, DisplayReview)>,
         mode: Mode,
     },
     BroadcastStop,
     ClipboardSend {
         peer: DeviceId,
     },
+    ClipboardSendOnSession {
+        peer: DeviceId,
+        session: u64,
+    },
+    /// Returns `SettingsPatched` with the revision of this clipboard policy.
     ClipboardPause(bool),
     SendFiles {
         peer: DeviceId,
@@ -702,6 +771,13 @@ pub enum EngineCommand {
         peer: DeviceId,
         paths: Vec<PathBuf>,
         relayed: bool,
+    },
+    /// A desktop draft reviewed on one connection with a visible folder label.
+    SendReviewedFiles {
+        peer: DeviceId,
+        paths: Vec<PathBuf>,
+        via: Option<RelayRoute>,
+        review: FileReview,
     },
     /// Local-only commands. No webview can provide a destination path.
     SendGesture {
@@ -742,10 +818,17 @@ pub enum EngineCommand {
         offer: OfferId,
     },
     BrowseLan(bool),
+    /// Restart an empty search explicitly requested by the user.
+    RefreshLan,
     BrowseBle(bool),
     ProbeTailscale,
     Diagnose {
         endpoint: String,
+    },
+    /// A desktop check that may overlap an earlier check of the same address.
+    RequestDiagnosis {
+        endpoint: String,
+        request_id: u64,
     },
     UpdateSettings(Settings),
     PatchSettings(Box<SettingsPatch>),
@@ -811,6 +894,8 @@ pub enum TransferState {
         why: String,
     },
     Cancelled,
+    /// An offer was turned down before any file data was sent.
+    Declined,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +1024,7 @@ pub struct PeerRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<bool>,
     pub kind: RouteKind,
+    /// Control lease timing, which can be conservative even for a direct path.
     pub class: RouteClass,
 }
 
@@ -955,6 +1041,10 @@ pub struct PeerView {
     /// Local connection generation. Never taken from a WebView or a peer.
     #[serde(skip)]
     pub edge_session: Option<u64>,
+    /// Opaque connection revision for review in the desktop. The actor checks
+    /// it against the live session, never as an authority to send anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     #[serde(with = "hexid::id32")]
     pub id: DeviceId,
     pub name: String,
@@ -980,6 +1070,14 @@ pub struct PeerView {
     /// Aditif; dihilangkan dari JSON bila `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub connecting: bool,
+}
+
+/// The label is display metadata only. Never interpret it as a path.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReview {
+    pub session: String,
+    pub receive_label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1100,6 +1198,10 @@ pub struct PartialTransfer {
     pub total: usize,
     /// Only entries whose publication is final.
     pub entries: Vec<EntryResult>,
+    /// Top-level names still pending when publication stopped. These are
+    /// local display data only, never receipts for opening or dragging files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1110,14 +1212,53 @@ pub struct OfferReview {
     pub entries: Vec<(String, u64)>,
 }
 
+/// Local preparation, before any offer or file bytes have been sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparationProgress {
+    pub entries: u32,
+    pub checked: u64,
+    /// Unknown while enumerating the selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// Manifest entries staged at the destination before opening the data channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationProgress {
+    pub prepared: u32,
+    pub total: u32,
+}
+
+/// Decisions completed in the current local save pass. Counts include
+/// conflicts and skipped items. Only the final outcomes confirm a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveProgress {
+    pub processed: u32,
+    pub total: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<PreparationProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_progress: Option<DestinationProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saving: Option<SaveProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<OfferReview>,
     #[serde(with = "hexid::id16")]
     pub offer: OfferId,
     #[serde(with = "hexid::id32")]
     pub peer: DeviceId,
+    /// Original sender when receiving, final recipient when sending or
+    /// forwarding. `peer` remains the adjacent device on this connection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hexid::id32_opt"
+    )]
+    pub counterparty: Option<DeviceId>,
     pub direction: TransferDirection,
     /// Ringkasan tampil (nama berkas pertama atau "3 berkas").
     pub label: String,
@@ -1199,6 +1340,8 @@ pub enum ClipboardStatus {
     Applied,
     TooLarge,
     Failed,
+    /// The requested text did not arrive. The local clipboard was left intact.
+    TimedOut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1239,6 +1382,37 @@ pub enum PairingClosedReason {
     Paired,
 }
 
+/// UI deadline for a specific local decision, in Unix milliseconds.
+/// A delayed request starts its own review period on the receiving computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingDeadline {
+    pub attempt: u64,
+    pub until: u64,
+}
+
+/// A compact account of one local attempt. Never include a code, endpoint,
+/// device identity, access choices or diagnostic text in this status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingProgress {
+    pub attempt: u64,
+    pub status: PairingStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingStatus {
+    Active,
+    Paired,
+    Rejected,
+    Expired,
+    AccessChanged,
+    #[serde(rename = "gagal_simpan")]
+    SaveFailed,
+    TargetWindowClosed,
+    ConnectionTimeout,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingView {
     /// Milidetik sejak epoch Unix; `null` bila jendela tertutup.
@@ -1248,6 +1422,46 @@ pub struct PairingView {
     /// A local code dialog can remain active after admission closes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_decision: bool,
+    /// Identifies an unanswered incoming comparison even while the other
+    /// device is still choosing access. No code or peer data in snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_attempt: Option<u64>,
+    /// When both directions are open with one peer, compare this attempt
+    /// first. This is a display preference only, never a pairing decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_attempt: Option<u64>,
+    /// One active dial or its most recent final result, including the period
+    /// between local approval and the other computer's final response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing_status: Option<PairingProgress>,
+    /// An incoming decision completes independently of the outgoing slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_result: Option<PairingProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_review: Option<PairingDeadline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing_review: Option<PairingDeadline>,
+}
+
+/// Live capture is distinct from the adapter's static capabilities. An
+/// absent status means capture is disabled (or an older IPC snapshot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureStatus {
+    Starting,
+    Running,
+    PermissionDenied,
+    Failed,
+}
+
+/// Status of local discovery workers. The revision advances even when a
+/// completed check reports exactly the same Tailscale settings as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryView {
+    pub lan_interrupted: bool,
+    pub tailscale_checking: bool,
+    pub tailscale_revision: u32,
 }
 
 /// Snapshot penuh yang diterbitkan engine (dibatasi <= 10 Hz).
@@ -1259,6 +1473,8 @@ pub struct AppState {
     pub peers: Vec<PeerView>,
     pub roster: Vec<RosterView>,
     pub candidates: Vec<CandidateView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryView>,
     pub focus: FocusState,
     /// Latest tagged focus request to finish. Does not imply a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1267,9 +1483,13 @@ pub struct AppState {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub broadcast_finished: u64,
     pub controlled_by: Option<ControlledBy>,
-    /// OS session is locked, asleep or awaiting initial confirmation.
+    /// OS session is locked, asleep, inactive or awaiting confirmation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_input: Option<crate::ports::RemoteInputStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_controllers: Vec<PeerName>,
     pub transfers: Vec<TransferView>,
@@ -1305,12 +1525,15 @@ impl AppState {
             peers: Vec::new(),
             roster: Vec::new(),
             candidates: Vec::new(),
+            discovery: None,
             focus: FocusState::local(),
             focus_request_finished: None,
             broadcast_finished: 0,
             controlled_by: None,
             shared_controllers: Vec::new(),
             session_blocked: false,
+            capture: None,
+            remote_input: None,
             transfers: Vec::new(),
             clipboard: ClipboardView {
                 paused: settings.clipboard_paused,
@@ -1331,6 +1554,12 @@ impl AppState {
                 attempts_left: 0,
                 closed_reason: None,
                 awaiting_decision: false,
+                incoming_attempt: None,
+                preferred_attempt: None,
+                outgoing_status: None,
+                incoming_result: None,
+                incoming_review: None,
+                outgoing_review: None,
             },
             settings,
             support: Vec::new(),
@@ -1386,6 +1615,9 @@ pub enum EngineEvent {
     },
     Diagnosis {
         endpoint: String,
+        /// Echoed only for RequestDiagnosis. Keep untagged IPC payloads unchanged.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         steps: Vec<DiagStep>,
     },
     Notice {
@@ -1473,7 +1705,7 @@ impl EngineHandle {
 
 // ---------------------------------------------------------------- DataDialer dan JobTx
 
-type DialFn = dyn Fn(OfferId) -> io::Result<Connection> + Send + Sync + 'static;
+type DialFn = dyn Fn(OfferId, &AtomicBool) -> io::Result<Connection> + Send + Sync + 'static;
 
 /// Pembuka koneksi data: `open(offer)` = dial + pembuka + `bind_data_with`,
 /// dijalankan di pekerja. `Clone + Send + 'static`.
@@ -1487,11 +1719,29 @@ impl DataDialer {
     where
         F: Fn(OfferId) -> io::Result<Connection> + Send + Sync + 'static,
     {
+        Self::cancellable(move |offer, _| f(offer))
+    }
+
+    pub(crate) fn cancellable<F>(f: F) -> Self
+    where
+        F: Fn(OfferId, &AtomicBool) -> io::Result<Connection> + Send + Sync + 'static,
+    {
         DataDialer { dial: Arc::new(f) }
     }
 
     pub fn open(&self, offer: OfferId) -> io::Result<Connection> {
-        (self.dial)(offer)
+        self.open_cancellable(offer, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn open_cancellable(
+        &self,
+        offer: OfferId,
+        cancel: &AtomicBool,
+    ) -> io::Result<Connection> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        (self.dial)(offer, cancel)
     }
 }
 
@@ -1543,6 +1793,10 @@ pub trait HookHost {
         Caps::empty()
     }
     fn route_class(&self, peer: DeviceId) -> Option<RouteClass>;
+    /// Last accepted fragment of a specific text reply on the active session.
+    fn last_clip_part(&self, _peer: DeviceId, _version: u64) -> Option<Instant> {
+        None
+    }
     fn emit(&mut self, ev: EngineEvent);
     fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)>;
     fn take_drop_folder(&mut self, _peer: DeviceId, _offer: OfferId) -> Option<PathBuf> {
@@ -1616,6 +1870,9 @@ impl<'a> HookCtx<'a> {
     }
     pub fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
         self.host.route_class(peer)
+    }
+    pub(crate) fn last_clip_part(&self, peer: DeviceId, version: u64) -> Option<Instant> {
+        self.host.last_clip_part(peer, version)
     }
     pub fn emit(&mut self, ev: EngineEvent) {
         self.host.emit(ev)
@@ -1739,6 +1996,24 @@ mod tests {
     }
 
     #[test]
+    fn integration_settings_preserve_existing_profiles_and_rollback() {
+        let options = serde_json::json!({"ble":true, "wayland":true, "drag_native":true});
+        for key in ["experimental", "integrations"] {
+            let saved = serde_json::json!({ (key): &options });
+            let settings: Settings = serde_json::from_value(saved).unwrap();
+            assert!(settings.integrations.ble);
+            assert!(settings.integrations.wayland);
+            assert!(settings.integrations.drag_native);
+            let encoded = serde_json::to_value(settings).unwrap();
+            assert_eq!(encoded["experimental"], options);
+            assert!(encoded.get("integrations").is_none());
+        }
+        let partial: Settings = serde_json::from_str(r#"{"experimental":{"ble":true}}"#).unwrap();
+        assert!(partial.integrations.ble);
+        assert!(!partial.integrations.wayland && !partial.integrations.drag_native);
+    }
+
+    #[test]
     fn secure_defaults_match_k7_table() {
         let s = Settings::secure_defaults("mac", DEFAULT_PORT, PathBuf::from("/tmp/r"));
         assert!(s.listening);
@@ -1757,8 +2032,8 @@ mod tests {
         };
         let json = serde_json::to_string(&on).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), on);
-        assert_eq!(s.experimental, Experimental::default());
-        assert!(!s.experimental.drag_native && !s.experimental.ble && !s.experimental.wayland);
+        assert_eq!(s.integrations, Integrations::default());
+        assert!(!s.integrations.drag_native && !s.integrations.ble && !s.integrations.wayland);
         assert_eq!(Settings::default().port, 24832);
         // berkas kosong → bawaan aman
         let parsed: Settings = serde_json::from_str("{}").unwrap();

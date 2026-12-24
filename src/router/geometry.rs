@@ -222,57 +222,91 @@ impl Router {
     fn compute_barriers(&self) -> (Vec<Barrier>, Vec<usize>) {
         let mut list = Vec::new();
         let mut map = Vec::new();
-        if self.method != Method::Barriers {
+        if self.method != Method::Barriers || self.barriers_suspended {
             return (list, map);
         }
         for (i, e) in self.edges.iter().enumerate() {
             if e.src_dev != self.self_hex {
                 continue;
             }
-            let usable = e.dst_dev == self.self_id
-                || (self.reachable(&e.dst_dev)
-                    && self
-                        .monitor_index(&e.dst_dev, &e.edge.destination().monitor)
-                        .is_some());
-            if !usable {
+            // A move to another local display belongs to the compositor.
+            if e.dst_dev == self.self_id
+                || !self.reachable(&e.dst_dev)
+                || self
+                    .monitor_index(&e.dst_dev, &e.edge.destination().monitor)
+                    .is_none()
+            {
                 continue;
             }
             let Some(lm) = self.local_monitor_for_rect(e.src_rect) else {
                 continue;
             };
+            let side = e.edge.side();
+            let vertical = matches!(side, Side::Left | Side::Right);
             let seg = e.edge.segment();
-            let b = e.edge.boundary();
-            let (x1, y1, x2, y2) = match e.edge.side() {
-                Side::Left => (b - lm.tx, seg.start - lm.ty, b - lm.tx, seg.end - 1 - lm.ty),
-                Side::Right => (
-                    b - 1 - lm.tx,
-                    seg.start - lm.ty,
-                    b - 1 - lm.tx,
-                    seg.end - 1 - lm.ty,
-                ),
-                Side::Top => (seg.start - lm.tx, b - lm.ty, seg.end - 1 - lm.tx, b - lm.ty),
-                Side::Bottom => (
-                    seg.start - lm.tx,
-                    b - 1 - lm.ty,
-                    seg.end - 1 - lm.tx,
-                    b - 1 - lm.ty,
-                ),
+            let (normal, along) = if vertical {
+                (lm.tx, lm.ty)
+            } else {
+                (lm.ty, lm.tx)
             };
-            let (Some(x1), Some(y1), Some(x2), Some(y2)) =
-                (to_i32(x1), to_i32(y1), to_i32(x2), to_i32(y2))
-            else {
-                continue;
+            // Portal barriers lie on the left/top of the named pixel. The
+            // normal coordinate is the boundary itself on all four sides.
+            // Only the segment's second endpoint needs to be inclusive.
+            let boundary = e.edge.boundary() - normal;
+            let Some(b) = to_i32(boundary) else { continue };
+            let outside = if matches!(side, Side::Left | Side::Top) {
+                boundary - 1
+            } else {
+                boundary
             };
-            list.push(Barrier {
-                id: list.len() as u32 + 1,
-                x1,
-                y1,
-                x2,
-                y2,
-            });
-            map.push(i);
+            let mut spans = vec![(seg.start - along, seg.end - along)];
+            for m in &self.local_monitors {
+                let r = os_rect(m);
+                let (x, y, w, h) = if vertical {
+                    (r.x, r.y, r.width, r.height)
+                } else {
+                    (r.y, r.x, r.height, r.width)
+                };
+                if !(x..x + w).contains(&outside) || h == 0 {
+                    continue;
+                }
+                // Only exposed parts of the real desktop perimeter can
+                // receive an InputCapture barrier, even if a second local
+                // display isn't in the user's shared layout.
+                spans = spans
+                    .into_iter()
+                    .flat_map(|(a, b)| [(a, b.min(y)), (a.max(y + h), b)])
+                    .filter(|(a, b)| a < b)
+                    .collect();
+            }
+            for (start, end) in spans {
+                let (Some(a), Some(z)) = (to_i32(start), to_i32(end - 1)) else {
+                    continue;
+                };
+                let (x1, y1, x2, y2) = if vertical { (b, a, b, z) } else { (a, b, z, b) };
+                list.push(Barrier {
+                    id: list.len() as u32 + 1,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                });
+                map.push(i);
+            }
         }
         (list, map)
+    }
+
+    /// A locked session must not grab the pointer, even briefly. Keep tracking
+    /// layout changes while paused and install only the current edges on resume.
+    #[cfg(feature = "net")]
+    pub(crate) fn suspend_barriers(&mut self, suspend: bool) -> Vec<RouterOut> {
+        let mut out = Vec::new();
+        if self.barriers_suspended != suspend {
+            self.barriers_suspended = suspend;
+            self.apply_barriers(false, &mut out);
+        }
+        out
     }
 
     pub(super) fn apply_barriers(&mut self, force: bool, out: &mut Vec<RouterOut>) {

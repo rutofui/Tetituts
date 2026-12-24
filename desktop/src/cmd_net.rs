@@ -5,6 +5,7 @@
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `on`: `bool`.
+//! - `request_id` (`diagnose`): optional positive JavaScript safe integer.
 //! - `endpoint` (`diagnose`): `String` berisi host, IP, atau `host:port`, sama dengan
 //!   `EngineCommand::Diagnose { endpoint: String }` dan `fixtures/ipc/event_diagnosis.json`
 //!   (diagnostik bertahap nama -> TCP -> TLS butuh teks alamat, bukan `Endpoint`).
@@ -16,13 +17,23 @@ use tetituts::engine::api::{EngineCommand, EngineError, DEFAULT_PORT};
 use tetituts::routes::RouteTarget;
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn lan_browse(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
-    browse_lan(&rt, on, discovery_env_disabled())
+pub fn lan_browse(
+    rt: tauri::State<'_, Rt>,
+    on: bool,
+    refresh: Option<bool>,
+) -> Result<(), EngineError> {
+    browse_lan(&rt, on, refresh.unwrap_or(false), discovery_env_disabled())
 }
 
-fn browse_lan(rt: &Rt, on: bool, disabled: bool) -> Result<(), EngineError> {
+fn browse_lan(rt: &Rt, on: bool, refresh: bool, disabled: bool) -> Result<(), EngineError> {
     if disabled {
         return Ok(());
+    }
+    if refresh {
+        if !on {
+            return Err(invalid("Turn on discovery before searching again."));
+        }
+        return rt.done(EngineCommand::RefreshLan);
     }
     rt.done(EngineCommand::BrowseLan(on))
 }
@@ -66,9 +77,20 @@ pub(crate) fn validate_ip_endpoint(endpoint: &str) -> Result<(), EngineError> {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn diagnose(rt: tauri::State<'_, Rt>, endpoint: String) -> Result<(), EngineError> {
+pub fn diagnose(
+    rt: tauri::State<'_, Rt>,
+    endpoint: String,
+    request_id: Option<u64>,
+) -> Result<(), EngineError> {
     validate_ip_endpoint(&endpoint)?;
-    rt.done(EngineCommand::Diagnose { endpoint })
+    rt.done(match request_id {
+        None => EngineCommand::Diagnose { endpoint },
+        Some(request_id @ 1..=9_007_199_254_740_991) => EngineCommand::RequestDiagnosis {
+            endpoint,
+            request_id,
+        },
+        Some(_) => return Err(invalid("Invalid connection check ID.")),
+    })
 }
 
 #[cfg(test)]
@@ -79,20 +101,43 @@ mod tests {
     #[test]
     fn commands_are_forwarded() {
         let h = Harness::new();
-        lan_browse(h.rt(), true).unwrap();
+        lan_browse(h.rt(), true, None).unwrap();
+        lan_browse(h.rt(), true, Some(true)).unwrap();
+        assert!(lan_browse(h.rt(), false, Some(true)).is_err());
         ble_browse(h.rt(), false).unwrap();
         tailscale_probe(h.rt()).unwrap();
-        diagnose(h.rt(), "192.0.2.1:24832".into()).unwrap();
+        diagnose(h.rt(), "192.0.2.1:24832".into(), None).unwrap();
         assert_eq!(
             h.sent(),
             vec![
                 EngineCommand::BrowseLan(true),
+                EngineCommand::RefreshLan,
                 EngineCommand::BrowseBle(false),
                 EngineCommand::ProbeTailscale,
                 EngineCommand::Diagnose {
                     endpoint: "192.0.2.1:24832".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn connection_check_ids_are_exact_and_optional() {
+        let h = Harness::new();
+        let endpoint = "mac.local:24832".to_owned();
+        for invalid_id in [0, 1 << 53, u64::MAX] {
+            assert!(diagnose(h.rt(), endpoint.clone(), Some(invalid_id)).is_err());
+        }
+        assert!(diagnose(h.rt(), String::new(), Some(1)).is_err());
+        for id in [1, (1 << 53) - 1] {
+            diagnose(h.rt(), endpoint.clone(), Some(id)).unwrap();
+        }
+        assert_eq!(
+            h.sent(),
+            [1, (1 << 53) - 1].map(|request_id| EngineCommand::RequestDiagnosis {
+                endpoint: endpoint.clone(),
+                request_id,
+            })
         );
     }
 
@@ -113,7 +158,7 @@ mod tests {
                 continue;
             }
             let endpoint = Endpoint::Ip(input.into());
-            let check = diagnose(h.rt(), input.into());
+            let check = diagnose(h.rt(), input.into(), None);
             let pair = pair_with(h.rt(), endpoint.clone());
             if canonical.is_some() {
                 check.unwrap();
@@ -145,10 +190,10 @@ mod tests {
     #[test]
     fn browse_lan_skips_engine_when_disabled_and_forwards_otherwise() {
         let h = Harness::new();
-        browse_lan(&h.rt(), true, true).unwrap();
-        browse_lan(&h.rt(), false, true).unwrap();
+        browse_lan(&h.rt(), true, true, true).unwrap();
+        browse_lan(&h.rt(), false, false, true).unwrap();
         assert!(h.sent().is_empty());
-        browse_lan(&h.rt(), true, false).unwrap();
+        browse_lan(&h.rt(), true, false, false).unwrap();
         assert_eq!(h.sent(), vec![EngineCommand::BrowseLan(true)]);
     }
 }

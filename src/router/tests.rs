@@ -12,6 +12,7 @@ const LIFETIME: Duration = Duration::from_millis(750);
 fn params(connection: u64) -> PeerParams {
     PeerParams {
         connection,
+        input_ready: true,
         pointer_absolute: true,
         grant_timeout: GRANT,
         lease_lifetime: LIFETIME,
@@ -514,6 +515,151 @@ fn barrier_rig() -> (Rig, u32, Vec<Barrier>) {
         })
         .expect("SetBarriers");
     (rig, rev, barriers)
+}
+
+fn readiness(ready: bool) -> RouterIn {
+    RouterIn::PeerOnline {
+        peer: B,
+        params: PeerParams {
+            input_ready: ready,
+            pointer_absolute: ready,
+            ..params(1)
+        },
+    }
+}
+
+#[test]
+fn live_availability_pauses_only_the_destination_edges_until_it_can_receive_input() {
+    let mut rig = Rig::observe();
+    rig.send(readiness(false));
+    assert!(requests(&rig.push_right(320)).is_empty());
+    let focus = rig.send(RouterIn::Focus(FocusTarget::Peer(B)));
+    assert!(requests(&focus).is_empty());
+    assert!(focus
+        .iter()
+        .any(|o| matches!(o, RouterOut::Unavailable { .. })));
+    assert!(rig.r.is_local());
+    rig.send(readiness(true));
+    assert_eq!(requests(&rig.push_right(320)).len(), 1);
+    let (mut rig, rev, barriers) = barrier_rig();
+    let paused = rig.send(readiness(false));
+    assert!(paused
+        .iter()
+        .any(|o| matches!(o,RouterOut::SetBarriers{barriers:b,..} if b.is_empty())));
+    let resumed = rig.send(readiness(true));
+    assert!(resumed
+        .iter()
+        .any(|o| matches!(o,RouterOut::SetBarriers{rev:r,barriers:b} if *r!=rev && *b==barriers)));
+}
+
+#[test]
+fn live_availability_loss_only_removes_the_affected_broadcast_member() {
+    let mut rig = Rig::observe();
+    let pending = requests(&rig.send(RouterIn::BroadcastStart {
+        members: vec![(B, 0), (C, 0)],
+        mode: Mode::Both,
+    }));
+    for &(peer, req, _) in &pending {
+        rig.lease(peer, req, LeaseEvent::Granted);
+    }
+    assert_eq!(
+        rig.r.focus(),
+        FocusView::Broadcast {
+            members: vec![B, C]
+        }
+    );
+    let lost = rig.send(readiness(false));
+    assert_eq!(ends(&lost), [(B, pending[0].1)]);
+    assert_eq!(rig.r.focus(), FocusView::Broadcast { members: vec![C] });
+    assert!(requests(&rig.send(readiness(true))).is_empty());
+    assert_eq!(rig.r.focus(), FocusView::Broadcast { members: vec![C] });
+}
+
+#[test]
+fn live_availability_loss_cancels_pending_and_active_control_on_the_same_connection() {
+    for granted in [false, true] {
+        let mut rig = Rig::observe();
+        let req = requests(&rig.push_right(320))[0].1;
+        if granted {
+            rig.lease(B, req, LeaseEvent::Granted);
+            rig.input(Input::Down(KEY_A));
+        }
+        let stopped = rig.send(readiness(false));
+        assert!(rig.r.is_local());
+        assert_eq!(ends(&stopped), [(B, req)]);
+        if granted {
+            assert!(sends(&stopped).contains(&(B, Input::Up(KEY_A))));
+        }
+        assert!(ends(&rig.send(readiness(false))).is_empty());
+        rig.send(readiness(true));
+        rig.lease(B, req, LeaseEvent::Granted);
+        assert!(rig.r.is_local());
+    }
+}
+
+#[test]
+fn portal_barriers_follow_outer_pixel_boundaries_on_every_side() {
+    for (x, y, expected) in [
+        (-800, 0, (-125, 20, -125, 619)),
+        (800, 0, (675, 20, 675, 619)),
+        (0, -600, (-125, 20, 674, 20)),
+        (0, 600, (-125, 620, 674, 620)),
+    ] {
+        let mut rig = Rig::barriers();
+        rig.send(RouterIn::LayoutApplied {
+            geometry: Geometry::new(vec![
+                mon(A, "a0", 0, 0, 800, 600),
+                mon(B, "b0", x, y, 800, 600),
+            ])
+            .unwrap(),
+            local_monitors: vec![info("a0", -125, 20, 800, 600, true)],
+            peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 800, 600, true)])]),
+        });
+        assert_eq!(rig.r.barriers_cur.len(), 1);
+        let b = rig.r.barriers_cur[0];
+        assert_eq!((b.x1, b.y1, b.x2, b.y2), expected);
+    }
+}
+
+#[test]
+fn portal_barriers_never_obstruct_a_neighbouring_local_display() {
+    let mut rig = Rig::barriers();
+    // The desktop has a second monitor, even when not placed in our layout.
+    let layout = |extra| RouterIn::LayoutApplied {
+        geometry: Geometry::new(vec![
+            mon(A, "a0", 0, 0, 800, 600),
+            mon(B, "b0", 800, 0, 800, 600),
+        ])
+        .unwrap(),
+        local_monitors: vec![info("a0", -800, 0, 800, 600, true), extra],
+        peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 800, 600, true)])]),
+    };
+    rig.send(layout(info("a1", 0, 200, 600, 200, false)));
+    let spans: Vec<_> = rig
+        .r
+        .barriers_cur
+        .iter()
+        .map(|b| (b.id, b.x1, b.y1, b.y2))
+        .collect();
+    assert_eq!(spans, [(1, 0, 0, 199), (2, 0, 400, 599)]);
+    assert_eq!(rig.r.barrier_edges.len(), 2);
+    assert_eq!(rig.r.barrier_edges[0], rig.r.barrier_edges[1]);
+    rig.send(layout(info("a1", 0, 0, 600, 600, false)));
+    assert!(rig.r.barriers_cur.is_empty());
+}
+
+#[test]
+fn portal_returns_inside_the_desktop_even_if_activated_outside_it() {
+    let (mut rig, rev, _) = barrier_rig();
+    let out = rig.send(RouterIn::Captured(Captured::Activated {
+        rev,
+        activation: 7,
+        barrier: 1,
+        x: 2020,
+        y: 200,
+    }));
+    assert_eq!(requests(&out).len(), 1);
+    assert_eq!(rig.r.home, Some((2019, 200)));
 }
 
 /// `restore_local` mengosongkan `stale`: tuts yang ditahan saat B->C lalu gagal (Denied)

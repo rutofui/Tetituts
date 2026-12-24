@@ -11,8 +11,8 @@
 //! Perilaku (kecocokan-port kolom wl):
 //! - `caps()` = `{pointer_observe: false, barriers: true}` HANYA bila antarmuka portal InputCapture
 //!   ada dan mengiklankan Keyboard+Pointer (probe di utas latar sejak `new`, `caps` tidak menunggu;
-//!   hanya jawaban probe yang di-cache, tenggat habis tidak, agar portal yang lambat bangun saat
-//!   startup dingin masih terdeteksi pada panggilan berikutnya; KT-8 I1); selain itu
+//!   kegagalan dicoba kembali saat start atau sesudah jeda agar portal yang terlambat
+//!   tersedia juga terdeteksi; KT-8 I1); selain itu
 //!   `{false,false}` dan `start` -> `Unsupported`.
 //! - `start` memblokir sampai dialog portal selesai (U-3(h)); ditolak -> `PermissionDenied`.
 //! - `set_mode(Suppress)` tanpa aktivasi compositor -> `Unsupported`; `Observe` saat aktif =
@@ -21,8 +21,9 @@
 //! - Keputusan `rev`/ZonesChanged/penghalang tertolak: lihat kepala `capture/machine.rs`.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tetituts::ports::{
     Barrier, CaptureControl, CaptureMode, Captured, Chord, InputSource, SourceCaps,
@@ -54,7 +55,10 @@ mod os {
         None
     }
 
-    pub(super) fn start(_events: SyncSender<Captured>) -> io::Result<(Arc<Mutex<Core>>, Link)> {
+    pub(super) fn start(
+        _events: SyncSender<Captured>,
+        _cancel: Arc<AtomicBool>,
+    ) -> io::Result<(Arc<Mutex<Core>>, Link)> {
         Err(super::unsupported("start"))
     }
 }
@@ -71,38 +75,72 @@ fn unsupported(what: &str) -> io::Error {
 
 /// Sumber capture: probe portal di `new`, sesi dibuat saat `start`.
 pub struct Source {
-    caps: OnceLock<bool>,
-    probe: Mutex<Option<Receiver<bool>>>,
+    probe: Mutex<Probe>,
+}
+
+struct Probe {
+    rx: Option<Receiver<bool>>,
+    available: bool,
+    next_check: Instant,
+}
+
+impl Probe {
+    fn new(rx: Option<Receiver<bool>>) -> Self {
+        Self {
+            rx,
+            available: false,
+            next_check: Instant::now() + Duration::from_secs(30),
+        }
+    }
 }
 
 impl Source {
     /// Tidak memblokir dan tidak membuka dialog: probe antarmuka berjalan di utas latar.
     pub fn new() -> io::Result<Source> {
         Ok(Source {
-            caps: OnceLock::new(),
-            probe: Mutex::new(os::spawn_probe()),
+            probe: Mutex::new(Probe::new(os::spawn_probe())),
         })
     }
 
-    /// Hanya jawaban probe yang di-cache; tenggat habis -> `false` sekarang, probe tetap ditunggu
-    /// pada panggilan berikutnya (xdg-desktop-portal diaktifkan D-Bus dan bisa >1 s saat dingin).
-    fn portal_ready(&self, timeout: Duration) -> bool {
+    /// Capability checks never wait for a bus. A user-initiated start may
+    /// retry immediately, even if the startup probe reported no portal.
+    fn portal_ready(&self, start: Option<&AtomicBool>) -> io::Result<bool> {
         use std::sync::mpsc::RecvTimeoutError;
-        if let Some(&v) = self.caps.get() {
-            return v;
-        }
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
-        let v = match probe.as_ref().map(|rx| rx.recv_timeout(timeout)) {
-            Some(Err(RecvTimeoutError::Timeout)) => return false,
-            Some(Ok(v)) => v,
-            // Utas probe mati tanpa jawaban, atau sudah dijawab pemanggil lain (cache terisi).
-            Some(Err(RecvTimeoutError::Disconnected)) | None => {
-                self.caps.get().copied().unwrap_or(false)
-            }
+        if start.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if probe.available {
+            return Ok(true);
+        }
+        if probe.rx.is_none() && (start.is_some() || Instant::now() >= probe.next_check) {
+            *probe = Probe::new(os::spawn_probe());
+        }
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let Some(rx) = probe.rx.as_ref() else {
+            return Ok(false);
         };
-        *probe = None;
-        let _ = self.caps.set(v);
-        v
+        loop {
+            let wait = if let Some(stop) = start {
+                if stop.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now()))
+            } else {
+                Duration::ZERO
+            };
+            match rx.recv_timeout(wait) {
+                Err(RecvTimeoutError::Timeout) if start.is_some() && Instant::now() < deadline => {
+                    continue
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(false),
+                result => {
+                    probe.rx = None;
+                    probe.available = result.unwrap_or(false);
+                    return Ok(probe.available);
+                }
+            }
+        }
     }
 }
 
@@ -110,15 +148,23 @@ impl InputSource for Source {
     fn caps(&self) -> SourceCaps {
         SourceCaps {
             pointer_observe: false,
-            barriers: self.portal_ready(Duration::ZERO),
+            barriers: self.portal_ready(None).unwrap_or(false),
         }
     }
 
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
-        if !self.portal_ready(PROBE_TIMEOUT) {
+        self.start_cancellable(events, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn start_cancellable(
+        &mut self,
+        events: SyncSender<Captured>,
+        cancel: Arc<AtomicBool>,
+    ) -> io::Result<Box<dyn CaptureControl>> {
+        if !self.portal_ready(Some(&cancel))? {
             return Err(unsupported("start (InputCapture portal unavailable)"));
         }
-        let (core, link) = os::start(events)?;
+        let (core, link) = os::start(events, cancel)?;
         Ok(Box::new(Control {
             core,
             link: Some(link),
@@ -314,6 +360,7 @@ mod tests {
         )
         .unwrap();
         c.core().activated(now, Some(4), None, Some(2));
+        c.core().emulating(now, 4);
         c.set_mode(CaptureMode::Suppress).unwrap();
         assert_eq!(c.suppress_started_at(), Some(now));
         c.release(Some(4), None).unwrap();
@@ -360,11 +407,29 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_cold_start_keeps_the_probe_for_a_retry() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Source {
+            probe: Mutex::new(Probe::new(Some(rx))),
+        };
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            s.portal_ready(Some(&cancel)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        tx.send(true).unwrap();
+        assert!(s.caps().barriers);
+        assert_eq!(
+            s.portal_ready(Some(&cancel)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
     fn slow_probe_is_not_cached_as_absent() {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = Source {
-            caps: OnceLock::new(),
-            probe: Mutex::new(Some(rx)),
+            probe: Mutex::new(Probe::new(Some(rx))),
         };
         assert!(!s.caps().barriers, "belum dijawab");
         tx.send(true).unwrap();

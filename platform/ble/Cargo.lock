@@ -800,8 +800,10 @@ dependencies = [
 name = "tetituts-platform-ble"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "block2",
  "dispatch2",
+ "futures-lite",
  "objc2",
  "objc2-core-bluetooth",
  "objc2-foundation",

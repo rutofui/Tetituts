@@ -157,7 +157,14 @@ impl ClipSync {
     /// `ClipResult{applied:false}` bila sesinya hidup). Entri lain ditandai
     /// `withdrawn`; hasil `Ok`-nya nanti dilepas di `publish_result`.
     pub(super) fn withdraw_inflight(&mut self, peer: Option<DeviceId>, out: &mut Vec<Output>) {
-        let affected = |i: &Inflight| peer.is_none_or(|d| d == i.publication.source);
+        self.withdraw_where(|i| peer.is_none_or(|d| d == i.publication.source), out);
+    }
+
+    pub(super) fn withdraw_where(
+        &mut self,
+        affected: impl Fn(&Inflight) -> bool,
+        out: &mut Vec<Output>,
+    ) {
         for active in &mut self.inflight {
             if affected(active) {
                 active.withdrawn = true;
@@ -187,10 +194,27 @@ impl ClipSync {
     }
 
     pub fn tick(&mut self, env: Env) -> Vec<Output> {
+        self.tick_with_progress(env, |_, _| None)
+    }
+
+    pub(crate) fn tick_with_progress(
+        &mut self,
+        env: Env,
+        last_part: impl FnOnce(DeviceId, u64) -> Option<Instant>,
+    ) -> Vec<Output> {
         let mut out = Vec::new();
         self.expire_text_result(env.now, &mut out);
         if let Some(f) = &self.fetch {
-            if env.now.saturating_duration_since(f.since) >= FETCH_TIMEOUT {
+            let elapsed = env.now.saturating_duration_since(f.since);
+            let timed_out = elapsed >= MAX_FETCH_DURATION
+                || (elapsed >= FETCH_TIMEOUT
+                    && match f.source {
+                        Endpoint::Local => true,
+                        Endpoint::Peer(peer) => last_part(peer, f.version).is_none_or(|at| {
+                            env.now.saturating_duration_since(at) >= FETCH_TIMEOUT
+                        }),
+                    });
+            if timed_out {
                 let v = f.version;
                 let local = f.source == Endpoint::Local;
                 self.fetch = None;
@@ -200,7 +224,11 @@ impl ClipSync {
                 }
                 self.jobs.retain(|j| matches!(j, Job::Files { .. }));
                 self.mesh_handled = None;
-                out.push(Output::Status(ClipboardStatus::Failed));
+                out.push(Output::Status(if local {
+                    ClipboardStatus::Failed
+                } else {
+                    ClipboardStatus::TimedOut
+                }));
             }
         }
         if let Some(inf) = self.retry.take() {

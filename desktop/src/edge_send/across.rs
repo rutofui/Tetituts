@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tetituts::{
-    engine::api::{DragNotice, EngineCommand, EngineHandle, FileEdge},
+    engine::api::{
+        DragNotice, EngineCommand, EngineHandle, FileEdge, FOLDER_DROP_WAIT, FOLDER_PREVIEW_IDLE,
+    },
     layout_doc::SideName,
     proto::{FolderGesture as G, OfferId},
 };
@@ -44,7 +46,7 @@ pub(super) fn listen(
             loop {
                 let n = if let Some((_, _, seen)) = &visible {
                     Preview::pump();
-                    if seen.elapsed() >= Duration::from_secs(2) {
+                    if seen.elapsed() >= FOLDER_PREVIEW_IDLE {
                         visible = None;
                         continue;
                     }
@@ -188,7 +190,7 @@ pub(super) fn track(
             .try_iter()
             .any(|n| matches(&n) && n.event == G::Rejected)
         {
-            return Err("Enable drops for this device on the receiver. For Finder, allow Accessibility on the receiving Mac.".into());
+            return Err("The receiver could not start the drop. Check its open folder and drop permissions, then try again.".into());
         }
         let (phase, dx, dy) = gesture.sample();
         let (x, y) = cursor.advance(dx, dy);
@@ -203,7 +205,7 @@ pub(super) fn track(
                 return Err(NO_MOVEMENT.into());
             }
             send(G::Release { x, y })?;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + FOLDER_DROP_WAIT;
             while let Ok(n) =
                 replies.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
@@ -216,7 +218,9 @@ pub(super) fn track(
                 }
             }
             let _ = send(G::Cancel);
-            return Err("The receiving PC did not confirm the drop.".into());
+            return Err(
+                "The receiving computer did not confirm the drop. Nothing was sent.".into(),
+            );
         }
         if dx != 0 || dy != 0 || sent.elapsed() >= Duration::from_millis(250) {
             send(G::Move { x, y })?;

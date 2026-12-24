@@ -663,12 +663,14 @@ fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
 pub fn build_manifest(
     paths: &[PathBuf],
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
-    build_manifest_checked(paths, &mut |_, _| Ok(()))
+    build_manifest_checked(paths, &mut |_, _| Ok(()), None, |_| Ok(()))
 }
 
 pub(crate) fn build_manifest_checked(
     paths: &[PathBuf],
     check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+    normalize: Option<fn(&str) -> String>,
+    check_manifest: impl FnOnce(&ValidatedManifest) -> io::Result<()>,
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
     let mut walker = Walker {
         check,
@@ -711,14 +713,24 @@ pub(crate) fn build_manifest_checked(
         walker.visit(abs.clone(), text.to_owned(), 1)?;
     }
     let Walker {
-        entries,
+        mut entries,
         items: scanned,
         skipped,
         ..
     } = walker;
+    // Only the outgoing manifest uses normalized names. Paths retained
+    // for opening local files must keep their exact filesystem spelling.
+    if let Some(normalize) = normalize {
+        for entry in &mut entries {
+            if !entry.path.is_ascii() {
+                entry.path = normalize(&entry.path);
+            }
+        }
+    }
     let manifest =
         validate(entries).map_err(|e| invalid_input(format!("Invalid manifest: {e:?}")))?;
 
+    check_manifest(&manifest)?;
     let mut items = Vec::with_capacity(scanned.len());
     let mut hashes = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];

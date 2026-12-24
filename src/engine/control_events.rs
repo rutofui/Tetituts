@@ -2,6 +2,7 @@
 
 use super::*;
 
+const TARGET_NOT_READY: &str = "The destination is connected but cannot receive input. Check input access in Settings on that computer.";
 const REPEATED_HELD: &str = "The system still reports a key or button as held. Press and release each mouse button and modifier key once. If this persists, restart the computer to clear it.";
 
 fn edge_text(why: control::EdgeFailure) -> String {
@@ -11,11 +12,16 @@ fn edge_text(why: control::EdgeFailure) -> String {
         Offline => "The destination is offline. Reconnect it and cross again.",
         Mode => "Turn on pointer sharing on both devices to cross here.",
         Display => "The destination display is missing. Check the screen layout.",
-        Denied(reason) => {
-            return format!(
-                "Could not cross because {}. Check the destination and try again.",
-                deny_text(reason)
-            )
+        Denied(DenyReason::Unsupported) => TARGET_NOT_READY,
+        Denied(DenyReason::Locked) => "Unlock the destination computer, then cross again.",
+        Denied(DenyReason::NoPermission) => {
+            "Allow control in Devices on the destination computer, then cross again."
+        }
+        Denied(DenyReason::Busy) => {
+            "The destination is busy. Finish the current control session and try again."
+        }
+        Denied(DenyReason::TakenOver) => {
+            "Control was taken back on the other computer. Wait a moment before crossing again."
         }
         Timeout => "The destination did not answer in time. Check the connection.",
         Layout => "The screen layout changed. Move away from the edge and try again.",
@@ -43,6 +49,7 @@ fn unavailable_text(reason: crate::router::UnavailableReason) -> &'static str {
         R::NoSource => "The input capture source does not support switching devices.",
         R::NoActivation => "The compositor has not activated input capture yet.",
         R::PeerOffline => "The destination device is offline.",
+        R::TargetNotReady => TARGET_NOT_READY,
         R::NoGeometry => "The destination device is not in the layout yet.",
         R::Held => "A key or mouse button is still held down, so control did not switch.",
         R::Busy => "A device switch or broadcast is already in progress.",
@@ -70,6 +77,10 @@ impl Engine {
         match ev {
             CtlEvent::EdgeFailed(why) => self.notice(notice::EDGE_FAILED, edge_text(why)),
             CtlEvent::RepeatedHeld => self.notice(notice::EDGE_FAILED, REPEATED_HELD),
+            CtlEvent::RemoteInput(status) => {
+                self.core.ctl.remote_input = status;
+                self.dirty();
+            }
             CtlEvent::SinkCaps(caps) => {
                 self.core.ctl.set_sink_caps(caps);
                 self.refresh_advertised_caps();
@@ -214,6 +225,10 @@ impl Engine {
     }
 
     fn on_source_state(&mut self, state: SourceState) {
+        use api::CaptureStatus;
+        // Source events arrive asynchronously. A late stop/start must never
+        // override a user's decision to turn capture off.
+        let active = source_runs(&self.core.settings);
         match state {
             SourceState::Recovering => {
                 self.core.source_recovering = true;
@@ -224,36 +239,56 @@ impl Engine {
                 self.notice(notice::SOURCE_RECOVERY, "Local input is available again.");
             }
             SourceState::Started(_) => {
-                self.core.source_perm_lost = false;
+                self.core.capture = active.then_some(CaptureStatus::Running);
                 self.push_layout();
                 self.dirty();
             }
             SourceState::Stopped(reason) => {
-                self.core.source_perm_lost = reason == StopReason::PermissionLost;
-                self.notice(notice::SOURCE_STOPPED, "Input capture stopped.");
+                self.core.capture = active.then_some(if reason == StopReason::PermissionLost {
+                    CaptureStatus::PermissionDenied
+                } else {
+                    CaptureStatus::Failed
+                });
+                if active {
+                    self.notice(
+                        notice::SOURCE_STOPPED,
+                        "Input capture stopped. Retry in Settings → Mouse and keyboard.",
+                    );
+                }
                 self.dirty();
             }
             SourceState::StartFailed(kind) => {
-                if kind == io::ErrorKind::PermissionDenied {
-                    self.core.source_perm_lost = true;
+                if !active {
+                    return;
                 }
+                self.core.capture = Some(if kind == io::ErrorKind::PermissionDenied {
+                    CaptureStatus::PermissionDenied
+                } else {
+                    CaptureStatus::Failed
+                });
                 let wayland = self.core.cfg.desktop.is_some_and(|d| d.wayland);
                 let msg = if wayland && kind == io::ErrorKind::PermissionDenied {
-                    "Wayland input capture was declined. To retry, turn Control other devices off and back on in Settings.".to_string()
+                    "Wayland input capture was declined. Retry in Settings → Mouse and keyboard."
+                        .to_string()
                 } else if wayland && kind == io::ErrorKind::Unsupported {
                     "The Wayland InputCapture portal is unavailable. Check your desktop portal or sign in to an X11 session.".to_string()
                 } else if kind == io::ErrorKind::PermissionDenied {
                     "Enable Input Monitoring in System permissions.".to_string()
                 } else if self.core.source_recovering {
-                    "Input capture did not restart. Turn off device control and pointer sharing in Settings, then enable them again to retry.".to_string()
+                    "Input capture did not restart. Retry in Settings → Mouse and keyboard."
+                        .to_string()
                 } else {
                     format!("Could not start input capture ({kind:?}).")
                 };
                 self.notice(notice::SOURCE_STOPPED, msg);
                 self.dirty();
             }
-            SourceState::Off => self.dirty(),
+            SourceState::Off => {
+                self.core.capture = active.then_some(CaptureStatus::Starting);
+                self.dirty();
+            }
         }
+        self.refresh_advertised_caps();
     }
 
     /// Lease bersama `peer` pada sesi `gen` berakhir (atau sesinya putus).
@@ -331,10 +366,18 @@ impl Engine {
             }
             TargetEvent::SharedFocusEnded { peer, gen } => self.end_shared_focus(peer, gen),
             TargetEvent::LeaseEnded {
-                peer, gen, shared, ..
-            } if shared => self.end_shared_incoming(peer, gen),
-            TargetEvent::LeaseEnded { peer, gen, why, .. } => {
-                if self
+                peer,
+                gen,
+                why,
+                shared,
+                interrupted_button,
+            } => {
+                if shared {
+                    if self.core.shared_incoming.get(&peer) != Some(&gen) {
+                        return;
+                    }
+                    self.end_shared_incoming(peer, gen);
+                } else if self
                     .core
                     .incoming
                     .is_some_and(|(p, g, _)| p == peer && g == gen)
@@ -342,7 +385,7 @@ impl Engine {
                     self.core.incoming = None;
                     self.core.controlled_by = None;
                     self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
-                    if why != EndReason::Released {
+                    if why != EndReason::Released && !interrupted_button {
                         self.notice(
                             notice::LEASE_ENDED,
                             format!(
@@ -351,6 +394,16 @@ impl Engine {
                             ),
                         );
                     }
+                } else {
+                    // A late event from an old connection must not tell the
+                    // user to release buttons during a new control session.
+                    return;
+                }
+                if interrupted_button {
+                    self.notice(
+                        notice::REMOTE_BUTTON_INTERRUPTED,
+                        "Remote control stopped. If a drag is stuck, release the mouse buttons and move the pointer using this computer’s mouse or touchpad.",
+                    );
                 }
             }
             TargetEvent::ApplyFailed(kind) => {

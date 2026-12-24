@@ -143,7 +143,7 @@ impl Net {
         Ok(())
     }
 
-    pub(super) fn start_ble_advert(&mut self) {
+    pub(in crate::engine) fn start_ble_advert(&mut self) {
         let (Some(ble), Some(listening)) = (&self.ble, &self.listening) else {
             return;
         };
@@ -220,8 +220,9 @@ impl Net {
         }
         // Local names are untrusted advertisement data. Never let control
         // characters or empty names disguise another device in the picker.
-        found.name.retain(|c| !c.is_control() && !matches!(c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+        found
+            .name
+            .retain(|c| !crate::engine::settings::invalid_device_name_char(c));
         let name = found.name.trim();
         found.name = name[..name.floor_char_boundary(proto::MAX_NAME_BYTES)]
             .trim_end()

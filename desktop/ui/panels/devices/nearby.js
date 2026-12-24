@@ -1,10 +1,12 @@
+import { liveError } from "../../lib/dom.js";
 import { DEFAULT_PORT, parseManual, sortAddresses } from "../../lib/addresses.js";
-import { createAddressPicker } from "../../lib/discovery.js";
+import { candidatePages, createAddressPicker } from "../../lib/discovery.js";
 import { localOs } from "../../lib/support.js";
+import { pairingProblem } from "../../lib/pairing.js";
 import { SOURCES } from "./labels.js";
 
 export function createNearbyDevices(doc, ctx, { el, btn, attached }, {
-  discovery, pairing, getState, say, sayError,
+  discovery, pairing, getState, say, sayError, showEarlierFailure,
 }) {
   const addressPicker = createAddressPicker(doc);
   const candEl = el("section", { class: "dev-section panel-group", id: "dev-nearby", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
@@ -45,9 +47,17 @@ export function createNearbyDevices(doc, ctx, { el, btn, attached }, {
     const b = btn("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       const ep = c.source === "ble" ? endpoint : list.length ? toEndpoint(addrOf()) : null;
       if (!ep || !attached(b) || pairing.pending()) return;
-      pairing.start(ep, () => say(`Pairing with ${c.name || "this device"}…`))
-        .catch(e => sayError(e?.message || "Could not start pairing."));
+      say("Sending pairing request…", ep);
+      pairing.start(ep, earlier => {
+        if (!earlier) say(`Pairing with ${c.name || "this device"}…`, ep);
+      }, (result, earlier) => {
+        if (result.why !== "unconfirmed") return;
+        const message = pairingProblem(result.why).message;
+        if (earlier) showEarlierFailure(ep, c.name, message);
+        else sayError(message, { panel: "devices" }, ep);
+      }, c.name).catch(e => sayError(e?.message || "Could not start pairing.", undefined, ep));
     });
+    b.setAttribute("aria-label", `${b.textContent} · ${c.name || c.ble_id || "Unnamed device"}`);
     if (!endpoint) { b.disabled = true; b.setAttribute("disabled", ""); }
     const acts = el("div", { class: "dev-actions" });
     if (sel) acts.append(sel);
@@ -55,6 +65,23 @@ export function createNearbyDevices(doc, ctx, { el, btn, attached }, {
     row.append(acts);
     return row;
   }
+
+  const nearby = el("div", { class: "dev-list-heading" });
+  nearby.append(el("h3", { id: "dev-h-cand", class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Nearby devices"),
+    btn("connect-address", "Connect by address", () => ctx.show("connect", { manual: true })));
+  const hint = el("p", { class: "dev-hint" },
+    "Select Allow pairing on the other computer, then select Pair next to its name here.");
+  const error = el("div");
+  const cl = el("ul", { class: "dev-list" });
+  const pages = candidatePages(doc, "nearby", "nearby devices", matches => {
+    cl.replaceChildren(...matches.map(({ candidate, index }) => candRow(candidate, index)));
+    if (pairing.pending()) pairing.refresh();
+  });
+  const empty = el("div", { class: "dev-nearby-empty" });
+  empty.append(el("span", { class: "ui-empty-art", "aria-hidden": "true" }),
+    el("p", { class: "dev-empty" }, "No devices found yet. Open Tetituts on a computer on the same network and select Allow pairing there."));
+  const actions = el("div", { class: "dev-actions" });
+  candEl.append(nearby, hint, error, pages.tools, cl, empty, actions);
 
   function renderCandidates(state) {
     const cands = state?.candidates ?? [];
@@ -65,37 +92,26 @@ export function createNearbyDevices(doc, ctx, { el, btn, attached }, {
     const nextCandSig = JSON.stringify([cands, discovery.error ?? null, !!state, state?.me?.port ?? null, needsNetwork]);
     if (nextCandSig !== candSig) {
       candSig = nextCandSig;
-      const nearby = el("div", { class: "dev-list-heading" });
-      nearby.append(el("h3", { id: "dev-h-cand", class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Nearby devices"),
-        btn("connect-address", "Connect by address", () => ctx.show("connect", { manual: true })));
-      const cl = el("ul", { class: "dev-list" });
-      cl.append(...cands.map(candRow));
-      candEl.replaceChildren(nearby);
-      if (cands.length) candEl.append(el("p", { class: "dev-hint" },
-        "Select Allow pairing on the other computer, then select Pair next to its name here."));
+      hint.hidden = cl.hidden = !cands.length;
+      empty.hidden = !!cands.length || !!discovery.error;
+      pages.update(cands);
+      error.replaceChildren();
+      error.hidden = !discovery.error;
       if (discovery.error) {
-        candEl.append(el("p", { class: "dev-error", role: "alert" }, discovery.error),
+        error.append(el("p", { class: "dev-error", ...liveError }, discovery.error),
           btn("lan-retry", "Try again", () => discovery.retry?.()));
       }
-      if (cands.length) candEl.append(cl);
-      else {
-        if (!discovery.error) {
-          const empty = el("div", { class: "dev-nearby-empty" });
-          empty.append(el("span", { class: "ui-empty-art", "aria-hidden": "true" }),
-            el("p", { class: "dev-empty" }, "No devices found yet. Open Tetituts on a computer on the same network and select Allow pairing there."));
-          candEl.append(empty);
-        }
-        const actions = el("div", { class: "dev-actions" });
+      actions.replaceChildren();
+      actions.hidden = !!cands.length;
+      if (!cands.length) {
         if (needsNetwork) actions.append(btn("network-permission", "Check Local Network access", () => ctx.show("onboarding")));
         if (!discovery.error) actions.append(btn("lan-search", "Search again", () => {
           discovery.retry?.();
           if (!discovery.error) say("Looking for nearby computers…");
         }));
         actions.append(btn("network", "Network & Tailscale", () => ctx.show("connect")));
-        candEl.append(actions);
       }
     }
-    pairing.refresh();
     candEl.hidden = !state;
   }
 

@@ -1,3 +1,13 @@
+.settings-capture {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.settings-capture span {
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+}
 .settings-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -21,10 +31,14 @@
 }
 .settings-form [data-app-updates] .group-title { margin-bottom: 0; }
 .settings-form [data-role="app-version"] { grid-area: 2 / 1; }
-.settings-form [data-app-updates]:has([data-action="app-update"][hidden]) [data-role="app-version"] { grid-column: 1 / -1; }
+.settings-form [data-app-updates]:has([data-action="app-update"]:is([hidden], [data-manual])) [data-role="app-version"] { grid-column: 1 / -1; }
 .settings-form [data-action="app-update"] { grid-area: 1 / 2 / 3; max-width: 14em; }
 .settings-form [data-app-updates] :is(.settings-row, .settings-update-status, .settings-update-progress) { grid-column: 1 / -1; }
+.settings-update-status { user-select: text; -webkit-user-select: text; }
 .settings-update-status:empty { display: none; }
+@media (min-width: 461px) {
+  .settings-form [data-action="app-update"][data-manual] { grid-area: 1 / 2; }
+}
 .settings-update-progress {
   display: flex;
   align-items: center;
@@ -51,11 +65,16 @@
 .settings-row > input[type="text"] { width: 100%; }
 .settings-row input[type="number"] { width: 7.5em; }
 .settings-row:has(> input:disabled) > label { color: var(--muted); cursor: default; }
-.settings-row :is(.settings-hint, .settings-support, .settings-error, [data-action="retry-listener"]) { grid-column: 1 / -1; }
+.settings-row :is(.settings-hint, .settings-support, .settings-error) { grid-column: 1 / -1; }
 .settings-support[data-tooltip] { justify-self: start; }
-.settings-row [data-action="retry-listener"] { justify-self: start; margin-top: 4px; }
+.settings-row :is([data-action="retry-listener"], [data-action="retry-autostart"]) {
+  grid-column: 1 / -1;
+  justify-self: start;
+  margin-top: 4px;
+}
 .settings-row [data-state="listening"] { color: var(--link); }
 .settings-error, .settings-row [data-state="error"] { color: var(--danger); font-size: var(--caption); }
+p.settings-error { margin: 0; }
 .settings-error:empty { display: none; }
 .settings-form summary {
   cursor: pointer;
@@ -67,8 +86,11 @@
 .settings-form summary:hover { color: var(--ink); }
 .settings-learn, .settings-network { grid-column: 1 / -1; }
 .settings-network .settings-row { padding: 5px 0 0; }
+.settings-hardware { color: var(--muted); }
+.settings-hardware p { margin-top: 4px; }
+.settings-row [data-action="open-bluetooth"] { grid-column: 1 / -1; justify-self: start; margin-top: 4px; }
 .settings-log-actions { margin-block-start: 10px; }
-.settings-log-actions + [role="status"]:not(:empty) { margin-top: 6px; }
+.settings-log-actions + [data-role="diagnostics-status"]:not(:empty) { margin-top: 6px; }
 .settings-learn .settings-hint { padding-block: 4px; }
 .settings-folder, .settings-chord, .settings-shortcut summary, .settings-keycaps {
   display: flex;
@@ -91,7 +113,6 @@
 }
 .settings-shortcut[open] .settings-edit-key::after { transform: translateY(3px) rotate(225deg); }
 .settings-keycaps kbd {
-  position: relative;
   max-width: 100%;
   padding: 4px 8px;
   background: var(--field);
@@ -101,8 +122,7 @@
   border-bottom-width: 3px;
   border-radius: 7px;
 }
-.settings-keycaps kbd + kbd { margin-inline-start: 13px; }
-.settings-keycaps kbd + kbd::before { content: "+"; position: absolute; inset-inline-start: -15px; color: var(--muted); }
+.settings-keycaps > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); }
 .settings-chord { padding-block: 7px 2px; }
 .settings-chord label {
   gap: 5px;
@@ -116,18 +136,18 @@
 .settings-chord input { margin: 0; }
 .settings-chord select { max-width: min(9.5em, 100%); }
 .settings-extras { display: grid; gap: var(--section-gap); min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.settings-experimental, .settings-unavailable > div {
+.settings-integrations, .settings-unavailable > div {
   display: grid;
   gap: 12px 24px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
   margin-block: 12px 4px;
 }
-.settings-form :is(.settings-experimental, .settings-unavailable) .settings-row {
+.settings-form :is(.settings-integrations, .settings-unavailable) .settings-row {
   border: 0;
   padding: 0;
   align-content: start;
 }
-.settings-experimental:not([hidden]) + .settings-unavailable { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--line); }
+.settings-integrations:not([hidden]) + .settings-unavailable { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--line); }
 .settings-footer {
   grid-column: 1 / -1;
   display: flex;
@@ -145,7 +165,7 @@
   background: linear-gradient(var(--dialog), var(--dialog)), Canvas; /* opaque: rows must not ghost through */
   box-shadow: var(--card-depth);
 }
-.settings-footer:has([data-action="save"]:not([data-dirty])):has(.settings-error:empty) {
+.settings-footer:has([data-action="save"]:not([data-dirty])):has(.settings-error:empty):has([data-role="settings-check-status"]:empty) {
   position: static;
   padding-inline: 0;
   background: none;
@@ -161,7 +181,9 @@
 /* Keyboard focus must not land underneath the sticky Save bar. */
 html:has([data-panel="settings"]:not([hidden])), .shell-main:has(> [data-panel="settings"]:not([hidden])) { scroll-padding-bottom: 72px; }
 .settings-footer .settings-error:not(:empty) { flex: 1 0 100%; }
-.settings-footer [data-role="saved"]:empty { display: none; }
+.settings-footer :is([data-role="saved"], [data-role="settings-check-status"]):empty { display: none; }
+.settings-footer [data-role="settings-check-status"] { flex: 1 1 15rem; overflow-wrap: anywhere; }
+.settings-footer [data-action="check-settings"] { white-space: normal; }
 .settings-footer [data-role="dirty-note"] { margin-inline-end: auto; color: var(--accent); font-weight: 600; }
 .settings-footer [data-action="save"] { min-width: 88px; }
 
@@ -178,4 +200,11 @@ html:has([data-panel="settings"]:not([hidden])), .shell-main:has(> [data-panel="
 @media (max-height: 460px), (max-width: 460px) {
   .settings-footer { position: static; padding: 8px 0; }
   .shell-main:has(> [data-panel="settings"]:not([hidden])) { scroll-padding-bottom: 0; }
+}
+/* Keep recovery within reach while the user is still editing an earlier row. */
+@media (min-height: 461px) {
+  .settings-footer:has([data-role="settings-check-status"]:not(:empty)) { position: sticky; padding: 8px; }
+  .shell-main:has(> [data-panel="settings"]:not([hidden]) [data-role="settings-check-status"]:not(:empty)) {
+    scroll-padding-bottom: 10rem;
+  }
 }

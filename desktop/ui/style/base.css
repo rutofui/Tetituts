@@ -193,7 +193,7 @@ body {
 .shell-nav [data-nav="broadcast"], [data-icon="broadcast"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='2'/%3E%3Cpath d='M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2'/%3E%3C/svg%3E"); }
 [data-icon="input"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='5' width='20' height='14' rx='3'/%3E%3Cpath d='M6 10h.1M10 10h.1M14 10h.1M18 10h.1M8 14h8'/%3E%3C/svg%3E"); }
 [data-icon="folder"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18'/%3E%3C/svg%3E"); }
-[data-icon="experiment"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3h6M10 3v7l-6 9a1.5 1.5 0 0 0 1.3 2h13.4a1.5 1.5 0 0 0 1.3-2l-6-9V3M8 14h8'/%3E%3C/svg%3E"); }
+[data-icon="integrations"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8Zm6 9v4'/%3E%3C/svg%3E"); }
 [data-icon="update"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 10a8.5 8.5 0 1 1 .9 7M3.5 5v5h5M12 8v8m-3-3 3 3 3-3'/%3E%3C/svg%3E"); }
 [data-icon="devices"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 15H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v1M9 15v4M6 19h5'/%3E%3Crect x='14' y='10' width='8' height='11' rx='1.6'/%3E%3C/svg%3E"); }
 [data-icon="clipboard"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='8' y='2.5' width='8' height='5' rx='2'/%3E%3Cpath d='M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5'/%3E%3C/svg%3E"); }
@@ -291,11 +291,38 @@ body:has(.dev-dialog) .shell-notice { visibility: hidden; }
   scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent;
   background: var(--surface);
 }
+body[data-starting] .shell-toolbar,
+body[data-starting] .shell-main > section { display: none; }
+body[data-starting] .shell-nav { opacity: .55; }
+.shell-start {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: var(--gutter);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.shell-start h1 { font: 600 1.18rem/1.3 var(--display); margin: 0; }
+.shell-start :is(details, p) { max-width: 36ch; color: var(--muted); font-size: var(--caption); }
+.shell-start a, .shell-main [data-reload-panel] { color: var(--accent); text-underline-offset: .18em; }
+[data-restart-pending] {
+  margin: 0;
+  padding: 10px var(--gutter);
+  border-bottom: 1px solid var(--rim);
+  background: var(--soft);
+  overflow-wrap: anywhere;
+  font-size: var(--caption);
+}
+.shell-main > section[inert] { opacity: .65; }
 .shell-main > section { max-width: 100%; min-height: 100%; margin-inline: 0; padding: 12px var(--gutter) 20px; }
 .shell-main > section:focus { outline: none; }
 /* A transform on a panel would capture the viewport-fixed pairing dialog. */
 .shell-main > section:not([hidden]):not(:has(.dev-dialog)) { animation: panel-in .17s var(--ease); }
 @keyframes panel-in { from { opacity: .48; } to { opacity: 1; } }
+body[data-starting] .shell-main::before,
 .shell-main[aria-busy="true"]::before {
   content: "";
   position: absolute;
@@ -375,6 +402,7 @@ body:has(.dev-dialog) .shell-toast { visibility: hidden; }
   animation: panel-in .12s var(--ease);
 }
 .shell-notice button { margin-inline-start: 4px; flex: none; }
+.shell-notice [data-action="notice-next"] { font-size: inherit; }
 .shell-notice [data-action="notice-dismiss"] {
   min-width: 24px;
   min-height: 24px;
@@ -603,7 +631,8 @@ body:has(.shell-session:not([hidden])) .shell-main :is(.settings-form [data-acti
 .shell-main :focus { scroll-margin-block: 8px; }
 .shell-notice { margin: 6px 10px 8px; }
 .shell-main [data-state-recovery] { padding: 1rem var(--gutter); overflow-wrap: anywhere; }
-[data-panel="broadcast"] > h2, [data-panel="settings"] > h2, [data-panel="transfer"] > h2 { display: none; }
+[data-state-recovery]:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+[data-state-recovery] p { flex: 1 0 100%; margin: 0; }
 @media (max-width: 780px) {
   body { grid-template: "side" auto "toolbar" auto "main" minmax(0, 1fr) "notice" auto / minmax(0, 1fr); --gutter: 16px; }
   .shell-sidebar {
@@ -623,7 +652,15 @@ body:has(.shell-session:not([hidden])) .shell-main :is(.settings-form [data-acti
   .shell-nav [data-nav="settings"] { margin: 0; }
   .shell-nav [data-nav="broadcast"]::after { display: none; }
   .shell-heading { min-height: 0; gap: 5px; padding: 9px 0; }
-  .shell-heading h1:has(+ .shell-views:not([hidden])) { display: none; }
+  /* Keep the current workspace in the heading outline on narrow screens. */
+  .shell-heading h1:has(+ .shell-views:not([hidden])) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   .shell-heading h1 { font-size: 1.38rem; }
   .shell-session { min-height: 0; padding: 8px 0; }
   .shell-session strong { font-size: .96rem; }

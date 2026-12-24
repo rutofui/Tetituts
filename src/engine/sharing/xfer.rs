@@ -29,11 +29,11 @@ mod recovery;
 mod workers;
 
 use crate::engine::api::{
-    EngineCommand, EngineConfig, EngineEvent, HookCtx, JobTx, PeerName, Settings,
-    TransferDirection, TransferState, TransferView,
+    EngineCommand, EngineConfig, EngineEvent, HookCtx, JobTx, PeerName, PreparationProgress,
+    SaveProgress, Settings, TransferDirection, TransferState, TransferView,
 };
 use crate::proto::{
-    DeviceId, EntryWire, Limits, Message, OfferId, Origin, Perms, Purpose, RouteClass,
+    Caps, DeviceId, EntryWire, Limits, Message, OfferId, Origin, Perms, Purpose, RouteClass,
 };
 use crate::transfer_manifest::{SourceSet, ValidatedManifest};
 use crate::transfer_mgr::{DataFailure, Effect, JobFlags, PeerEnv, TokenBucket, TransferMgr};
@@ -42,7 +42,7 @@ use crate::transport::{Connection, ShutdownHandle};
 use recovery::{schedule_sweep, Ledger};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,18 +62,20 @@ const META_TTL: Duration = Duration::from_secs(120);
 const META_MAX: usize = 256;
 /// Selang sapuan cache clipboard-file.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
-/// Phases without a manager deadline must eventually release their slot.
+/// A stalled disk must release its slot. A moving batch gets more time
+/// without letting a slow device extend one save pass indefinitely.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
+const PUBLISH_LIMIT: Duration = PUBLISH_TIMEOUT.saturating_mul(2);
 /// Allow the initial save, the single conflict window, a last-second retry,
 /// and one minute for the control messages to reach the sender.
-const VERIFIED_TIMEOUT: Duration = PUBLISH_TIMEOUT
+const VERIFIED_TIMEOUT: Duration = PUBLISH_LIMIT
     .saturating_mul(2)
     .saturating_add(crate::transfer_mgr::CONFLICT_TIMEOUT)
     .saturating_add(Duration::from_secs(60));
 
 /// Kode `why` yang dipetakan tabel WHY `desktop/ui/lib/transfer-status.js`. Kode baru
 /// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
-pub(crate) const WHY_CODES: [&str; 26] = [
+pub(crate) const WHY_CODES: [&str; 27] = [
     "relay_broken",
     "peer_gone",
     "peer_cancelled",
@@ -88,6 +90,7 @@ pub(crate) const WHY_CODES: [&str; 26] = [
     "nothing_to_send",
     "file_too_large",
     "expired",
+    "setup_timeout",
     "conflict_timeout",
     "no_answer",
     "offer_not_sent",
@@ -132,67 +135,14 @@ fn sanitize(ev: EngineEvent) -> EngineEvent {
 
 // ------------------------------------------------------------------ NFC
 
-/// Komposisi kanonik (NFC) minimal untuk nama berkas dari macOS (NFD).
-///
-/// ponytail: hanya huruf Latin dasar + SATU tanda kombinasi umum (U+0300..U+036F
-/// yang punya bentuk prakomposisi Latin: grave, acute, circumflex, tilde, macron,
-/// breve, titik atas, diaeresis, cincin, double acute, caron, cedilla, ogonek).
-/// Tidak ditangani: tanda bertumpuk/urutan kanonik, Vietnam (dua tanda), Hangul,
-/// kana ber-dakuten, Yunani/Sirilik. Batas lain sama dengan USULAN-KONTRAK di
-/// papan: crate `unicode-normalization` penuh di WS-80.
+/// Canonical composition only. Never turn compatibility characters into
+/// different names or change the source path used to open the file.
 pub(crate) fn nfc(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
     if s.is_ascii() {
         return s.to_owned();
     }
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if ('\u{300}'..='\u{36F}').contains(&c) {
-            if let Some(last) = out.chars().last() {
-                if let Some(joined) = compose(last, c) {
-                    out.pop();
-                    out.push(joined);
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// (tanda, huruf dasar, hasil prakomposisi), sejajar per indeks karakter.
-const COMPOSE: [(char, &str, &str); 13] = [
-    ('\u{300}', "AEIOUaeiou", "ÀÈÌÒÙàèìòù"),
-    (
-        '\u{301}',
-        "AEIOUYaeiouyCLNRSZclnrsz",
-        "ÁÉÍÓÚÝáéíóúýĆĹŃŔŚŹćĺńŕśź",
-    ),
-    (
-        '\u{302}',
-        "AEIOUaeiouCGHJSWYcghjswy",
-        "ÂÊÎÔÛâêîôûĈĜĤĴŜŴŶĉĝĥĵŝŵŷ",
-    ),
-    ('\u{303}', "ANOanoIiUu", "ÃÑÕãñõĨĩŨũ"),
-    ('\u{304}', "AEIOUaeiou", "ĀĒĪŌŪāēīōū"),
-    ('\u{306}', "AEGIOUaegiou", "ĂĔĞĬŎŬăĕğĭŏŭ"),
-    ('\u{307}', "CEGIZcegz", "ĊĖĠİŻċėġż"),
-    ('\u{308}', "AEIOUaeiouyY", "ÄËÏÖÜäëïöüÿŸ"),
-    ('\u{30A}', "AaUu", "ÅåŮů"),
-    ('\u{30B}', "OUou", "ŐŰőű"),
-    (
-        '\u{30C}',
-        "CDELNRSTZcdelnrstzAaIiOoUu",
-        "ČĎĚĽŇŘŠŤŽčďěľňřšťžǍǎǏǐǑǒǓǔ",
-    ),
-    ('\u{327}', "CcGgKkLlNnRrSsTt", "ÇçĢģĶķĻļŅņŖŗŞşŢţ"),
-    ('\u{328}', "AEIUaeiu", "ĄĘĮŲąęįų"),
-];
-
-fn compose(base: char, mark: char) -> Option<char> {
-    let (_, bases, joined) = COMPOSE.iter().find(|(m, _, _)| *m == mark)?;
-    let i = bases.chars().position(|b| b == base)?;
-    joined.chars().nth(i)
+    s.nfc().collect()
 }
 
 pub(super) fn fresh_offer() -> OfferId {
@@ -240,6 +190,9 @@ struct Meta {
     /// (dibuat/dikirim/diterima ulang); TIDAK disamakan oleh `session`.
     /// Pekerja membawa generasi sesi saat mulai.
     gen: [u64; 2],
+    /// Until the first offer is sent the receiver is holding a one-use
+    /// folder selection. Only the session that placed it can release it.
+    pending_placement: Option<u64>,
     at: Instant,
     /// Masuk (berkas): folder tempat entri diterbitkan, dari pekerja penerima.
     saved_dir: Option<PathBuf>,
@@ -275,6 +228,60 @@ struct Leg {
     conn: Option<Connection>,
 }
 
+/// The worker updates one counter. Sampling it on the ordinary engine
+/// tick avoids queueing thousands of events behind input or cancellation.
+struct SaveRound {
+    processed: AtomicU32,
+    total: u32,
+}
+
+impl SaveRound {
+    fn new(total: u32) -> Self {
+        Self {
+            processed: AtomicU32::new(0),
+            total,
+        }
+    }
+
+    fn progress(&self) -> SaveProgress {
+        SaveProgress {
+            processed: self.processed.load(Ordering::Relaxed),
+            total: self.total,
+        }
+    }
+}
+
+struct VerificationWatch {
+    direction: TransferDirection,
+    started: Instant,
+    last_progress: Instant,
+    processed: u32,
+}
+
+impl VerificationWatch {
+    fn new(direction: TransferDirection, now: Instant) -> Self {
+        Self {
+            direction,
+            started: now,
+            last_progress: now,
+            processed: 0,
+        }
+    }
+
+    fn expired(&mut self, now: Instant, processed: u32) -> bool {
+        let elapsed = now.saturating_duration_since(self.started);
+        if self.direction == TransferDirection::Send {
+            return elapsed >= VERIFIED_TIMEOUT;
+        }
+        if processed > self.processed {
+            self.processed = processed;
+            self.last_progress = now;
+        }
+        elapsed >= PUBLISH_LIMIT
+            || now.saturating_duration_since(self.last_progress) >= PUBLISH_TIMEOUT
+    }
+}
+
 /// Keadaan jalur data satu tawaran; dibuang saat `Cleanup`.
 #[derive(Default)]
 struct Run {
@@ -283,6 +290,7 @@ struct Run {
     manifest: Option<Arc<ValidatedManifest>>,
     source: Option<Arc<SourceSet>>,
     receiver: Option<Receiver>,
+    saving: Option<Arc<SaveRound>>,
     cache_dir: Option<PathBuf>,
     /// Pengirim: jawaban diproses (StartSend). Penerima: `TransferAnswer` terkirim.
     answered: bool,
@@ -303,6 +311,7 @@ impl Run {
             let _ = h.shutdown();
         }
         self.legs = [Leg::default(), Leg::default()];
+        // Verified files keep saving locally even if the data link drops.
         self.answered = false;
         self.finished = false;
     }
@@ -333,8 +342,7 @@ pub(crate) struct XferPart {
     cache_quota: u64,
     cache: Arc<Mutex<Option<Cache>>>,
     last_sweep: Option<Instant>,
-    /// Arah dan awal fase Verified untuk setiap tawaran yang dipantau.
-    watch: HashMap<OfferId, (TransferDirection, Instant)>,
+    watch: HashMap<OfferId, VerificationWatch>,
     sess: HashMap<DeviceId, Sess>,
     /// `PeerEnv` terakhir per peer (tetap ada setelah sesi putus): `SetPerms` untuk
     /// peer terputus diterapkan ke mgr dari sini (T5).
@@ -345,7 +353,7 @@ pub(crate) struct XferPart {
     binds: usize,
     buckets: HashMap<DeviceId, Arc<Mutex<TokenBucket>>>,
     bridges: Vec<Bridge>,
-    workers: HashMap<OfferId, Arc<Mutex<(u32, u64)>>>,
+    workers: HashMap<OfferId, Arc<Mutex<PreparationProgress>>>,
     manifest_queue: VecDeque<(OfferId, Vec<PathBuf>, Arc<AtomicBool>)>,
     /// Cache terverifikasi yang masih menunggu konfirmasi pelepasan referensi OS.
     published_cache: Vec<OfferId>,
@@ -445,12 +453,21 @@ impl XferPart {
             .views()
             .into_iter()
             .map(|mut v| {
+                if matches!(v.state, TransferState::Preparing) {
+                    v.preparation = self
+                        .workers
+                        .get(&v.offer)
+                        .map(|p| *p.lock().unwrap_or_else(|e| e.into_inner()));
+                }
                 if let Some(m) = self.meta.get(&v.offer) {
                     // B-2: relay di hub menampilkan asal sebenarnya (B) walau `peer == B`.
                     v.relay = m.kind == Kind::Relay;
                     v.origin = m.origin.clone().filter(|o| v.relay || o.device != v.peer);
                     if m.kind == Kind::In && m.purpose != Purpose::Clipboard {
                         v.saved_dir = m.saved_dir.clone();
+                        if v.state == TransferState::Verified {
+                            v.saving = self.save_progress(v.offer);
+                        }
                         if let (Some(review), Some(dir)) = (&mut v.review, &m.drop_dir) {
                             review.drop_folder = Some(
                                 dir.file_name()
@@ -460,10 +477,12 @@ impl XferPart {
                             );
                         }
                         // A saved entry remains available even after cancellation or expiry.
-                        // Linux tidak didukung: pengelola berkasnya hanya menerima nama jalur
-                        // lewat `xdg-open`, yang dapat menjalankan berkas bila jalur ditukar.
-                        v.can_reveal = cfg!(any(target_os = "macos", target_os = "windows"))
-                            && v.saved_dir.is_some()
+                        // Reveal uses the platform's selection API, never a file launcher.
+                        v.can_reveal = cfg!(any(
+                            target_os = "macos",
+                            target_os = "windows",
+                            target_os = "linux"
+                        )) && v.saved_dir.is_some()
                             && v.received_results().is_some_and(|entries| {
                                 entries.iter().any(|e| {
                                     matches!(
@@ -703,6 +722,7 @@ impl XferPart {
                 origin: None,
                 entries: None,
                 gen: [gen, 0],
+                pending_placement: (purpose == Purpose::Drag).then_some(gen),
                 at: now,
                 saved_dir: None,
                 drop_dir: None,
@@ -735,9 +755,10 @@ impl XferPart {
     }
 
     pub fn local_progress(&self, offer: OfferId) -> Option<(u32, u64)> {
-        self.workers
-            .get(&offer)
-            .map(|p| *p.lock().unwrap_or_else(|e| e.into_inner()))
+        self.workers.get(&offer).map(|p| {
+            let progress = p.lock().unwrap_or_else(|e| e.into_inner());
+            (progress.entries, progress.checked)
+        })
     }
 
     pub fn cancel_clip(&mut self, cx: &mut HookCtx<'_>, offer: OfferId) {
@@ -766,7 +787,20 @@ impl XferPart {
 
     fn exec(&mut self, cx: &mut HookCtx<'_>, eff: Effect) {
         match eff {
-            Effect::Send { peer, msg } => {
+            Effect::Send { peer, mut msg } => {
+                // A relay negotiates independently on the leg back to the sender.
+                if matches!(msg, Message::TransferPreparing { .. })
+                    && !cx
+                        .negotiated_caps(peer)
+                        .contains(Caps::TRANSFER_PREPARATION)
+                {
+                    return;
+                }
+                // Check the actual outgoing leg, including retries after a
+                // reconnect and cancellations forwarded by a controller.
+                if let Message::TransferCancel { why, .. } = &mut msg {
+                    *why = why.for_session(cx.negotiated_caps(peer));
+                }
                 if let Message::TransferOffer { offer, .. } = &msg {
                     // tawaran (dikirim ulang/diteruskan) di sesi sekarang.
                     if let (Some(m), Some(b)) = (self.meta.get_mut(offer), cx.binding(peer)) {
@@ -803,6 +837,11 @@ impl XferPart {
                     _ => None,
                 };
                 let sent = cx.send(peer, msg).is_ok();
+                if sent {
+                    if let Some(meta) = file_offer.and_then(|offer| self.meta.get_mut(&offer)) {
+                        meta.pending_placement = None;
+                    }
+                }
                 if let Some((offer, manifest)) = binding {
                     if sent && manifest {
                         self.bridges.push(Bridge::Manifest(offer));
@@ -1006,33 +1045,33 @@ impl XferPart {
         self.prune(now);
     }
 
-    /// batalkan fase yang terlalu lama tanpa tenggat di mgr.
+    fn save_progress(&self, offer: OfferId) -> Option<SaveProgress> {
+        self.run.get(&offer)?.saving.as_ref().map(|s| s.progress())
+    }
+
+    /// Cancel a stalled phase even when the manager has no deadline.
     fn watch_phases(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
-        use TransferDirection::{Receive, Send};
         let mut expired = Vec::new();
         let mut seen = Vec::new();
         for (offer, direction) in self.mgr.verified_offers() {
-            let limit = match direction {
-                Receive => PUBLISH_TIMEOUT,
-                Send => VERIFIED_TIMEOUT,
-            };
             seen.push(offer);
-            let entry = self.watch.entry(offer).or_insert((direction, now));
-            if entry.0 != direction {
-                *entry = (direction, now);
+            let processed = self.save_progress(offer).map_or(0, |p| p.processed);
+            let entry = self
+                .watch
+                .entry(offer)
+                .or_insert_with(|| VerificationWatch::new(direction, now));
+            if entry.direction != direction {
+                *entry = VerificationWatch::new(direction, now);
             }
-            if now.saturating_duration_since(entry.1) >= limit {
-                expired.push((offer, direction));
+            if entry.expired(now, processed) {
+                expired.push(offer);
             }
         }
         self.watch.retain(|o, _| seen.contains(o));
-        for (offer, direction) in expired {
+        for offer in expired {
             self.watch.remove(&offer);
             self.ev("phase_timeout");
-            let eff = match direction {
-                Receive => self.mgr.publish_failed(now, offer, "expired".into()),
-                Send => self.mgr.cancel(now, offer),
-            };
+            let eff = self.mgr.expire_verified(now, offer);
             self.run(cx, eff);
         }
     }

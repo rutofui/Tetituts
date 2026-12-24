@@ -78,6 +78,8 @@ pub const ALL_MONITORS: u16 = 0xFFFF;
 pub struct PeerParams {
     /// Urutan koneksi lokal, naik monoton (`Session.connection`).
     pub connection: u64,
+    /// The connection can remain online while OS input access is unavailable.
+    pub input_ready: bool,
     /// Caps `POINTER_ABSOLUTE` tujuan: `MoveTo` bila ya, `Motion` bila tidak.
     pub pointer_absolute: bool,
     /// Tenggat grant kelas rute (= tenggat `Switching`).
@@ -170,6 +172,7 @@ pub enum UnavailableReason {
     /// Sumber berpenghalang tanpa aktivasi compositor aktif.
     NoActivation,
     PeerOffline,
+    TargetNotReady,
     /// Peer belum punya monitor tertempatkan di tata letak.
     NoGeometry,
     /// Tuts atau tombol tertahan sampai tenggat; perpindahan tidak jadi.
@@ -506,6 +509,7 @@ pub(crate) enum EdgeStatus {
     Disarmed,
     Held,
     Offline,
+    NotReady,
     Mode,
     Display,
     Requested(u64),
@@ -528,6 +532,7 @@ pub struct Router {
     /// Pre-reconciliation count and result of the single physical probe.
     edge_probe: Option<(usize, PhysicalHeld, Option<HeldSummary>)>,
     barrier_rev: u32,
+    barriers_suspended: bool,
     barriers_cur: Vec<Barrier>,
     barrier_edges: Vec<usize>,
     activation: Option<u64>,
@@ -613,6 +618,7 @@ impl Router {
             outside_push: false,
             edge_probe: None,
             barrier_rev: 0,
+            barriers_suspended: false,
             barriers_cur: Vec::new(),
             barrier_edges: Vec::new(),
             activation: None,
@@ -761,11 +767,18 @@ impl Router {
             }
             RouterIn::PeerOnline { peer, params } => {
                 if peer != self.self_id {
-                    self.peers.insert(peer, params);
-                    self.apply_barriers(false, &mut out);
+                    let previous = self.peers.insert(peer, params);
+                    if !params.input_ready && previous.is_some_and(|p| p.input_ready) {
+                        self.on_target_unavailable(peer, now, held, &mut out);
+                    } else {
+                        self.apply_barriers(false, &mut out);
+                    }
                 }
             }
-            RouterIn::PeerOffline { peer } => self.on_peer_offline(peer, now, held, &mut out),
+            RouterIn::PeerOffline { peer } => {
+                self.peers.remove(&peer);
+                self.on_target_unavailable(peer, now, held, &mut out);
+            }
             RouterIn::LayoutApplied {
                 geometry,
                 local_monitors,
@@ -906,7 +919,7 @@ impl Router {
     fn reachable(&self, peer: &DeviceId) -> bool {
         self.peers
             .get(peer)
-            .is_some_and(|p| p.shared || !self.shared_only)
+            .is_some_and(|p| p.input_ready && (p.shared || !self.shared_only))
     }
 
     // --------------------------------------------------------------- layout
@@ -1171,6 +1184,8 @@ impl Router {
         let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
             let why = if !self.peers.contains_key(&e.dst_dev) {
                 EdgeStatus::Offline
+            } else if !self.peers[&e.dst_dev].input_ready {
+                EdgeStatus::NotReady
             } else if !self.reachable(&e.dst_dev) {
                 EdgeStatus::Mode
             } else {
@@ -1530,6 +1545,14 @@ impl Router {
             return;
         };
         let edge = e.edge.clone();
+        // Activated can report a position just outside a zone. A later
+        // Release must land inside the original monitor, including when a
+        // peer rejects the request before any pointer motion.
+        let inside = clamp_into(&lm.rect, lm.layout_point(x, y));
+        let (Some(x), Some(y)) = (to_i32(inside.0 - lm.tx), to_i32(inside.1 - lm.ty)) else {
+            reject(out);
+            return;
+        };
         self.activation = Some(activation);
         self.home = Some((x, y));
         self.last_pos = Some((x, y));

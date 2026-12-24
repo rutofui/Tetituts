@@ -160,6 +160,58 @@ fn offered(dir: &std::path::Path) -> (XferPart, MockHost, OfferId, PathBuf) {
 }
 
 #[test]
+fn cancelled_drag_releases_only_an_unsent_placement_on_its_original_session() {
+    let tmp = TempDir::new("drag-cancel");
+    let file = tmp.path().join("file.txt");
+    std::fs::write(&file, b"draft").unwrap();
+    for (sent, reconnected) in [(false, false), (true, false), (false, true)] {
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [7; 16];
+        assert!(x.send_via(
+            &mut HookCtx::new(&mut h),
+            P,
+            offer,
+            P,
+            vec![file.clone()],
+            Purpose::Drag,
+        ));
+        if sent {
+            pump(&mut x, &mut h);
+            assert!(h.sent.iter().any(|(_, msg)| matches!(
+                msg,
+                Message::TransferOffer { offer: id, .. } if *id == offer
+            )));
+        }
+        if reconnected {
+            h.reconnect(P, 2);
+        }
+        x.on_command(
+            &mut HookCtx::new(&mut h),
+            &EngineCommand::CancelTransfer { offer },
+        );
+        pump(&mut x, &mut h);
+        let released = h
+            .sent
+            .iter()
+            .filter(|(peer, msg)| {
+                *peer == P
+                    && matches!(
+                        msg,
+                        Message::FolderDrag {
+                            offer: id,
+                            event: crate::proto::FolderGesture::Cancel,
+                        } if *id == offer
+                    )
+            })
+            .count();
+        assert_eq!(released, usize::from(!sent && !reconnected));
+    }
+}
+
+#[test]
 fn an_unsent_offer_never_announces_waiting_for_the_recipient() {
     let tmp = TempDir::new("xfer-offer-rejected");
     let file = tmp.path().join("file.txt");
@@ -320,6 +372,81 @@ fn nfc_nama_beraksen() {
     assert_eq!(nfc("x\u{301}"), "x\u{301}");
     // sudah NFC tidak berubah
     assert_eq!(nfc("\u{e9}"), "\u{e9}");
+}
+
+#[test]
+fn nfc_covers_non_latin_names_and_canonical_order_without_compatibility_folding() {
+    for (decomposed, expected) in [
+        ("Ho\u{302}\u{300} so\u{31b}", "Hồ sơ"),
+        ("a\u{302}\u{323}", "ậ"),
+        ("\u{1112}\u{1161}\u{11ab}.txt", "한.txt"),
+        ("カ\u{3099}ラス", "ガラス"),
+        ("ω\u{301}", "ώ"),
+        ("и\u{306}", "й"),
+        ("① ㍍ ﬁ 🧑‍💻", "① ㍍ ﬁ 🧑‍💻"),
+    ] {
+        assert_eq!(nfc(decomposed), expected);
+        assert_eq!(nfc(expected), expected);
+    }
+}
+
+#[test]
+fn equivalent_top_level_names_are_rejected_before_reading_file_content() {
+    let tmp = TempDir::new("xfer-normalized-collision");
+    let a = tmp.path().join("left").join("カ\u{3099}.txt");
+    let b = tmp.path().join("right").join("ガ.txt");
+    for path in [&a, &b] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"one").unwrap();
+    }
+    let mut bytes = 0;
+    let result = super::workers::build_nfc_checked(
+        &[a, b],
+        &mut |_, n| {
+            bytes += n;
+            Ok(())
+        },
+        |_| panic!("names must be checked before hashing"),
+    );
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(bytes, 0);
+}
+
+#[test]
+fn over_limit_batch_stops_before_hashing_even_the_small_first_file() {
+    use crate::proto::RouteClass;
+    use crate::transfer_mgr::FileLimitError;
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("small");
+    let folder = tmp.path().join("folder");
+    std::fs::write(&first, b"tiny").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let file = std::fs::File::create(folder.join("large.txt")).unwrap();
+    let limit = 5 * 1024 * 1024;
+    file.set_len(limit + 1).unwrap();
+    drop(file);
+    let mut hashed = 0;
+    let result = super::workers::build_nfc_checked(
+        &[first, folder],
+        &mut |_, bytes| {
+            hashed += bytes;
+            Ok(())
+        },
+        |manifest| {
+            FileLimitError::check(manifest, RouteClass::Slow, limit + 1).unwrap();
+            FileLimitError::check(manifest, RouteClass::Slow, limit)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::FileTooLarge, e))
+        },
+    );
+    let error = result.err().unwrap();
+    assert!(error.get_ref().unwrap().is::<FileLimitError>());
+    assert!(error.to_string().contains("5 MiB per file"));
+    assert!(error.to_string().contains("large.txt"));
+    assert!(!error.to_string().contains(&*tmp.path().to_string_lossy()));
+    assert_eq!(hashed, 0);
 }
 
 #[test]
@@ -634,6 +761,10 @@ fn cancellation_between_atomic_save_and_worker_reply_keeps_local_results() {
     let result = x.views().into_iter().find(|v| v.offer == offer).unwrap();
     assert_eq!(result.state, TransferState::Cancelled);
     assert_eq!(result.partial.as_ref().unwrap().total, 2);
+    assert_eq!(
+        serde_json::to_value(&result.partial).unwrap()["unfinished"],
+        serde_json::json!(["other.txt"])
+    );
     assert_eq!(result.received_results().unwrap()[0].entry, "f.bin");
     assert_eq!(std::fs::read(dir.join("other.txt")).unwrap(), b"original");
     assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"x");
@@ -812,10 +943,7 @@ fn id_dipakai_ulang_setelah_berakhir_memulai_metadata_baru() {
             },
         );
     }
-    assert!(matches!(
-        state_of(&x, offer),
-        TransferState::Failed { .. } | TransferState::Cancelled
-    ));
+    assert_eq!(state_of(&x, offer), TransferState::Declined);
     x.meta.get_mut(&offer).unwrap().saved_dir = Some(tmp.path().to_path_buf());
     x.meta.get_mut(&offer).unwrap().origin = Some(PeerName {
         device: [0x77; 32],
@@ -827,7 +955,7 @@ fn id_dipakai_ulang_setelah_berakhir_memulai_metadata_baru() {
         let mut cx = HookCtx::new(&mut h);
         x.on_message(&mut cx, P, &inbound_offer(offer), false);
     }
-    assert!(!matches!(state_of(&x, offer), TransferState::Offered));
+    assert_eq!(state_of(&x, offer), TransferState::Declined);
     assert_eq!(
         x.meta.get(&offer).unwrap().saved_dir.as_deref(),
         Some(tmp.path()),
@@ -854,6 +982,191 @@ fn id_dipakai_ulang_setelah_berakhir_memulai_metadata_baru() {
     assert_eq!(m.saved_dir, None, "folder terbit lama tidak terbawa");
     assert_eq!(m.origin, None, "asal lama tidak terbawa");
     assert!(!x.views().iter().any(|v| v.offer == offer && v.can_reveal));
+}
+
+#[test]
+fn destination_setup_does_not_spend_the_data_connection_window() {
+    let tmp = TempDir::new("xfer-prep-window");
+    let mut h = MockHost::new();
+    h.add_peer(P, 1, false);
+    let mut x = part(tmp.path());
+    up(&mut x, &mut h, P);
+    let offer = [0x56; 16];
+    x.on_message(&mut HookCtx::new(&mut h), P, &inbound_offer(offer), false);
+    let token = x.views()[0].review.as_ref().unwrap().token.clone();
+    x.on_command(
+        &mut HookCtx::new(&mut h),
+        &EngineCommand::AnswerTransfer {
+            offer,
+            token,
+            accept: true,
+        },
+    );
+    assert_eq!(answers(&h), 0);
+    h.now += DATA_WAIT + Duration::from_secs(1);
+    pump(&mut x, &mut h);
+    assert_eq!(answers(&h), 1);
+    let ready = h.now;
+    h.now += DATA_WAIT - Duration::from_millis(1);
+    let now = h.now;
+    x.tick(&mut HookCtx::new(&mut h), now);
+    assert_eq!(state_of(&x, offer), TransferState::Accepted);
+    h.now = ready + DATA_WAIT;
+    let now = h.now;
+    x.tick(&mut HookCtx::new(&mut h), now);
+    assert_eq!(state_of(&x, offer), TransferState::Suspended);
+}
+
+#[test]
+fn destination_setup_after_late_acceptance_reaches_both_peers() {
+    let source = TempDir::new("xfer-prep-source");
+    let target = TempDir::new("xfer-prep-target");
+    let (mut sender, mut a, offer, _) = offered(source.path());
+    let mut b = MockHost::new();
+    b.add_peer(ME, 1, false);
+    let caps = Caps::TRANSFER_PREPARATION;
+    a.peers.get_mut(&P).unwrap().caps |= caps;
+    b.peers.get_mut(&ME).unwrap().caps |= caps;
+    let settings = Settings::secure_defaults("target", 1, target.path().to_path_buf());
+    let cfg = EngineConfig::new(
+        "target",
+        1,
+        "test",
+        target.path().to_path_buf(),
+        target.path().join("cache"),
+    );
+    let mut target = XferPart::new(P, &cfg, &settings);
+    b.now = a.now;
+    up(&mut target, &mut b, ME);
+    let message = a
+        .sent
+        .iter()
+        .find(|(_, m)| matches!(m, Message::TransferOffer { .. }))
+        .unwrap()
+        .1
+        .clone();
+    target.on_message(&mut HookCtx::new(&mut b), ME, &message, false);
+    a.now += Duration::from_secs(59);
+    b.now = a.now;
+    let token = target.views()[0].review.as_ref().unwrap().token.clone();
+    target.on_command(
+        &mut HookCtx::new(&mut b),
+        &EngineCommand::AnswerTransfer {
+            offer,
+            token,
+            accept: true,
+        },
+    );
+    assert_eq!(answers(&b), 0);
+    for (_, m) in b.sent.drain(..) {
+        sender.on_message(&mut HookCtx::new(&mut a), P, &m, false);
+    }
+    a.now += Duration::from_secs(25);
+    b.now = a.now;
+    let now = a.now;
+    sender.tick(&mut HookCtx::new(&mut a), now);
+    assert_eq!(state_of(&sender, offer), TransferState::Accepted);
+    assert!(!sender.run.get(&offer).is_some_and(|r| r.answered));
+    pump(&mut target, &mut b);
+    assert_eq!(answers(&b), 1);
+    for (_, m) in b.sent.drain(..) {
+        sender.on_message(&mut HookCtx::new(&mut a), P, &m, false);
+    }
+    assert!(sender.run[&offer].answered);
+    assert_eq!(state_of(&target, offer), TransferState::Accepted);
+}
+
+#[test]
+fn destination_setup_negotiates_each_relay_leg_independently() {
+    let dir = TempDir::new("xfer-prep-relay");
+    let offer = [0x69; 16];
+    let ack = Message::TransferPreparing { offer, prepared: 0 };
+    for upstream in [false, true] {
+        for downstream in [false, true] {
+            let (mut x, mut h, source, target) = relay_hub(dir.path(), offer);
+            for (peer, enabled) in [(source, upstream), (target, downstream)] {
+                h.peers
+                    .get_mut(&peer)
+                    .unwrap()
+                    .caps
+                    .set(Caps::TRANSFER_PREPARATION, enabled);
+            }
+            h.sent.clear();
+            x.on_message(&mut HookCtx::new(&mut h), source, &ack, false);
+            assert!(h.sent.is_empty());
+            assert_eq!(state_of(&x, offer), TransferState::Offered);
+            x.on_message(&mut HookCtx::new(&mut h), target, &ack, false);
+            assert_eq!(x.views()[0].destination_progress.is_some(), downstream);
+            assert_eq!(
+                h.sent.contains(&(source, ack.clone())),
+                upstream && downstream
+            );
+            assert!(!x.run.contains_key(&offer));
+            x.on_message(&mut HookCtx::new(&mut h), target, &answer_yes(offer), false);
+            assert!(h.sent.contains(&(source, answer_yes(offer))));
+            assert!(x.views()[0].destination_progress.is_none());
+            assert!(x.run[&offer].answered);
+        }
+    }
+}
+
+#[test]
+fn destination_setup_ignores_stale_sessions_and_worker_reports() {
+    let dir = TempDir::new("xfer-prep-stale");
+    let (mut sender, mut h, id, _) = offered(dir.path());
+    h.peers.get_mut(&P).unwrap().caps |= Caps::TRANSFER_PREPARATION;
+    h.reconnect(P, 2);
+    sender.on_message(
+        &mut HookCtx::new(&mut h),
+        P,
+        &Message::TransferPreparing {
+            offer: id,
+            prepared: 0,
+        },
+        false,
+    );
+    assert_eq!(state_of(&sender, id), TransferState::Offered);
+    let mut receiver = part(dir.path());
+    let offer = [0x76; 16];
+    h.inline = false;
+    h.sent.clear();
+    up(&mut receiver, &mut h, P);
+    receiver.mgr.set_auto_accept(true);
+    receiver.on_message(&mut HookCtx::new(&mut h), P, &inbound_offer(offer), false);
+    assert_eq!(
+        h.sent,
+        vec![(P, Message::TransferPreparing { offer, prepared: 0 })]
+    );
+    let attempt = receiver.run[&offer].start.as_ref().unwrap().attempt;
+    h.now += Duration::from_secs(1);
+    for (gen, num, expected) in [(1, attempt, 0), (2, attempt + 1, 0), (2, attempt, 1)] {
+        let job = Box::new(Job::Preparing {
+            offer,
+            peer: P,
+            gen,
+            attempt: num,
+            prepared: 1,
+        });
+        assert!(receiver.on_job(&mut HookCtx::new(&mut h), job).is_ok());
+        assert_eq!(
+            receiver.views()[0].destination_progress.unwrap().prepared,
+            expected
+        );
+    }
+    assert_eq!(answers(&h), 0);
+    receiver.on_command(
+        &mut HookCtx::new(&mut h),
+        &EngineCommand::CancelTransfer { offer },
+    );
+    let tx = JobTx::new(h.jobs_tx.clone(), Arc::new(|| {}));
+    for (_, worker) in std::mem::take(&mut h.held) {
+        worker(tx.clone());
+    }
+    pump(&mut receiver, &mut h);
+    assert_eq!(answers(&h), 0);
+    assert_eq!(state_of(&receiver, offer), TransferState::Cancelled);
+    assert!(receiver.views()[0].destination_progress.is_none());
+    assert!(!receiver.run.contains_key(&offer));
 }
 
 fn answers(h: &MockHost) -> usize {
@@ -1341,11 +1654,12 @@ fn ledger_and_subfolder_symlinks_preserve_targets() {
 }
 
 #[test]
-fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
+fn verified_sender_timeout_is_not_a_user_cancellation() {
     let tmp = TempDir::new("xfer-k32");
     let (mut x, mut h, offer, _f) = offered(tmp.path());
     {
         let mut cx = HookCtx::new(&mut h);
+        x.on_message(&mut cx, P, &answer_yes(offer), false);
         x.on_message(&mut cx, P, &Message::TransferVerified { offer }, false);
     }
     let state = |x: &XferPart| {
@@ -1364,8 +1678,7 @@ fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
     }
     {
         let mut cx = HookCtx::new(&mut h);
-        let last_save =
-            t0 + PUBLISH_TIMEOUT + crate::transfer_mgr::CONFLICT_TIMEOUT + PUBLISH_TIMEOUT;
+        let last_save = t0 + PUBLISH_LIMIT + crate::transfer_mgr::CONFLICT_TIMEOUT + PUBLISH_LIMIT;
         x.tick(&mut cx, last_save);
         assert_eq!(state(&x), TransferState::Verified);
         x.tick(&mut cx, t0 + VERIFIED_TIMEOUT - Duration::from_secs(1));
@@ -1376,8 +1689,152 @@ fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
         let mut cx = HookCtx::new(&mut h);
         x.tick(&mut cx, t0 + VERIFIED_TIMEOUT);
     }
-    assert_eq!(state(&x), TransferState::Cancelled);
+    assert_eq!(
+        state(&x),
+        TransferState::Failed {
+            why: "expired".into()
+        }
+    );
+    assert!(h.sent.contains(&(
+        P,
+        Message::TransferCancel {
+            offer,
+            why: crate::proto::CancelReason::Timeout,
+        }
+    )));
     assert!(x.events.contains(&"phase_timeout"));
+}
+
+#[test]
+fn verified_manual_cancel_still_reports_the_user_decision() {
+    let tmp = TempDir::new("xfer-save-cancel");
+    let (mut x, mut h, offer, _file) = offered(tmp.path());
+    let mut cx = HookCtx::new(&mut h);
+    x.on_message(&mut cx, P, &answer_yes(offer), false);
+    x.on_message(&mut cx, P, &Message::TransferVerified { offer }, false);
+    x.on_command(&mut cx, &EngineCommand::CancelTransfer { offer });
+    assert_eq!(state_of(&x, offer), TransferState::Cancelled);
+    assert!(h.sent.contains(&(
+        P,
+        Message::TransferCancel {
+            offer,
+            why: crate::proto::CancelReason::User,
+        }
+    )));
+}
+
+#[test]
+fn save_activity_extends_only_the_idle_deadline_and_only_for_the_receiver() {
+    use TransferDirection::{Receive, Send};
+    let start = Instant::now();
+    let mut active = VerificationWatch::new(Receive, start);
+    let mut idle = VerificationWatch::new(Receive, start);
+    let mut sender = VerificationWatch::new(Send, start);
+    let just_before = Duration::from_millis(1);
+    let last_change = start + PUBLISH_TIMEOUT - just_before;
+    assert!(!active.expired(last_change, 5));
+    assert!(!active.expired(start + PUBLISH_TIMEOUT, 6));
+    assert!(!active.expired(start + PUBLISH_LIMIT - just_before, 7));
+    assert!(active.expired(start + PUBLISH_LIMIT, 8));
+    assert!(!idle.expired(last_change, 1));
+    assert!(!idle.expired(last_change + PUBLISH_TIMEOUT - just_before, 1));
+    assert!(idle.expired(last_change + PUBLISH_TIMEOUT, 1));
+    assert!(!sender.expired(start + VERIFIED_TIMEOUT - just_before, 1));
+    assert!(sender.expired(start + VERIFIED_TIMEOUT, 2));
+}
+
+#[test]
+fn saving_counts_each_decision_and_stays_local_across_conflicts_and_disconnects() {
+    use crate::engine::api::EntryAction;
+    let tmp = TempDir::new("save-progress");
+    let mut h = MockHost::new();
+    let mut x = part(tmp.path());
+    h.add_peer(P, 1, false);
+    up(&mut x, &mut h, P);
+    x.mgr.set_auto_accept(true);
+    let offer = [0x47; 16];
+    let mut msg = inbound_offer(offer);
+    if let Message::TransferOffer {
+        entries, hashes, ..
+    } = &mut msg
+    {
+        entries[0].size = 0;
+        entries.push(EntryWire {
+            path: "second.bin".into(),
+            kind: EntryKindWire::File,
+            size: 0,
+        });
+        *hashes = vec![Sha256::digest(b"").into(); 2];
+    }
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    pump(&mut x, &mut h);
+    let dir = x.meta[&offer].saved_dir.clone().unwrap();
+    std::fs::write(dir.join("f.bin"), b"original").unwrap();
+    h.inline = false;
+    let run = x.run.get_mut(&offer).unwrap();
+    let received = Job::Received {
+        offer,
+        peer: P,
+        gen: 1,
+        attempt: run.start.as_ref().unwrap().attempt,
+        receiver: run.receiver.take().unwrap(),
+        res: Ok(()),
+    };
+    x.on_job(&mut HookCtx::new(&mut h), Box::new(received))
+        .unwrap();
+    let snapshot = |x: &XferPart| x.views().into_iter().find(|v| v.offer == offer).unwrap();
+    let initial = snapshot(&x);
+    assert_eq!(initial.state, TransferState::Verified);
+    assert_eq!(
+        initial.saving,
+        Some(SaveProgress {
+            processed: 0,
+            total: 2
+        })
+    );
+    assert_eq!(initial.done, 0);
+    let (_, worker) = h.held.remove(0);
+    worker(JobTx::new(h.jobs_tx.clone(), Arc::new(|| {})));
+    assert_eq!(
+        snapshot(&x).saving,
+        Some(SaveProgress {
+            processed: 2,
+            total: 2
+        })
+    );
+    pump(&mut x, &mut h);
+    assert!(matches!(snapshot(&x).state, TransferState::Conflict { .. }));
+    assert!(snapshot(&x).saving.is_none());
+    assert!(dir.join("second.bin").is_file());
+
+    x.on_command(
+        &mut HookCtx::new(&mut h),
+        &EngineCommand::ResolveTransfer {
+            offer,
+            actions: vec![("f.bin".into(), EntryAction::Skip)],
+        },
+    );
+    x.peer_gone(&mut HookCtx::new(&mut h), P);
+    assert_eq!(
+        snapshot(&x).saving,
+        Some(SaveProgress {
+            processed: 0,
+            total: 1
+        })
+    );
+    let (_, worker) = h.held.remove(0);
+    worker(JobTx::new(h.jobs_tx.clone(), Arc::new(|| {})));
+    assert_eq!(
+        snapshot(&x).saving,
+        Some(SaveProgress {
+            processed: 1,
+            total: 1
+        })
+    );
+    pump(&mut x, &mut h);
+    assert!(matches!(snapshot(&x).state, TransferState::Done { .. }));
+    assert!(snapshot(&x).saving.is_none());
+    assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"original");
 }
 
 #[test]
@@ -1386,6 +1843,7 @@ fn publishing_times_out_before_waiting_for_remote_completion() {
     let (mut x, mut h, outgoing, _file) = offered(tmp.path());
     let now = h.now;
     let mut cx = HookCtx::new(&mut h);
+    x.on_message(&mut cx, P, &answer_yes(outgoing), false);
     x.on_message(
         &mut cx,
         P,
@@ -1418,6 +1876,13 @@ fn publishing_times_out_before_waiting_for_remote_completion() {
     );
     assert_eq!(state_of(&x, outgoing), TransferState::Verified);
     assert_eq!(x.watch.len(), 1);
+    assert!(h.sent.contains(&(
+        P,
+        Message::TransferCancel {
+            offer: incoming,
+            why: crate::proto::CancelReason::Timeout,
+        }
+    )));
 }
 
 #[test]
@@ -1498,6 +1963,49 @@ fn relay_hub(dir: &std::path::Path, offer: OfferId) -> (XferPart, MockHost, Devi
         x.on_message(&mut cx, b, &offer_msg, false);
     }
     (x, h, b, c)
+}
+
+#[test]
+fn transfer_error_negotiation_is_independent_on_each_relay_leg() {
+    use crate::proto::{CancelReason, Caps};
+    for reason in [CancelReason::NoSpace, CancelReason::SourceChanged] {
+        for (send, receive) in [(true, true), (true, false), (false, true), (false, false)] {
+            let tmp = TempDir::new("transfer-error-negotiation");
+            let offer = [0x72; 16];
+            let (mut x, mut h, source, destination) = relay_hub(tmp.path(), offer);
+            let (from, to) = if reason == CancelReason::NoSpace {
+                (destination, source)
+            } else {
+                (source, destination)
+            };
+            for (peer, enabled) in [(from, send), (to, receive)] {
+                h.peers
+                    .get_mut(&peer)
+                    .unwrap()
+                    .caps
+                    .set(Caps::TRANSFER_ERRORS, enabled);
+            }
+            x.on_message(
+                &mut HookCtx::new(&mut h),
+                destination,
+                &answer_yes(offer),
+                false,
+            );
+            h.sent.clear();
+            x.on_message(
+                &mut HookCtx::new(&mut h),
+                from,
+                &Message::TransferCancel { offer, why: reason },
+                false,
+            );
+            let why = if send && receive {
+                reason
+            } else {
+                CancelReason::Error
+            };
+            assert_eq!(h.sent, vec![(to, Message::TransferCancel { offer, why })]);
+        }
+    }
 }
 
 fn answer_yes(offer: OfferId) -> Message {
@@ -2099,4 +2607,49 @@ fn pelepasan_cache_tertunda_dilakukan_pada_tick_berikut() {
         .reserve(other, 80, later)
         .is_ok();
     assert!(ok, "entri yang dilepas harus bisa digusur");
+}
+
+#[test]
+fn local_preparation_reports_checked_bytes_separately_from_sent_bytes() {
+    let dir = TempDir::new("prepare-progress");
+    let file = dir.path().join("large.bin");
+    let size = 150_000;
+    std::fs::write(&file, vec![1; size]).unwrap();
+    let mut h = MockHost::new();
+    h.add_peer(P, 1, false);
+    h.inline = false;
+    let mut x = part(dir.path());
+    up(&mut x, &mut h, P);
+    let offer = [48; 16];
+    assert!(x.send_via(
+        &mut HookCtx::new(&mut h),
+        P,
+        offer,
+        P,
+        vec![file],
+        Purpose::Drop
+    ));
+    let snapshot = |x: &XferPart| x.views().into_iter().find(|v| v.offer == offer).unwrap();
+    assert_eq!(
+        snapshot(&x).preparation,
+        Some(PreparationProgress::default())
+    );
+    let (_, worker) = h.held.remove(0);
+    worker(JobTx::new(h.jobs_tx.clone(), Arc::new(|| {})));
+    let view = snapshot(&x);
+    assert_eq!(
+        view.preparation,
+        Some(PreparationProgress {
+            entries: 1,
+            checked: size as u64,
+            total: Some(size as u64)
+        })
+    );
+    assert_eq!(view.done, 0);
+    assert!(matches!(view.state, TransferState::Preparing));
+    pump(&mut x, &mut h);
+    let view = snapshot(&x);
+    assert!(view.preparation.is_none());
+    assert_eq!(view.total, size as u64);
+    assert_eq!(view.done, 0);
 }

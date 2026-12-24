@@ -778,7 +778,7 @@ impl Sink {
             if let Some(d) = &self.driver {
                 d.set_flags(flags);
             }
-            if matches!(input, Input::Down(_)) && !keymap::is_modifier(k) {
+            if matches!(input, Input::Down(_)) && keymap::repeats(k) {
                 if let Some(d) = self.driver() {
                     d.press(k, flags);
                 }

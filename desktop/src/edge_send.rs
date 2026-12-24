@@ -138,7 +138,16 @@ pub fn install<R: Runtime>(
                 start: e.start,
                 end: e.end,
                 binding: e.clone(),
+                #[cfg(target_os = "macos")]
                 continuous: e.cross_screen,
+                #[cfg(windows)]
+                trigger: if e.cross_screen {
+                    edge_drop::Trigger::CrossScreen
+                } else if e.on_contact {
+                    edge_drop::Trigger::Contact
+                } else {
+                    edge_drop::Trigger::Release
+                },
             })
             .collect();
         let _ = config.send(targets);

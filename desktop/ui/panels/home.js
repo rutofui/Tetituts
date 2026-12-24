@@ -1,10 +1,12 @@
-import { element, preventRepeatedEnter } from "../lib/dom.js";
-import { controlReason, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
+import { element, liveStatus } from "../lib/dom.js";
+import { isSinglePress } from "../lib/keyboard.js";
+import { captureFailed, controlReason, macInputNeeds, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
   sharedCrossingReason, SHARED_START, showControl, waylandCaptureReason, waylandEdgeHint } from "../lib/control.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
-import { PAIR_REVIEW, pairingRequests } from "../lib/pairing.js";
+import { pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
+import { sessionOs } from "../lib/support.js";
 import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
 import { clipboardScope } from "../lib/sharing.js";
 
@@ -30,28 +32,29 @@ export function mount(root, ctx) {
   };
   const first = make("div", { class: "home-welcome" });
   const add = () => ctx.show("devices", { add: true });
-  const requests = pairingRequests(ctx, root);
+  const requests = pairingRequests(ctx, root, { onWindowChange: updatePairing });
   const title = make("h2");
-  const guide = make("p", { role: "status", id: "home-pair-guide" });
+  const guide = make("p", { ...liveStatus, id: "home-pair-guide" });
   const countdown = make("span", { class: "home-countdown", role: "timer" });
   const actions = make("div", { class: "home-pair-actions" });
   const addFirst = button("add-first", "Find nearby computers", add);
   let pairingNotice, pairingTimer;
   const changePairing = open => () => {
-    const b = open ? allow : stop;
-    if (root.hidden || first.hidden || b.hidden || b.disabled || b.hasAttribute("aria-disabled")) return;
+    const b = first.hidden ? pairing : open ? allow : stop;
+    if (root.hidden || (open && first.hidden) || b.hidden || b.disabled || b.hasAttribute("aria-disabled")) return;
     ctx.dismiss_notice?.(pairingNotice);
     requests.setWindow(open).catch(e => {
       pairingNotice = ctx.notify(e?.message || "Could not change the pairing window.");
     });
   };
+  const retry = requests.retryButton();
+  const recovery = make("p", { ...liveStatus, class: "home-hint", id: "home-pair-recovery" });
   const allow = button("pairing-open", "Allow pairing for 60 seconds", changePairing(true));
   const stop = button("pairing-close", "Close pairing", changePairing(false));
   for (const b of [allow, stop]) {
     b.setAttribute("aria-describedby", "home-pair-guide");
-    b.addEventListener("keydown", preventRepeatedEnter);
   }
-  actions.append(addFirst, allow, stop);
+  actions.append(addFirst, allow, stop, retry);
   const settings = button("pairing-settings", "Open Settings", () => ctx.show("settings", { listening: true }));
   const moreConnections = make("details");
   moreConnections.append(make("summary", {}, "More connection options"),
@@ -59,12 +62,25 @@ export function mount(root, ctx) {
     button("network-first", "Network & Tailscale", () => ctx.show("connect")));
   first.append(make("span", { class: "home-illustration", "aria-hidden": "true" }),
     title, guide, countdown, actions, settings, moreConnections);
-  const pairing = button("pairing-active", "Pairing is open · Review or close", add);
+  const pairing = button("pairing-active", "Pairing is open · Review or close", () => {
+    if (s?.pairing?.awaiting_decision) changePairing(false)();
+    else add();
+  });
   function updatePairing() {
     const remaining = (s?.pairing?.open_until ?? 0) - Date.now();
-    const open = remaining > 0;
-    const reviewing = !!s?.pairing?.awaiting_decision;
-    pairing.hidden = reviewing || !open || !first.hidden;
+    const { open, receiving, reviewing, canStop, missing, canRetry, message } = pairingWindow(ctx, s?.pairing);
+    recovery.hidden = !first.hidden || !missing;
+    if (!recovery.hidden) set(recovery, message);
+    // Keep a single retry in the tab order, including after the first pair.
+    if (canRetry && first.hidden === actions.contains(retry)) {
+      retry.remove();
+      if (first.hidden) root.insertBefore(retry, pairing);
+      else actions.append(retry);
+    }
+    retry.hidden = !canRetry;
+    retry.setAttribute("aria-describedby", first.hidden ? "home-pair-recovery" : "home-pair-guide");
+    pairing.hidden = !canStop || !first.hidden;
+    set(pairing, reviewing ? "Close pairing" : "Pairing is open · Review or close");
     if (pairingTimer && (first.hidden || reviewing || !open)) {
       clearInterval(pairingTimer);
       pairingTimer = null;
@@ -72,14 +88,13 @@ export function mount(root, ctx) {
     if (first.hidden) return;
     const focused = doc.activeElement;
     const listening = s.me.listening !== false && s.settings?.listening !== false;
-    const expired = s.pairing?.closed_reason === "expired" || (s.pairing?.open_until && !open);
     set(title, reviewing ? "Pairing in progress" : open ? "Ready to pair" : "Pair your computers");
-    set(guide, reviewing ? PAIR_REVIEW : open
+    set(guide, reviewing ? message : open
       ? `On the other computer, choose Find nearby computers or open Devices. Select Add device if shown, then Pair next to ${s.me.name || "this computer"}.`
       : !listening ? "To receive a pairing request, check “Accept incoming connections” in Settings."
-      : expired ? "The pairing window expired. Choose Allow pairing to try again."
-      : "Connect both computers to the same network. Allow pairing on one, then find it from the other.");
-    countdown.hidden = stop.hidden = reviewing || !open;
+      : pairingRetryHint(s.pairing) || "Connect both computers to the same network. Allow pairing on one, then find it from the other.");
+    countdown.hidden = reviewing || !open;
+    stop.hidden = !canStop;
     addFirst.hidden = allow.hidden = moreConnections.hidden = reviewing || open;
     allow.disabled = !listening;
     settings.hidden = reviewing || open || listening;
@@ -91,7 +106,7 @@ export function mount(root, ctx) {
         else updatePairing();
       }, 1000);
     }
-    requests.syncWindow(open);
+    requests.syncWindow(receiving);
     if (!reviewing && !root.hidden && first.contains(focused) && (focused.disabled || focused.closest("[hidden]"))) {
       (open ? stop : listening ? allow : settings).focus?.();
     }
@@ -113,10 +128,12 @@ export function mount(root, ctx) {
   info.append(name, detail);
   const take = button("control-peer", "", () => { if (!take.hidden && !ctx.pendingControl?.()) ctx.controlPeer(picked); });
   const repair = button("fix-control", "", () => {
-    if (repair.getAttribute("data-route") === "onboarding") ctx.show("onboarding");
-    else if (repair.getAttribute("data-route") === "settings") ctx.show("settings", { control: true });
-    else if (repair.getAttribute("data-route") === "wayland") ctx.show("settings", { wayland: true });
-    else ctx.show("layout", { device: picked });
+    if (!picked || repair.hidden) return;
+    const route = repair.getAttribute("data-route");
+    if (route === "onboarding") ctx.show("onboarding", { inputRoles: { source: true, target: sharedPointerEnabled(s, ctx.os) } });
+    else if (route === "permissions") ctx.show("devices", { device: picked, permission: "control" });
+    else if (route === "layout") ctx.show("layout", { device: picked });
+    else ctx.show("settings", { [route]: true });
   });
   const more = button("device-details", "Device details", () =>
     picked === s.me.id ? ctx.show("settings") :
@@ -133,8 +150,8 @@ export function mount(root, ctx) {
   inspect.append(info, take, repair, more, close);
   work.addEventListener("keydown", e => {
     // Leave the configured return shortcut and any open dialogs alone.
-    if (e.key !== "Escape" || !picked || root.hidden || work.hidden || e.defaultPrevented ||
-        e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (!isSinglePress(e, "Escape") || !picked || root.hidden || work.hidden ||
+        e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     if (!desk.contains(e.target) && !inspect.contains(e.target)) return;
     e.preventDefault();
     closeDetails();
@@ -149,20 +166,25 @@ export function mount(root, ctx) {
   clipDetails.append(clipHint, review);
   const clipControl = make("div", { class: "home-clip-control" });
   const clipState = make("span", { "data-clip-switch-state": "", "aria-hidden": "true" });
-  const clip = button("toggle-clipboard", "", () => {
-    if (!clip.disabled && !ctx.clipboardPending?.()) ctx.toggleClipboard();
+  const clip = button("toggle-clipboard", "", event => {
+    if (event.detail > 1 || clip.disabled || ctx.clipboardPending?.()) return;
+    ctx.toggleClipboard();
   });
-  clip.addEventListener("keydown", preventRepeatedEnter);
-  clipControl.append(clipState, clip);
+  const checkClip = button("clipboard-check", "Check status", () => ctx.checkClipboard?.());
+  checkClip.setAttribute("aria-label", "Check status of clipboard sharing");
+  checkClip.setAttribute("aria-describedby", "home-clip-scope");
+  checkClip.hidden = true;
+  clipControl.append(clipState, clip, checkClip);
   function refreshClipboard() {
-    const waiting = ctx.clipboardPending?.();
+    const waiting = !s?.session_blocked && ctx.clipboardPending?.();
+    const recovery = s?.session_blocked ? null : ctx.clipboardRecovery?.();
     const scope = clipboardScope(s);
     const canReview = !waiting && scope.review;
-    const enabled = !!s?.clipboard && !s.clipboard.paused;
+    const enabled = !!s?.clipboard && !s.session_blocked && !s.clipboard.paused;
     const active = scope.kind === "allowed" || scope.kind === "receive";
-    set(clipHint, waiting ? "Waiting for clipboard status…" : scope.summary);
+    set(clipHint, recovery?.message ?? (waiting ? "Waiting for clipboard status…" : scope.summary));
     set(clipState, waiting || !s?.clipboard ? "" : !enabled ? "Paused" : active ? "On" : "Idle");
-    clip.disabled = !s?.clipboard;
+    clip.disabled = !s?.clipboard || !!s.session_blocked;
     if (waiting) {
       clip.setAttribute("aria-disabled", "true");
       clip.setAttribute("aria-busy", "true");
@@ -171,7 +193,15 @@ export function mount(root, ctx) {
       clip.removeAttribute("aria-busy");
     }
     clip.setAttribute("aria-checked", String(enabled));
-    if (!canReview && doc.activeElement === review) (clip.disabled ? manage : clip).focus?.();
+    const focused = doc.activeElement;
+    const move = (focused === review && !canReview) || (focused === clip && recovery) || (focused === checkClip && !recovery);
+    clip.hidden = !!recovery;
+    checkClip.hidden = !recovery;
+    for (const attr of ["aria-disabled", "aria-busy"]) {
+      if (recovery?.checking) checkClip.setAttribute(attr, "true");
+      else checkClip.removeAttribute(attr);
+    }
+    if (move) (recovery ? checkClip : clip.disabled ? manage : clip).focus?.();
     review.hidden = !canReview;
   }
   clip.setAttribute("role", "switch");
@@ -181,8 +211,8 @@ export function mount(root, ctx) {
   share.append(heading, pending, row("Clipboard sync", clipDetails, clipControl, "clipboard"),
     row("Send files", make("p", {}, "Review the file and recipient before sending."), button("choose-files", "Choose files…", () => ctx.chooseFiles()), "files"));
   work.append(desk, inspect, share);
-  first.hidden = work.hidden = pairing.hidden = true;
-  root.replaceChildren(pairing, first, work);
+  first.hidden = work.hidden = pairing.hidden = recovery.hidden = true;
+  root.replaceChildren(recovery, pairing, requests.statusCheck(), first, work);
 
   function select(id) {
     picked = picked === id ? null : id;
@@ -343,24 +373,39 @@ export function mount(root, ctx) {
     const label = displays.name(picked);
     set(name, label);
     set(more, picked === local ? "Settings" : selected ? "Device details" : "Arrange displays");
-    const needsPermission = !!missingControlPermission(s, ctx.os);
-    const placed = selected && hasDisplay(s, selected);
+    const checkShared = ready && (waitingForMotion || (shared && (returning || holder === local)));
+    const missingEdge = checkShared && !pathReason && !crossing(s, destination, holder);
+    const needsPermission = checkShared
+      ? sessionOs(s.backends, ctx.os) === "macos" && macInputNeeds(s.os_permissions, { source: true, target: true }).label
+      : missingControlPermission(s, ctx.os);
     const needsEdge = canAsk && needsWaylandEdge(s);
     const needsPortal = needsEdge && s.me.controller && !!waylandCaptureReason(s);
-    const needsLayout = needsEdge && !reason && !crossing(s, picked);
-    const route = needsPermission ? "onboarding" : !s.me.controller ? "settings" : needsPortal ? "wayland" : "layout";
+    let route = "";
+    if (canAsk || checkShared) {
+      if (needsPermission) route = "onboarding";
+      else if (captureFailed(s)) route = "capture";
+      else if (checkShared) {
+        if (!selected.my_perms?.control) route = "permissions";
+        else if (missingEdge || (!hasDisplay(s, selected) && selected.caps?.includes("shared_pointer"))) route = "layout";
+        else if (pathReason && s.capture !== "starting") route = "sharedPointer";
+      } else if (!s.me.controller) route = "control";
+      else if (needsPortal) route = "wayland";
+      else if (!hasDisplay(s, selected) || (needsEdge && !reason && !crossing(s, picked))) route = "layout";
+    }
     const focused = doc.activeElement;
     take.hidden = !canAsk || !!reason || needsEdge;
     if (ctx.pendingControl?.()) take.setAttribute("aria-disabled", "true");
     else take.removeAttribute("aria-disabled");
     set(take, `Control ${label}`);
-    repair.hidden = !canAsk || (!needsPermission && s.me.controller && placed && !needsLayout && !needsPortal);
+    repair.hidden = !route;
     if ((focused === take || focused === repair) && focused.hidden) stations.find(x => x.id === picked)?.key.focus?.();
     repair.setAttribute("data-route", route);
-    set(repair, route === "onboarding" ? "System permissions" : route === "layout" ? "Arrange displays" : "Open Settings");
+    set(repair, ({ onboarding: "System permissions", permissions: "Review permissions", layout: "Arrange displays",
+      sharedPointer: "Pointer settings", capture: "Input settings" })[route] ?? "Open Settings");
     const hint = picked === local ? "This computer" : !selected ? (displays.unknown(picked)
       ? "This computer is no longer detected. Review its saved displays before removing them."
       : "This computer is part of the saved layout.") : !selected.online ? reason :
+      missingEdge ? "No direct crossing between these computers. Check their edges in Arrange displays." :
       waitingForMotion ? pathReason || SHARED_START :
       returning || (shared && holder === local) ? pathReason || crossing(s, destination, holder) || view.message :
       !canAsk ? view.message :

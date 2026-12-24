@@ -17,6 +17,7 @@ enum Failure {
 
 struct State {
     caps: SinkCaps,
+    remote_input: Option<crate::ports::RemoteInputStatus>,
     inputs: Vec<Input>,
     monitors: Vec<Vec<MonitorInfo>>,
     unsupported: u64,
@@ -116,6 +117,7 @@ impl RecordingSink {
             drag: Arc::default(),
             shared: Arc::new(Mutex::new(State {
                 caps,
+                remote_input: None,
                 inputs: Vec::new(),
                 monitors: Vec::new(),
                 unsupported: 0,
@@ -171,6 +173,22 @@ impl InputSink for RecordingSink {
 
     fn caps(&self) -> SinkCaps {
         lock(&self.shared).caps
+    }
+
+    fn remote_input_status(&self) -> Option<crate::ports::RemoteInputStatus> {
+        lock(&self.shared).remote_input
+    }
+
+    fn retry_remote_input(&mut self) -> io::Result<()> {
+        let mut state = lock(&self.shared);
+        if !state
+            .remote_input
+            .is_some_and(crate::ports::RemoteInputStatus::can_retry)
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        state.remote_input = Some(crate::ports::RemoteInputStatus::Starting);
+        Ok(())
     }
 
     fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
@@ -254,6 +272,10 @@ impl SinkHandle {
 
     pub fn unsupported(&self) -> u64 {
         lock(&self.shared).unsupported
+    }
+
+    pub fn set_remote_input(&self, status: crate::ports::RemoteInputStatus) {
+        lock(&self.shared).remote_input = Some(status);
     }
 
     pub fn set_caps(&self, caps: SinkCaps) {

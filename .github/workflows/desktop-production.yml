@@ -170,6 +170,9 @@ jobs:
           mkdir ../unsigned
           exe=tetituts-desktop
           if [[ "$TARGET" == windows ]]; then exe="$exe.exe"; fi
+          flags=()
+          if [[ "$TARGET" == darwin ]]; then flags+=(--universal); fi
+          python3 -B packaging/verify_ui_assets.py "${flags[@]}" "target/$TRIPLE/release/$exe"
           cp "target/$TRIPLE/release/$exe" ../unsigned/payload
           cd ../unsigned
           python3 -c 'import os,hashlib; print(os.environ["SHA"], os.environ["TRIPLE"], hashlib.sha256(open("payload","rb").read()).hexdigest())' > receipt

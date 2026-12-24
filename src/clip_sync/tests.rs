@@ -315,7 +315,7 @@ fn text_over_one_mib_reports_too_large_without_data() {
             theirs: full_perms(),
             caps: Caps::CLIP_TEXT,
         },
-        env,
+        Env { token: 6, ..env },
     );
     let meta = ClipMeta {
         token: 7,
@@ -503,6 +503,265 @@ fn mesh_copy_reaches_every_peer_without_controller_or_focus() {
     for n in [m[0], m[1]] {
         assert_eq!(s.text(n).as_deref(), Some("dari-c"));
     }
+}
+
+#[test]
+fn mesh_crossed_copies_converge_and_the_next_copy_wins() {
+    for reverse in [false, true] {
+        let (mut s, m) = mesh(2);
+        let (a, b) = (m[0], m[1]);
+        let order = if reverse { [b, a] } else { [a, b] };
+        for node in order {
+            s.copy_text(node, if node == a { "left" } else { "right" });
+        }
+        s.run();
+        assert_eq!(s.text(a), s.text(b));
+        assert_eq!(s.text(b).as_deref(), Some("right"));
+        assert_eq!(publishes(&s, a) + publishes(&s, b), 1);
+        assert_eq!(s.count_all(is_announce), 2);
+        assert_eq!(s.nodes[b].statuses.last(), Some(&ClipboardStatus::Idle));
+        s.copy_text(a, "after the collision");
+        s.run();
+        assert_eq!(s.text(b).as_deref(), Some("after the collision"));
+    }
+}
+
+#[test]
+fn mesh_crossed_copy_after_receiving_an_announcement_is_newer() {
+    let (mut s, m) = mesh(2);
+    let (a, b) = (m[0], m[1]);
+    s.copy_text(b, "before");
+    assert!(s.step_where(|e| matches!(e, Event::Msg { msg, .. } if is_announce(msg))));
+    s.copy_text(a, "after");
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("after"));
+    assert_eq!(s.text(a), s.text(b));
+}
+
+#[test]
+fn mesh_crossed_copies_do_not_override_an_unobserved_os_change() {
+    let (mut s, m) = mesh(2);
+    let (a, b) = (m[0], m[1]);
+    s.copy_text(a, "a");
+    s.copy_text(b, "b");
+    for _ in 0..2 {
+        assert!(s.step_where(|e| matches!(e, Event::Msg { msg, .. } if is_announce(msg))));
+    }
+    s.nodes[a].handle.external_set_text("unobserved");
+    s.run();
+    assert_eq!(s.text(a).as_deref(), Some("unobserved"));
+    assert_eq!(s.count_sent(a, b, is_data), 0);
+    s.notify(a);
+    s.run();
+    assert_eq!(s.text(b), s.text(a));
+}
+
+#[test]
+fn a_new_recipient_does_not_get_an_offline_copy_on_the_first_poll() {
+    let mut s = Sim::new();
+    let (a, b, c) = (s.add("a"), s.add("b"), s.add("c"));
+    s.link_mesh(a, b);
+    s.nodes[a].handle.external_set_text("before C connected");
+    s.link_mesh(a, c);
+    s.notify(a);
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("before C connected"));
+    assert_eq!(s.count_sent(a, c, is_announce), 0);
+    assert_eq!(s.text(c), None);
+    s.send_to(a, c).unwrap();
+    s.run();
+    assert_eq!(s.text(c), s.text(a));
+    s.copy_text(a, "new for both");
+    s.run();
+    assert_eq!(s.text(b), s.text(a));
+    assert_eq!(s.text(c), s.text(a));
+}
+
+#[test]
+fn focus_never_forwards_a_copy_from_before_this_connection() {
+    for relayed in [false, true] {
+        let (mut s, h, peers) = star(1);
+        let source = if relayed { peers[0] } else { h };
+        s.copy_text(source, "before new recipient");
+        s.run();
+        let recipient = s.add("new");
+        s.link(h, recipient);
+        focus_on(&mut s, h, recipient);
+        s.run();
+        assert!(offers_to(&s, recipient).is_empty());
+        assert_eq!(s.text(recipient), None);
+        s.copy_text(source, "fresh");
+        s.run();
+        assert_eq!(s.text(recipient).as_deref(), Some("fresh"));
+    }
+}
+
+#[test]
+fn a_clipboard_grant_never_shares_a_previous_copy_without_a_new_send() {
+    let (mut s, h, peers) = star(1);
+    let sender = peers[0];
+    let denied = Perms {
+        clip_read: false,
+        ..full_perms()
+    };
+    s.set_perms(h, sender, full_perms(), denied);
+    s.copy_text(sender, "before permission");
+    s.run();
+    s.set_perms(h, sender, full_perms(), full_perms());
+    s.run();
+    assert_eq!(s.count_sent(sender, h, is_announce), 0);
+    assert_eq!(s.text(h), None);
+    s.copy_text(sender, "after permission");
+    s.run();
+    assert_eq!(s.text(h).as_deref(), Some("after permission"));
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn live_availability_kind_losses_only_cancel_the_affected_clipboard_work() {
+    let (mut s, hub, peers) = file_star(1);
+    let target = peers[0];
+    let source = s.id(hub);
+    s.hold_files = true;
+    focus_on(&mut s, hub, target);
+    s.copy_files(hub, vec!["/tmp/availability".into()]);
+    s.run();
+    let offer = match offers_to(&s, target).as_slice() {
+        [(_, false, ClipPayload::Files { offer }, _)] => *offer,
+        other => panic!("missing file offer: {other:?}"),
+    };
+    let env = env_of(&s, target);
+    let sync = &mut s.nodes[target].sync;
+    assert!(sync
+        .update_peer_caps(source, Caps::CLIP_FILES, env)
+        .is_empty());
+    assert!(sync.expects_files(source, offer));
+    let canceled = sync.update_peer_caps(source, Caps::CLIP_TEXT, env);
+    assert!(!sync.expects_files(source, offer));
+    assert!(canceled.contains(&Output::CancelFiles {
+        peer: Endpoint::Peer(source),
+        offer
+    }));
+    assert_eq!(
+        canceled
+            .iter()
+            .filter(
+                |o| matches!(o,Output::Send(p,Message::ClipResult{applied:false,..}) if *p==source)
+            )
+            .count(),
+        1
+    );
+    assert!(sync
+        .update_peer_caps(source, Caps::CLIP_FILES | Caps::CLIP_TEXT, env)
+        .is_empty());
+    assert!(sync.files_ready(source, offer, env).is_empty());
+    assert_eq!(sync.lease, Some((source, FOCUS)));
+    assert_eq!(publishes(&s, target), 0);
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn live_availability_restoring_text_keeps_version_limits_and_drops_stale_writes() {
+    let (mut c, env, p) = wd_setup();
+    let all = wd_info().caps;
+    assert!(c.update_peer_caps(HUB_ID, Caps::CLIP_TEXT, env).is_empty());
+    assert!(c
+        .publish_result(p.prepared, Err(PublishFailure::Busy), env)
+        .is_empty());
+    assert!(c.retry.is_some());
+    let canceled = c.update_peer_caps(HUB_ID, Caps::CLIP_FILES, env);
+    assert!(wd_result(&canceled, false));
+    assert!(c.retry.is_none());
+    let mut offer = Message::ClipOffer {
+        version: 2,
+        origin: Origin {
+            id: HUB_ID,
+            name: "hub".into(),
+        },
+        explicit: false,
+        payload: ClipPayload::Text("already rejected".into()),
+    };
+    assert!(wd_result(&c.on_message(HUB_ID, &offer, env), false));
+    assert!(c.update_peer_caps(HUB_ID, all, env).is_empty());
+    assert!(wd_result(&c.on_message(HUB_ID, &offer, env), false));
+    assert!(c.tick(env).is_empty());
+    if let Message::ClipOffer { version, .. } = &mut offer {
+        *version += 1;
+    }
+    assert!(matches!(
+        c.on_message(HUB_ID, &offer, env).as_slice(),
+        [Output::Publish(_)]
+    ));
+    let (mut c, env, p) = wd_setup();
+    c.update_peer_caps(HUB_ID, Caps::CLIP_FILES, env);
+    c.update_peer_caps(HUB_ID, all, env);
+    assert_withdrawn_ok(&mut c, &p, env);
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn live_availability_old_mesh_requests_and_announcements_stay_spent_after_a_grant() {
+    let (mut s, m) = mesh(2);
+    let (a, b) = (m[0], m[1]);
+    s.copy_text(a, "previously announced");
+    assert!(s.step_where(|e| matches!(e, Event::Msg { msg, .. } if is_announce(msg))));
+    let peer = s.id(b);
+    let env = env_of(&s, a);
+    let caps = s.nodes[a].sync.peers[&peer].info.caps;
+    for c in [caps.difference(Caps::CLIP_TEXT), caps] {
+        let out = s.nodes[a].sync.update_peer_caps(peer, c, env);
+        s.emit(a, out);
+    }
+    s.run();
+    assert_eq!(s.count_sent(a, b, is_data), 0);
+    assert_eq!(s.text(b), None);
+    let sync = &mut s.nodes[a].sync;
+    let mut msg = Message::ClipAnnounce {
+        version: 1,
+        kind: ClipKind::Text { bytes: 5 },
+    };
+    sync.update_peer_caps(peer, caps.difference(Caps::CLIP_TEXT), env);
+    assert!(sync.on_message(peer, &msg, env).is_empty());
+    sync.update_peer_caps(peer, caps, env);
+    assert!(sync.on_message(peer, &msg, env).is_empty());
+    if let Message::ClipAnnounce { version, .. } = &mut msg {
+        *version += 1;
+    }
+    assert!(sync
+        .on_message(peer, &msg, env)
+        .iter()
+        .any(|o| matches!(o, Output::Send(_, Message::ClipFetch { version: 2 }))));
+}
+
+#[test]
+fn new_file_access_preserves_the_existing_text_route() {
+    let (mut s, h, peers) = star(1);
+    let t = peers[0];
+    s.copy_text(h, "permitted");
+    let files = Perms {
+        files_send: true,
+        files_receive: true,
+        ..full_perms()
+    };
+    s.set_perms(h, t, files, files);
+    focus_on(&mut s, h, t);
+    s.run();
+    assert_eq!(s.text(t).as_deref(), Some("permitted"));
+}
+
+#[test]
+fn mesh_fetch_belongs_to_the_session_that_received_the_announcement() {
+    let (mut s, m) = mesh(2);
+    let (a, b) = (m[0], m[1]);
+    s.copy_text(a, "old session");
+    assert!(s.step_where(|e| matches!(e, Event::Msg { msg, .. } if is_announce(msg))));
+    s.relink(a, b);
+    s.run();
+    assert_eq!(s.text(b), None);
+    assert_eq!(s.count_sent(a, b, is_data), 0);
+    s.copy_text(a, "new session");
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("new session"));
 }
 
 #[test]
@@ -1426,7 +1685,7 @@ fn focus_away_cancels_unfinished_nonexplicit_file_offer() {
 }
 
 #[test]
-fn fetch_timeout_reports_failure() {
+fn fetch_timeout_reports_a_stalled_reply() {
     let (mut s, h, t) = star(2);
     let (a, b) = (t[0], t[1]);
     focus_on(&mut s, h, b);
@@ -1442,10 +1701,10 @@ fn fetch_timeout_reports_failure() {
         )
     });
     s.tick(h);
-    assert!(!s.nodes[h].statuses.contains(&ClipboardStatus::Failed));
+    assert!(!s.nodes[h].statuses.contains(&ClipboardStatus::TimedOut));
     s.advance(FETCH_TIMEOUT);
     s.tick(h);
-    assert!(s.nodes[h].statuses.contains(&ClipboardStatus::Failed));
+    assert!(s.nodes[h].statuses.contains(&ClipboardStatus::TimedOut));
     s.run();
     assert_eq!(s.text(b), None);
 }
@@ -2031,4 +2290,76 @@ fn perm_off_seen_only_at_peer_up_withdraws_inflight() {
     c.peer_updated(HUB_ID, wd_perms(true), wd_perms(true), env);
     let o = c.publish_result(p.prepared, Ok(42), env);
     assert!(o.contains(&Output::Release { token: 42 }), "{o:?}");
+}
+
+fn ongoing_mesh_fetch() -> (Sim, NodeId, NodeId) {
+    let (mut s, peers) = mesh(2);
+    let (from, to) = (peers[0], peers[1]);
+    s.copy_text(from, "remote");
+    while !s.events.iter().any(|ev| {
+        matches!(
+            ev,
+            Event::Msg {
+                msg: Message::ClipData { .. },
+                ..
+            }
+        )
+    }) {
+        assert!(s.step());
+    }
+    (s, from, to)
+}
+
+fn sample_fetch(s: &mut Sim, from: NodeId, to: NodeId, age: Duration) -> Vec<Output> {
+    let env = Env {
+        now: s.now,
+        token: s.nodes[to].clip.change_token(),
+    };
+    let source = s.id(from);
+    s.nodes[to].sync.tick_with_progress(env, |peer, version| {
+        assert_eq!(peer, source);
+        assert_eq!(version, 1);
+        Some(env.now - age)
+    })
+}
+
+#[test]
+fn progress_for_the_requested_text_keeps_a_slow_fetch_alive() {
+    let (mut s, from, to) = ongoing_mesh_fetch();
+    for _ in 0..15 {
+        s.advance(Duration::from_secs(4));
+        assert!(sample_fetch(&mut s, from, to, Duration::from_secs(1)).is_empty());
+    }
+    s.run();
+    assert_eq!(s.text(to).as_deref(), Some("remote"));
+    assert_eq!(s.nodes[to].handle.writes().len(), 1);
+}
+
+#[test]
+fn stalled_and_overlong_text_replies_expire_and_late_data_is_discarded() {
+    for (elapsed, age) in [
+        (FETCH_TIMEOUT * 3, FETCH_TIMEOUT),
+        (MAX_FETCH_DURATION, Duration::ZERO),
+    ] {
+        let (mut s, from, to) = ongoing_mesh_fetch();
+        s.advance(elapsed);
+        assert_eq!(
+            sample_fetch(&mut s, from, to, age),
+            [Output::Status(ClipboardStatus::TimedOut)]
+        );
+        assert!(sample_fetch(&mut s, from, to, Duration::ZERO).is_empty());
+        s.run();
+        assert!(s.nodes[to].handle.writes().is_empty());
+    }
+}
+
+#[test]
+fn slow_incoming_text_never_overwrites_a_new_local_copy() {
+    let (mut s, from, to) = ongoing_mesh_fetch();
+    s.advance(FETCH_TIMEOUT * 2);
+    assert!(sample_fetch(&mut s, from, to, Duration::ZERO).is_empty());
+    s.copy_text(to, "newer local");
+    s.run();
+    assert_eq!(s.text(to).as_deref(), Some("newer local"));
+    assert!(s.nodes[to].handle.writes().is_empty());
 }

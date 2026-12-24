@@ -17,8 +17,9 @@ export function validateSettings(s) {
   const rawName = typeof s?.name === "string" ? s.name : "";
   const name = rawName.trim();
   if (!name) errors.name = "Enter a device name.";
-  else if (/\p{Cc}/u.test(rawName)) errors.name = "Remove control characters from the device name.";
-  else if (utf8Length(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
+  else if (/[\p{Cc}\u00ad\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/u.test(rawName)) {
+    errors.name = "Remove control or directional characters from the device name.";
+  } else if (utf8Length(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
   if (!validPort(port)) errors.port = "Enter a whole number from 1 to 65535 for the port.";
@@ -127,7 +128,9 @@ export function createSettingsDraft(read, enabled = () => true) {
 
   function prepare() {
     const before = latest;
-    const sendRev = latestRev;
+    // A reply can pin a value before the corresponding snapshot is published.
+    // A state older than that reply must never confirm the next save.
+    const sendRev = pinned?.threshold == null ? latestRev : Math.max(latestRev ?? 0, pinned.threshold);
     const fields = new Set(touched);
     const values = effective();
     for (const field of fields) {
@@ -144,7 +147,28 @@ export function createSettingsDraft(read, enabled = () => true) {
       const key = patchKey(field);
       patch[key] = { before: originals.get(key) ?? patchValue(key, base), after: patchValue(key, values) };
     }
-    return { ok: true, patch, accept: reply => accept(reply, { before, sendRev, fields, values }) };
+    // Only a newer revision can confirm this operation from an event. When
+    // older desktops supplied no initial revision, a separate status check
+    // may verify the saved values, without attributing them to this write.
+    function confirmed(checked) {
+      if (sendRev === null) {
+        if (checked !== latest || latest === before) return null;
+      } else if (latestRev === null || latestRev <= sendRev) return null;
+      const changes = Object.entries(patch);
+      if (!changes.length) return null;
+      for (const [key, { after }] of changes) {
+        if (key === "chord") {
+          if (!["ctrl", "alt", "shift", "meta", "key"].every(k => latest.chord?.[k] === after[k])) return null;
+        } else {
+          const value = key.startsWith("exp_") ? latest.experimental?.[key.slice(4)] : latest[key];
+          if (value !== after) return null;
+        }
+      }
+      const result = { settings: latest, settings_rev: latestRev };
+      if (sendRev === null) result.matched = true;
+      return result;
+    }
+    return { ok: true, patch, confirmed, accept: reply => accept(reply, { before, sendRev, fields, values }) };
   }
 
   function accept(reply, { before, sendRev, fields, values }) {

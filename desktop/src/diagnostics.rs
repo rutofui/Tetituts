@@ -238,6 +238,9 @@ impl Peers {
                 self.number(peer),
                 if up { "up" } else { "down" }
             ),
+            Event::Connection { peer, event } => {
+                format!("connection peer#{} {event:?}", self.number(peer))
+            }
             Event::Lease {
                 peer,
                 incoming,

@@ -24,6 +24,7 @@ pub(super) struct PeerCtl {
     pub(super) gen: u64,
     mux: MuxHandle,
     lease: ControllerLease,
+    input_ready: bool,
     pointer_absolute: bool,
     swap_ctrl_cmd: bool,
     broadcast_approved: bool,
@@ -49,6 +50,7 @@ impl PeerCtl {
     fn params(&self, shared_mode: bool) -> PeerParams {
         PeerParams {
             connection: self.gen,
+            input_ready: self.input_ready,
             pointer_absolute: self.pointer_absolute,
             grant_timeout: self.timing.2,
             lease_lifetime: self.timing.0,
@@ -307,6 +309,7 @@ impl Ctl {
             CtlCmd::PeerParams {
                 peer,
                 gen,
+                input_ready,
                 pointer_absolute,
                 swap_ctrl_cmd,
                 broadcast_approved,
@@ -317,6 +320,7 @@ impl Ctl {
                 let mode = self.shared;
                 if let Some(p) = self.peers.get_mut(&peer).filter(|p| p.gen == gen) {
                     p.shared = shared;
+                    p.input_ready = input_ready;
                     p.pointer_absolute = pointer_absolute;
                     p.swap_ctrl_cmd = swap_ctrl_cmd;
                     p.broadcast_approved = broadcast_approved;
@@ -443,6 +447,7 @@ impl Ctl {
             gen: up.gen,
             mux: up.mux,
             lease,
+            input_ready: up.input_ready,
             pointer_absolute: up.pointer_absolute,
             swap_ctrl_cmd: up.swap_ctrl_cmd,
             broadcast_approved: up.broadcast_approved,
@@ -669,6 +674,12 @@ impl Ctl {
                 }
                 self.apply(outs, q, now, cause);
             }
+            // Finish releasing input and leases before touching the portal.
+            // Activations already queued are still rejected in on_captured.
+            let changes = self.router.suspend_barriers(self.control_blocked());
+            if !changes.is_empty() {
+                self.apply(changes, q, now, None);
+            }
             self.drain_members(now, q);
             // C2/C3 (W1): klaim baru setelah router benar-benar `Local`.
             if std::mem::take(&mut self.claim_after)
@@ -812,13 +823,17 @@ impl Ctl {
                         && matches!(action, UnavailableAction::Focus(_))
                         && matches!(
                             reason,
-                            UnavailableReason::Held | UnavailableReason::PeerOffline
+                            UnavailableReason::Held
+                                | UnavailableReason::PeerOffline
+                                | UnavailableReason::TargetNotReady
                         )
                     {
-                        cause = Some(if reason == UnavailableReason::Held {
-                            EdgeFailure::Held
-                        } else {
-                            EdgeFailure::Offline
+                        cause = Some(match reason {
+                            UnavailableReason::Held => EdgeFailure::Held,
+                            UnavailableReason::TargetNotReady => {
+                                EdgeFailure::Denied(DenyReason::Unsupported)
+                            }
+                            _ => EdgeFailure::Offline,
                         });
                     } else {
                         self.ev.ctl(CtlEvent::Unavailable { action, reason });
@@ -880,14 +895,28 @@ impl Ctl {
             }
         }
         self.members.clear();
+        self.retire_source();
+        for worker in self.source_workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.controlling.store(false, Ordering::Release);
+    }
+
+    fn retire_source(&mut self) {
         self.want_source = false;
         self.stop_bridge();
         if let Some(cap) = self.capture.take() {
             cap.stop();
         }
-        for worker in self.source_workers.drain(..) {
-            let _ = worker.join();
-        }
+    }
+}
+
+// Normal shutdown also releases leases and joins the workers. If the
+// controller exits early, an adapter may still retain its event sender.
+// Signal the bridge explicitly so it never depends on that sender dropping.
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        self.retire_source();
         self.controlling.store(false, Ordering::Release);
     }
 }

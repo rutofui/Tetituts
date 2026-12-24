@@ -1,6 +1,44 @@
 //! Penemuan LAN, BLE dan Tailscale, pembaruan rute dan diagnosis di pekerja.
 
 use super::*;
+use crate::engine::api::{DiagCode, DiagStatus};
+
+/// The pairing handshake establishes reachability even before the devices
+/// know each other. Only a completed local pairing can confirm the identity.
+/// Checking a connection never starts pairing or modifies the trust store.
+fn identity_step(trust: &TrustStore, certificate: Option<&[u8]>) -> DiagStep {
+    let Some(der) = certificate else {
+        return DiagStep::new(
+            "trust",
+            DiagStatus::Skipped,
+            "No device identity to check",
+            0,
+        );
+    };
+    let started = Instant::now();
+    let pending = trust
+        .trusted_cert(der)
+        .and_then(|id| trust.snapshot().get(&id).map(|p| p.pending));
+    let elapsed = started.elapsed().as_millis() as u64;
+    let (message, advice) = match pending {
+        Some(false) => return DiagStep::new(
+            "trust", DiagStatus::Ok, "The device identity matches a completed local pairing.", elapsed,
+        ),
+        Some(true) => (
+            "Pairing is still pending",
+            "Finish pairing on both computers, then check again.",
+        ),
+        None => (
+            "This computer does not recognize the device at this address",
+            "If you expected a paired computer, check the address first. To add a computer, select Allow pairing on it and compare the codes on both screens.",
+        ),
+    };
+    netdiag::Diagnosis {
+        code: DiagCode::UntrustedPeer,
+        advice: advice.into(),
+    }
+    .into_step("trust", message.into(), elapsed)
+}
 
 impl Net {
     pub(in crate::engine) fn direct_for(&self, remote: Option<SocketAddr>) -> Option<bool> {
@@ -16,6 +54,25 @@ impl Net {
             .direct
     }
 
+    pub fn discovery_view(&self) -> DiscoveryView {
+        self.discovery
+    }
+
+    pub fn current_lan(&self, token: &Arc<AtomicBool>) -> bool {
+        self.browse
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, token))
+    }
+
+    pub fn lan_stopped(&mut self, token: &Arc<AtomicBool>) -> bool {
+        if !self.current_lan(token) {
+            return false;
+        }
+        let _ = self.browse_lan(false);
+        self.discovery.lan_interrupted = true;
+        true
+    }
+
     pub fn background_lan(&self) -> bool {
         self.init_tuning.background_lan
     }
@@ -28,11 +85,36 @@ impl Net {
                 stop.store(true, Ordering::SeqCst);
             }
             self.lan = LanCandidates::new();
+            self.discovery.lan_interrupted = false;
             return Ok(());
         }
         if self.browse.is_some() {
             return Ok(());
         }
+        let result = self.start_lan();
+        self.discovery.lan_interrupted = result.is_err();
+        result
+    }
+
+    // A fresh daemon starts with the initial mDNS query interval. Keep an
+    // existing subscription until its replacement starts successfully.
+    pub fn refresh_lan(&mut self) -> Result<(), EngineError> {
+        if self.browse.is_none() {
+            return self.browse_lan(true);
+        }
+        if !self.lan.is_empty()
+            || self
+                .last_lan_refresh
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        {
+            return Ok(());
+        }
+        self.start_lan()?;
+        self.last_lan_refresh = Some(Instant::now());
+        Ok(())
+    }
+
+    fn start_lan(&mut self) -> Result<(), EngineError> {
         if self.down {
             return Err(EngineError::stopped());
         }
@@ -46,33 +128,50 @@ impl Net {
             while !flag.load(Ordering::Relaxed) {
                 match browser.poll() {
                     Ok(Some(change)) => {
-                        if !ev.net(NetEvent::Lan(change)) {
+                        if !ev.net(NetEvent::Lan(flag.clone(), change)) {
                             return;
                         }
                     }
                     Ok(None) => thread::sleep(poll),
                     Err(_) => {
-                        ev.net(NetEvent::LanStopped);
+                        ev.net(NetEvent::LanStopped(flag));
                         return;
                     }
                 }
             }
         })
         .map_err(|e| EngineError::new("gagal_penemuan", e.kind().to_string()))?;
-        self.browse = Some(stop);
+        if let Some(previous) = self.browse.replace(stop) {
+            previous.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
     /// `ProbeTailscale`: pekerja `tailscale::status()` -> `NetEvent::Tailscale`.
-    pub fn probe_tailscale(&mut self) {
+    pub fn probe_tailscale(&mut self) -> Result<(), EngineError> {
+        if self.down {
+            return Err(EngineError::stopped());
+        }
+        // Manual and periodic requests share one bounded CLI invocation.
+        if self.discovery.tailscale_checking {
+            return Ok(());
+        }
         let ev = self.ev.clone();
         let cli = self.init_tuning.tailscale_cli.clone();
-        let _ = spawn_named("tetituts-tailscale", move || {
+        spawn_named("tetituts-tailscale", move || {
             ev.net(NetEvent::Tailscale(match cli {
                 Some(cli) => tailscale::status_with(&cli, tailscale::STATUS_TIMEOUT),
                 None => tailscale::status(),
             }));
-        });
+        })
+        .map_err(|e| {
+            EngineError::new(
+                "gagal_penemuan",
+                format!("Could not check Tailscale ({}). Try again.", e.kind()),
+            )
+        })?;
+        self.discovery.tailscale_checking = true;
+        Ok(())
     }
 
     /// Selang probe otomatis (`NetTuning::tailscale_auto`).
@@ -80,29 +179,38 @@ impl Net {
         self.init_tuning.tailscale_auto
     }
 
-    /// Jabat tangan diagnosis memakai ALPN `pair/1` (menerima sertifikat server mana
-    /// pun); ia membuktikan layanan Tetituts menjawab, bukan identitas peer.
-    pub fn diagnose(&mut self, endpoint: String) -> io::Result<()> {
+    /// Check service reachability and report the local pairing match separately.
+    pub fn diagnose(&mut self, endpoint: String, request_id: Option<u64>) -> io::Result<()> {
         static WORKERS: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(2));
         let permit = WORKERS.try_acquire().ok_or(io::ErrorKind::WouldBlock)?;
         let identity = self.identity.clone();
+        let trust = self.trust.clone();
         let timeout = self.init_tuning.handshake_timeout;
         let ev = self.ev.clone();
         spawn_named("tetituts-diagnose", move || {
             let _permit = permit;
+            let mut certificate = None;
             let mut handshake = |stream: TcpStream, _addr: SocketAddr| -> io::Result<()> {
                 let _ = stream.set_nodelay(true);
-                connect_pairing(stream, &identity, timeout)
-                    .map(|_| ())
-                    .map_err(io_of)
+                let (_, cert) = connect_pairing(stream, &identity, timeout).map_err(io_of)?;
+                certificate = Some(cert);
+                Ok(())
             };
-            let steps = netdiag::diagnose(
+            let mut steps = netdiag::diagnose(
                 &endpoint,
                 DEFAULT_PORT,
                 &DiagOptions::default(),
                 &mut handshake,
             );
-            ev.net(NetEvent::Diagnosis { endpoint, steps });
+            steps.push(identity_step(
+                &trust,
+                certificate.as_ref().map(|cert| cert.as_ref()),
+            ));
+            ev.net(NetEvent::Diagnosis {
+                endpoint,
+                request_id,
+                steps,
+            });
         })?;
         Ok(())
     }
@@ -113,8 +221,6 @@ impl Net {
     /// `RouteBook` (`replace_source(.., Lan, ..)`); dial tetap dipaku sertifikat
     /// (`connect_trusted`), jadi `id8` yang tak terautentikasi tidak berbahaya.
     /// Hanya berlaku selama `BrowseLan` hidup (event terlambat setelah berhenti diabaikan).
-    /// ponytail: `Removed` tidak mencabut alamat LAN dari `RouteBook` (alamat basi
-    /// diganti `replace_source` pada penampakan berikutnya atau diusir batas 8).
     pub fn apply_lan_change(
         &mut self,
         change: DiscoveryChange,
@@ -123,6 +229,15 @@ impl Net {
         if self.browse.is_none() {
             return false;
         }
+        let fullname = match &change {
+            DiscoveryChange::Upsert(found) => &found.fullname,
+            DiscoveryChange::Removed(fullname) => fullname,
+        };
+        let previous_id8 = self
+            .lan
+            .iter()
+            .find(|candidate| candidate.fullname == *fullname)
+            .and_then(|candidate| candidate.id8.clone());
         let seen_id8 = match &change {
             DiscoveryChange::Upsert(found) => {
                 if found.is_self(&self.own_id8) {
@@ -138,6 +253,15 @@ impl Net {
             DiscoveryChange::Removed(_) => None,
         };
         let changed = self.lan.apply(change);
+        // A withdrawal or a reassigned service name changes the old
+        // device's route set, including the case of its final address.
+        if changed && previous_id8 != seen_id8 {
+            if let Some(id8) = previous_id8 {
+                if let Some(&peer) = trusted_id8.get(&id8) {
+                    self.refresh_lan_routes(peer, &id8);
+                }
+            }
+        }
         if let Some(id8) = seen_id8 {
             if let Some(&peer) = trusted_id8.get(&id8) {
                 self.refresh_lan_routes(peer, &id8);
@@ -154,9 +278,7 @@ impl Net {
             .filter(|found| found.id8.as_deref() == Some(id8))
             .flat_map(|found| found.addresses.iter().map(|a| RouteTarget::Ip(*a)))
             .collect();
-        if !targets.is_empty() {
-            self.routes.replace_source(peer, RouteSource::Lan, targets);
-        }
+        self.routes.replace_source(peer, RouteSource::Lan, targets);
     }
 
     /// Simpan status Tailscale lalu (hanya bila `Running`) isi rute `Tailscale` tiap peer
@@ -172,17 +294,23 @@ impl Net {
     /// gagal dial dan tidak pernah lolos sebagai peer.
     /// ponytail: tebakan port = port rute IP lain peer itu, cadangan `DEFAULT_PORT`.
     pub fn apply_tailscale(&mut self, status: TailscaleStatus) {
-        let running = status.state == TailscaleState::Running;
+        self.discovery.tailscale_checking = false;
+        self.discovery.tailscale_revision = self.discovery.tailscale_revision.wrapping_add(1);
         self.tailscale = Some(status);
-        if running {
-            self.sync_tailscale_routes();
-        }
+        self.sync_tailscale_routes();
     }
 
     /// Alamat tailnet (IP atau nama MagicDNS) yang sudah diautentikasi untuk `peer`
     /// (lihat [`Net::apply_tailscale`]).
     fn tailscale_bound(&self, peer: DeviceId) -> Option<TailscaleBind> {
-        [self.routes.last_ok(peer), self.routes.active_target(peer)]
+        // For a short name, only the authenticated socket can identify a
+        // tailnet node. A matching name alone cannot establish trust.
+        if let Some(RouteTarget::Ip(addr)) = lock(&self.dial_targets).get(&peer) {
+            if routes::is_tailscale_addr(addr.ip()) {
+                return Some(TailscaleBind::Ip(addr.ip().to_canonical()));
+            }
+        }
+        [self.routes.active_target(peer), self.routes.last_ok(peer)]
             .into_iter()
             .flatten()
             .find_map(|t| match t {
@@ -217,7 +345,7 @@ impl Net {
         let nodes: Vec<tailscale::TsNode> = status
             .peers
             .iter()
-            .filter(|n| !n.ips.is_empty())
+            .filter(|n| status.state == TailscaleState::Running && n.online && !n.ips.is_empty())
             .cloned()
             .collect();
         let pick = |n: &tailscale::TsNode| -> IpAddr {
@@ -260,7 +388,7 @@ impl Net {
                             || n.dns_name.split('.').next() == Some(name.as_str())
                     };
                     let free: Vec<&tailscale::TsNode> =
-                        nodes.iter().filter(|n| n.online && !taken(n)).collect();
+                        nodes.iter().filter(|n| !taken(n)).collect();
                     let mut order: Vec<&tailscale::TsNode> =
                         free.iter().copied().filter(|n| named(n)).collect();
                     let rest: Vec<&tailscale::TsNode> =
@@ -282,9 +410,7 @@ impl Net {
         for (id, targets, direct) in plan {
             self.routes
                 .replace_source(id, RouteSource::Tailscale, targets);
-            if direct.is_some() {
-                self.routes.set_tailscale_direct(id, direct);
-            }
+            self.routes.set_tailscale_direct(id, direct);
         }
     }
 

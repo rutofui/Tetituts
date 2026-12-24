@@ -193,6 +193,9 @@ impl InputSink for HeldSink {
     fn caps(&self) -> SinkCaps {
         self.inner.caps()
     }
+    fn remote_input_status(&self) -> Option<RemoteInputStatus> {
+        self.inner.remote_input_status()
+    }
     fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
         self.inner.set_monitors(monitors)
     }
@@ -270,6 +273,22 @@ fn layout_cmd() -> CtlCmd {
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
+}
+
+// A scheduling gap in the capture bridge is not an acknowledgement. Drain
+// the real channel at the current simulated time before advancing the clock.
+fn await_capture(ctl: &mut Ctl, rx: &Receiver<CtlIn>, expected: Captured, now: Instant) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let msg = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| panic!("waiting for {expected:?}: {e}"));
+        let received = matches!(&msg, CtlIn::Captured { item, .. } if *item == expected);
+        assert!(ctl.on_in(msg, now));
+        if received {
+            return;
+        }
+    }
 }
 
 struct Node {
@@ -405,6 +424,7 @@ impl Rig {
             mux: cmux.clone(),
             class: RouteClass::Fast,
             timing: LEASE_FAST_DEFAULT,
+            input_ready: true,
             pointer_absolute: true,
             swap_ctrl_cmd: false,
             broadcast_approved: true,
@@ -437,12 +457,17 @@ impl Rig {
         self.ctl.on_in(CtlIn::Cmd(c), now);
     }
 
+    fn capture(&mut self, item: Captured) {
+        self.src.emit(item);
+        await_capture(&mut self.ctl, &self.rx, item, self.clock.now());
+        self.pump();
+    }
+
     fn emit(&mut self, input: Input) {
-        self.src.emit(Captured::Input {
+        self.capture(Captured::Input {
             input,
             at: Instant::now(),
         });
-        self.pump();
     }
 
     fn focus(&mut self, peer: DeviceId) {
@@ -647,6 +672,248 @@ fn ended_with(n: &Node, why: EndReason) -> bool {
 }
 
 #[test]
+fn portal_loss_returns_control_before_the_general_permission_poll() {
+    let mut rig = Rig::new(&[B]);
+    rig.node(B).sink.set_remote_input(RemoteInputStatus::Ready);
+    rig.focus(B);
+    let button = Btn::Button(1);
+    rig.emit(KEY);
+    rig.advance(ms(60));
+    rig.emit(Input::Down(button));
+    // The session can close between reading its capabilities and reading
+    // its status. Do not wait for the next two-second OS permission poll.
+    rig.node(B).sink.set_remote_input(RemoteInputStatus::Failed);
+    rig.advance(ms(50));
+    let node = rig.node(B);
+    assert!(ended_with(node, EndReason::Error));
+    assert!(node.tgt.lease.active_id().is_none());
+    let events = got(&node.sink);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0..2], [KEY, Input::Down(button)]);
+    assert!(events[2..].contains(&KEY_UP));
+    assert!(events[2..].contains(&Input::Up(button)));
+    assert!(!rig.controlling.load(Ordering::Acquire));
+}
+
+#[test]
+fn portal_blocks_grants_with_stale_capabilities_until_authorized() {
+    let mut rig = Rig::new(&[B]);
+    let now = rig.clock.now();
+    let n = rig.node(B);
+    for shared in [false, true] {
+        for status in [
+            RemoteInputStatus::Starting,
+            RemoteInputStatus::PermissionDenied,
+            RemoteInputStatus::Failed,
+            RemoteInputStatus::Paused,
+            RemoteInputStatus::Unsupported,
+        ] {
+            n.sink.set_remote_input(status);
+            n.tgt.on_in(
+                TgtIn::Cmd(TgtCmd::Grant {
+                    peer: HOST,
+                    gen: n.gen,
+                    purpose: LeasePurpose::Focus,
+                    shared,
+                }),
+                now,
+            );
+            assert!(n.tgt.lease.active_id().is_none(), "{status:?}");
+            assert!(n.tgt.shared.is_empty(), "{status:?}");
+        }
+    }
+}
+
+#[test]
+fn portal_pause_retires_a_shared_lease_without_incoming_traffic() {
+    let mut rig = Rig::new(&[B]);
+    let now = rig.clock.now();
+    let n = rig.node(B);
+    n.sink.set_remote_input(RemoteInputStatus::Ready);
+    n.tgt.on_in(
+        TgtIn::Cmd(TgtCmd::Grant {
+            peer: HOST,
+            gen: n.gen,
+            purpose: LeasePurpose::Focus,
+            shared: true,
+        }),
+        now,
+    );
+    assert!(n.tgt.shared.contains_key(&HOST));
+    n.sink.set_remote_input(RemoteInputStatus::Paused);
+    n.sink.set_caps(SinkCaps::default());
+    n.tgt.tick(now + ms(110));
+    assert!(n.tgt.shared.is_empty());
+    rig.collect();
+    assert!(ended_with(rig.node(B), EndReason::Error));
+}
+
+#[test]
+fn portal_advice_only_follows_an_interrupted_mouse_button() {
+    for (control, released_before_loss, expected) in [
+        (Btn::Button(1), false, true),
+        (Btn::Button(3), false, true),
+        (Btn::Button(1), true, false),
+        (Btn::Key(4), false, false),
+    ] {
+        let mut rig = Rig::new(&[B]);
+        rig.node(B).sink.set_remote_input(RemoteInputStatus::Ready);
+        rig.focus(B);
+        rig.emit(Input::Down(control));
+        if released_before_loss {
+            rig.emit(Input::Up(control));
+        }
+        rig.node(B)
+            .sink
+            .set_remote_input(RemoteInputStatus::PermissionDenied);
+        rig.advance(ms(100));
+        rig.advance(ms(200));
+        let ends = rig
+            .node(B)
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                TargetEvent::LeaseEnded {
+                    interrupted_button, ..
+                } => Some(*interrupted_button),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ends, [expected]);
+    }
+}
+
+#[test]
+fn portal_general_poll_also_detects_session_loss_with_stale_caps() {
+    let mut rig = Rig::new(&[B]);
+    rig.node(B).sink.set_remote_input(RemoteInputStatus::Ready);
+    rig.focus(B);
+    rig.emit(Input::Down(Btn::Button(1)));
+    let now = rig.clock.now();
+    let n = rig.node(B);
+    n.sink.set_remote_input(RemoteInputStatus::Failed);
+    n.tgt.on_in(
+        TgtIn::Cmd(TgtCmd::PollSink(
+            RecordingSink::new().caps(),
+            Some(RemoteInputStatus::Ready),
+        )),
+        now,
+    );
+    assert!(n.tgt.lease.active_id().is_none());
+    assert_eq!(
+        got(&n.sink),
+        [Input::Down(Btn::Button(1)), Input::Up(Btn::Button(1))]
+    );
+    rig.collect();
+    assert!(matches!(
+        rig.node(B).events.last(),
+        Some(TargetEvent::LeaseEnded {
+            why: EndReason::Error,
+            interrupted_button: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn portal_fresh_grant_never_replays_the_drag_or_its_recovery_notice() {
+    let mut rig = Rig::new(&[B]);
+    let now = rig.clock.now();
+    let n = rig.node(B);
+    let gen = n.gen;
+    let grant = || {
+        TgtIn::Cmd(TgtCmd::Grant {
+            peer: HOST,
+            gen,
+            purpose: LeasePurpose::Focus,
+            shared: false,
+        })
+    };
+    n.sink.set_remote_input(RemoteInputStatus::Ready);
+    n.tgt.on_in(grant(), now);
+    let id = n.tgt.lease.active_id().unwrap();
+    let button = Btn::Button(1);
+    let press = |seq| TgtIn::Lease {
+        peer: HOST,
+        gen,
+        item: LeaseItem::Frame(Frame::Input {
+            id,
+            seq,
+            event: Input::Down(button),
+        }),
+    };
+    n.tgt.on_in(press(0), now);
+    n.sink.set_remote_input(RemoteInputStatus::Failed);
+    n.tgt.tick(now + ms(100));
+    assert!(n.tgt.lease.active_id().is_none());
+    n.sink.set_remote_input(RemoteInputStatus::Ready);
+    n.tgt.on_in(grant(), now + ms(130));
+    let fresh = n.tgt.lease.active_id().unwrap();
+    assert_ne!(id, fresh);
+    n.tgt.on_in(press(1), now + ms(140));
+    n.tgt.tick(now + ms(240));
+    assert_eq!(n.tgt.lease.active_id(), Some(fresh));
+    n.tgt.on_in(
+        TgtIn::Cmd(TgtCmd::End {
+            why: EndReason::Released,
+        }),
+        now + ms(245),
+    );
+    assert_eq!(got(&n.sink), [Input::Down(button), Input::Up(button)]);
+    rig.collect();
+    let ends = rig
+        .node(B)
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            TargetEvent::LeaseEnded {
+                interrupted_button, ..
+            } => Some(*interrupted_button),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ends, [true, false]);
+}
+
+#[test]
+fn locked_desktop_removes_screen_edges_and_restores_only_the_latest_layout() {
+    let mut rig = Rig::with_caps(
+        &[B],
+        SourceCaps {
+            pointer_observe: false,
+            barriers: true,
+        },
+    );
+    let (initial, edges) = rig.src.barrier_history().pop().unwrap();
+    assert!(!edges.is_empty());
+    rig.cmd(CtlCmd::SetLocked(true));
+    let (paused, during_lock) = rig.src.barrier_history().pop().unwrap();
+    assert_ne!(initial, paused);
+    assert!(during_lock.is_empty());
+    let since = rig.src.barrier_history().len();
+    let mut layout = layout_cmd();
+    if let CtlCmd::LayoutApplied { local_monitors, .. } = &mut layout {
+        local_monitors[0].x -= 80;
+    }
+    rig.cmd(layout);
+    rig.cmd(CtlCmd::SetLocked(true));
+    assert!(rig.src.barrier_history()[since..]
+        .iter()
+        .all(|(_, list)| list.is_empty()));
+    rig.cmd(CtlCmd::SetLocked(false));
+    let (resumed, restored) = rig.src.barrier_history().pop().unwrap();
+    assert_ne!(initial, resumed);
+    assert_ne!(paused, resumed);
+    assert_eq!(restored.len(), edges.len());
+    for (next, old) in restored.iter().zip(&edges) {
+        assert_eq!(next.x1, old.x1 - 80);
+        assert_eq!(next.x2, old.x2 - 80);
+    }
+    assert!(rig.controller_idle());
+    assert!(rig.node(B).events.is_empty());
+}
+
+#[test]
 fn locked_barrier_activation_is_released_without_delayed_handoff() {
     let mut rig = Rig::with_caps(
         &[B],
@@ -661,6 +928,18 @@ fn locked_barrier_activation_is_released_without_delayed_handoff() {
     rig.cmd(CtlCmd::SetLocked(true));
     rig.src.arm_activation(rev, 25, 1, 2019, 500);
     assert_eq!(rig.src.fire(rev), 1);
+    await_capture(
+        &mut rig.ctl,
+        &rig.rx,
+        Captured::Activated {
+            rev,
+            activation: 25,
+            barrier: 1,
+            x: 2019,
+            y: 500,
+        },
+        rig.clock.now(),
+    );
     rig.pump();
     assert!(rig.src.releases().contains(&(Some(25), None)));
     assert_eq!(rig.src.current_activation(), None);
@@ -805,8 +1084,7 @@ fn unexpected_stop_during_release_recovery_restarts_before_admitting_lifecycle()
     rig.cmd(CtlCmd::ReturnLocal);
     rig.pump();
     assert!(!rig.controller_idle());
-    rig.src.emit(Captured::Stopped(StopReason::Fatal));
-    rig.pump();
+    rig.capture(Captured::Stopped(StopReason::Fatal));
     assert_eq!(rig.src.start_count(), 2);
     assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
     assert!(rig.controller_idle());
@@ -878,11 +1156,10 @@ fn broadcast_without_a_first_grant_ends_on_stop_or_timeout_and_ignores_late_gran
         assert_eq!(rig.focus_now(), FocusView::Broadcast { members: vec![C] });
         // The synthetic timeout can put the rig clock ahead of the
         // adapter's real ACK time. This key belongs to the second lease.
-        rig.src.emit(Captured::Input {
+        rig.capture(Captured::Input {
             input: KEY,
             at: rig.clock.now().max(Instant::now()),
         });
-        rig.pump();
         assert!(got(&rig.node(B).sink).is_empty());
         assert_eq!(got(&rig.node(C).sink), vec![KEY]);
     }
@@ -1005,6 +1282,7 @@ fn mux_overflow_returns_local_and_reports_link_fault() {
         mux: cmux,
         class: RouteClass::Fast,
         timing: LEASE_FAST_DEFAULT,
+        input_ready: true,
         pointer_absolute: true,
         swap_ctrl_cmd: false,
         broadcast_approved: true,
@@ -1330,8 +1608,7 @@ fn broadcast_failed_member_is_dropped_and_the_rest_continue_until_return_local()
     // Chord ReturnLocal: akhiri Broadcast, kembali lokal, `Up` terakhir terkirim.
     let key5 = Input::Down(Btn::Key(5));
     rig.emit(key5);
-    rig.src.emit(Captured::Chord(ChordAction::ReturnLocal));
-    rig.pump();
+    rig.capture(Captured::Chord(ChordAction::ReturnLocal));
     assert_eq!(rig.focus_now(), FocusView::Local);
     assert_eq!(
         got(&rig.node(B).sink),
@@ -1784,6 +2061,77 @@ impl CaptureControl for NopControl {
     fn stop(self: Box<Self>) {}
 }
 
+#[test]
+fn pending_consent_is_cancelled_on_disable_reenable_and_shutdown() {
+    struct Consent(mpsc::Sender<bool>);
+    impl InputSource for Consent {
+        fn caps(&self) -> SourceCaps {
+            SourceCaps {
+                barriers: true,
+                pointer_observe: false,
+            }
+        }
+        fn start(&mut self, _: mpsc::SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn start_cancellable(
+            &mut self,
+            _: mpsc::SyncSender<Captured>,
+            cancel: Arc<AtomicBool>,
+        ) -> io::Result<Box<dyn CaptureControl>> {
+            self.0.send(false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.send(true).unwrap();
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    let (ev, rx) = EvTx::channel();
+    let (tx, updates) = mpsc::channel();
+    let (sink, _h) = RecordingSink::pair();
+    let mut ctl = Control::spawn(ControlInit {
+        self_id: HOST,
+        sink: Box::new(sink),
+        source: Box::new(Consent(tx)),
+        local_monitors: vec![info("a0", 0, 0, 1920, 1080, true)],
+        chord: Chord::default(),
+        watchdog: None,
+        latency: None,
+        start_source: true,
+        shared_pointer: false,
+        shared_only: false,
+        ev,
+    })
+    .unwrap();
+    let cancelled = || updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    let toggle = |v| assert!(ctl.handle().controller(CtlCmd::SetController(v)));
+    assert!(!cancelled());
+    toggle(false);
+    toggle(true);
+    assert!(cancelled());
+    assert!(!cancelled());
+    toggle(false);
+    assert!(cancelled());
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Ev::Ctl(CtlEvent::Source(SourceState::Off)) => break,
+            Ev::Ctl(CtlEvent::Source(_)) => {
+                panic!("cancelled consent became a live or failed capture")
+            }
+            _ => {}
+        }
+    }
+    toggle(true);
+    assert!(!cancelled());
+    assert!(ctl.shutdown());
+    assert!(cancelled());
+}
+
 fn spawn_dying() -> (Control, mpsc::Receiver<Ev>, TxSlot) {
     let (ev, rx) = EvTx::channel();
     let slot: TxSlot = Arc::default();
@@ -1829,6 +2177,25 @@ fn capture_channel_dropped_without_stop_is_fatal() {
         }
     }
     ctl.shutdown();
+}
+
+#[test]
+fn dropping_the_controller_stops_capture_and_retires_its_bridge() {
+    let mut rig = Rig::new(&[]);
+    let worker = rig.ctl.source_workers.pop().unwrap();
+    let source = rig.src.clone();
+    let controlling = rig.controlling.clone();
+    controlling.store(true, Ordering::Release);
+    assert!(!source.is_stopped());
+    drop(rig);
+    assert!(source.is_stopped());
+    assert!(!controlling.load(Ordering::Acquire));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !worker.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worker.is_finished(), "bridge retained a stopped source");
+    worker.join().unwrap();
 }
 
 /// kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
@@ -1933,6 +2300,7 @@ struct Station {
     rx: Receiver<CtlIn>,
     tgt: Arc<Mutex<Tgt>>,
     tgt_tx: Sender<TgtIn>,
+    target_drained: Receiver<()>,
     ev: Receiver<Ev>,
     events: Vec<CtlEvent>,
     src: SourceHandle,
@@ -2012,8 +2380,17 @@ impl Mesh {
                 ctl_tx,
             )));
             let (t, c) = (tgt.clone(), clock.clone());
+            let (drained, target_drained) = mpsc::channel();
             std::thread::spawn(move || {
                 while let Ok(m) = tgt_rx.recv() {
+                    // The mesh feeds lease frames directly. Its otherwise
+                    // unused network wakeup is a FIFO marker for this worker.
+                    if matches!(m, TgtIn::Network) {
+                        if drained.send(()).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let now = c.now();
                     if !lock(&t).on_in(m, now) {
                         break;
@@ -2027,6 +2404,7 @@ impl Mesh {
                 rx,
                 tgt,
                 tgt_tx,
+                target_drained,
                 ev,
                 events: Vec::new(),
                 src,
@@ -2102,6 +2480,7 @@ impl Mesh {
             mux: mux.clone(),
             class: RouteClass::Fast,
             timing: LEASE_FAST_DEFAULT,
+            input_ready: true,
             pointer_absolute: true,
             swap_ctrl_cmd: false,
             broadcast_approved: false,
@@ -2128,7 +2507,10 @@ impl Mesh {
     }
 
     fn emit(&mut self, id: DeviceId, c: Captured) {
-        self.at(id).src.emit(c);
+        let now = self.clock.now();
+        let s = self.at(id);
+        s.src.emit(c);
+        await_capture(&mut s.ctl, &s.rx, c, now);
         self.pump();
     }
 
@@ -2172,16 +2554,40 @@ impl Mesh {
             for s in st.iter_mut() {
                 s.ctl.tick(now);
                 lock(&s.tgt).tick(now);
-                while let Ok(m) = s.rx.recv_timeout(ms(2)) {
+                while s.ctl.starting {
+                    let m =
+                        s.rx.recv_timeout(Duration::from_secs(10))
+                            .expect("source acknowledgement");
                     s.ctl.on_in(m, now);
                     progress = true;
                 }
+                while let Ok(m) = s.rx.try_recv() {
+                    s.ctl.on_in(m, now);
+                    progress = true;
+                }
+            }
+            // As in Rig, wait for the actual lease lane. Keep a deliberately
+            // deaf receiver's inbox untouched, including during a long freeze.
+            const MARKER: u32 = 0x1234;
+            for source in st.iter() {
+                for (peer, mux, _) in &source.links {
+                    if st.iter().any(|s| s.id == *peer && !s.deaf) {
+                        mux.send_msg(Message::Ping { n: MARKER })
+                            .expect("send mesh barrier");
+                    }
+                }
+            }
+            for s in st.iter_mut() {
                 for l in 0..s.links.len() {
                     let peer = s.links[l].0;
                     while !s.deaf {
-                        let Ok(inb) = s.links[l].2.recv_timeout(ms(2)) else {
+                        let inb = s.links[l]
+                            .2
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("receive mesh barrier");
+                        if matches!(inb, Inbound::Msg(Message::Ping { n: MARKER })) {
                             break;
-                        };
+                        }
                         progress = true;
                         let lease = |item| CtlIn::Lease { peer, gen: 1, item };
                         match inb {
@@ -2230,6 +2636,10 @@ impl Mesh {
                         }
                     }
                 }
+                s.tgt_tx.send(TgtIn::Network).expect("send target barrier");
+                s.target_drained
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("receive target barrier");
                 while let Ok(e) = s.ev.try_recv() {
                     if let Ev::Ctl(c) = e {
                         s.events.push(c);
@@ -2802,7 +3212,8 @@ fn peer_down_ends_the_shared_slot_and_releases_its_keys() {
             peer: B,
             gen: 1,
             why: EndReason::Error,
-            shared: true
+            shared: true,
+            interrupted_button: false,
         })
     );
     // Frame susulan dari sesi itu tidak lagi di-dispatch.
@@ -2848,6 +3259,65 @@ fn failed_last_release_does_not_lift_a_new_followers_button_on_retry() {
     assert!(!lock(&m.at(HOST).tgt).shared.contains_key(&B));
     m.input(C, up);
     assert_eq!(m.at(HOST).sink.inputs(), [down, up]);
+    m.clean();
+}
+
+#[test]
+fn idle_target_discards_device_state_even_after_a_clean_release() {
+    let mut rig = Rig::new(&[B]);
+    rig.focus(B);
+    let calls = rig.node(B).sink.finish_cleanup_calls();
+    rig.emit(Input::Scroll { dx: 0, dy: 60 });
+    rig.advance(RELEASE_RETRY);
+    assert_eq!(rig.node(B).sink.finish_cleanup_calls(), calls);
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
+    rig.pump();
+    assert_eq!(rig.node(B).sink.finish_cleanup_calls(), calls + 1);
+    rig.advance(RELEASE_RETRY);
+    assert_eq!(rig.node(B).sink.finish_cleanup_calls(), calls + 1);
+}
+
+#[test]
+fn failed_idle_reset_retries_before_accepting_more_input() {
+    let mut rig = Rig::new(&[B]);
+    rig.focus(B);
+    rig.emit(Input::Scroll { dx: 60, dy: 0 });
+    let calls = rig.node(B).sink.finish_cleanup_calls();
+    rig.node(B).sink.set_cleanup_fails(true);
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
+    rig.pump();
+    assert_eq!(rig.node(B).sink.finish_cleanup_calls(), calls + 1);
+    let now = rig.clock.now();
+    let node = rig.node(B);
+    node.tgt.on_in(
+        TgtIn::Cmd(TgtCmd::Grant {
+            peer: HOST,
+            gen: node.gen,
+            purpose: LeasePurpose::Focus,
+            shared: false,
+        }),
+        now,
+    );
+    assert!(node.tgt.lease.active_id().is_none());
+    assert_eq!(node.sink.finish_cleanup_calls(), calls + 2);
+    node.sink.set_cleanup_fails(false);
+    rig.advance(RELEASE_RETRY);
+    assert_eq!(rig.node(B).sink.finish_cleanup_calls(), calls + 3);
+    rig.focus(B);
+    assert!(rig.node(B).tgt.lease.active_id().is_some());
+}
+
+#[test]
+fn shared_device_state_resets_only_after_last_follower_disconnects() {
+    let mut m = Mesh::settled(3);
+    let calls = m.at(HOST).sink.finish_cleanup_calls();
+    m.input(B, KEY);
+    m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: C, gen: 1 });
+    assert_eq!(m.at(HOST).sink.finish_cleanup_calls(), calls);
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY]);
+    m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: B, gen: 1 });
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY, KEY_UP]);
+    assert_eq!(m.at(HOST).sink.finish_cleanup_calls(), calls + 1);
     m.clean();
 }
 
@@ -2952,6 +3422,7 @@ fn grant_queued_before_a_lock_or_revoke_does_not_outlive_it() {
         CtlCmd::PeerParams {
             peer: B,
             gen: 1,
+            input_ready: true,
             pointer_absolute: true,
             swap_ctrl_cmd: false,
             broadcast_approved: false,
@@ -3151,6 +3622,7 @@ fn expired_shared_focus_loses_local_rights_before_key_release_succeeds() {
         gen: 1,
         why: EndReason::Expired,
         shared: true,
+        interrupted_button: false,
     }));
 }
 
@@ -3195,6 +3667,7 @@ fn disabling_shared_retries_key_release_without_ending_classic_control() {
             gen: 1,
             why: EndReason::Released,
             shared: true,
+            interrupted_button: false,
         })
     );
 }
@@ -3343,12 +3816,11 @@ fn field_lost_up_follower() {
 
 impl Rig {
     fn point(&mut self, x: i32, y: i32) {
-        self.src.emit(Captured::Pointer {
+        self.capture(Captured::Pointer {
             x,
             y,
             at: self.clock.now(),
         });
-        self.pump();
     }
 
     fn push_edge(&mut self) {
@@ -3478,6 +3950,7 @@ fn edge_notice_covers_mode_display_and_missing_absolute_entry() {
             _ => r.cmd(CtlCmd::PeerParams {
                 peer: B,
                 gen: 1,
+                input_ready: true,
                 pointer_absolute: false,
                 swap_ctrl_cmd: false,
                 broadcast_approved: true,
@@ -3743,6 +4216,7 @@ fn edge_history_keeps_the_failure_when_a_shared_session_is_replaced() {
             mux,
             class: RouteClass::Fast,
             timing: LEASE_FAST_DEFAULT,
+            input_ready: true,
             pointer_absolute: true,
             swap_ctrl_cmd: false,
             broadcast_approved: false,

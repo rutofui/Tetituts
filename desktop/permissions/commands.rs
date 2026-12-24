@@ -1,21 +1,24 @@
 &[
-    // K-5 (cmd_*.rs) + identify_monitors (identify.rs). Satu-satunya daftar: dibaca build.rs
-    // (manifest ACL aplikasi) dan tes capability (identify.rs) lewat include!. Tanpa dev_fixtures:
-    // perintah itu hanya didaftarkan build.rs pada fitur dev-hooks.
+    // Manifest perintah rilis untuk build.rs dan tes izin di identify.rs.
+    // Termasuk pemulihan kendali dari tray dan identifikasi monitor.
+    // Perintah khusus dev-hooks ditambahkan terpisah oleh build.rs.
     "app_state",
     "copy_diagnostics",
     "open_log_folder",
     "set_listening",
+    "retry_listening",
     "set_controller",
     "os_permissions_status",
     "os_permissions_request",
     "app_reveal_location",
     "app_relaunch",
     "app_update_info",
+    "app_open_downloads",
     "app_update_check",
     "app_update_install",
     "pairing_open",
     "pairing_close",
+    "pairing_refresh",
     "pair_with",
     "pairing_confirm",
     "peer_connect",
@@ -28,6 +31,9 @@
     "layout_apply",
     "focus_set",
     "take_over",
+    "recover_control",
+    "retry_capture",
+    "retry_remote_input",
     "broadcast_start",
     "broadcast_stop",
     "clipboard_send",
@@ -41,6 +47,7 @@
     "ble_browse",
     "tailscale_probe",
     "diagnose",
+    "retry_autostart",
     "settings_get",
     "settings_set",
     "pick_receive_dir",

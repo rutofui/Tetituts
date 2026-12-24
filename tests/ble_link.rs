@@ -100,6 +100,63 @@ fn apply_layout(ctrl: &TestPeer, id: DeviceId) {
 }
 
 #[test]
+fn desktop_bluetooth_recovers_on_explicit_search_without_losing_settings_or_tcp() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::LazyLock;
+    use tetituts::engine::api::{BleStatus, DesktopBackend, DesktopSession};
+
+    static RADIO: LazyLock<FakeBle> = LazyLock::new(FakeBle::new);
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    let mut opts = PeerOpts::new("retry").sharing();
+    opts.desktop = Some(DesktopBackend {
+        session: DesktopSession::Windows,
+        wayland: false,
+        ble: true, // A saved preference alone must not look like an attached radio.
+    });
+    opts.ble_factory = Some(|| match ATTEMPTS.fetch_add(1, Ordering::SeqCst) {
+        0 | 1 => Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "private adapter id",
+        )),
+        _ => Ok(RADIO.transport("retry")),
+    });
+    let local = TestPeer::start(opts);
+    let before = local.state();
+    let port = before.me.port;
+    assert!(!before.backends.unwrap().desktop.ble);
+    assert!(local.call(Cmd::BrowseBle(true)).is_err());
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
+
+    let mut settings = before.settings;
+    settings.integrations.ble = true;
+    local.call_ok(Cmd::UpdateSettings(settings.clone()));
+    local.expect_state("saved even while unplugged", |s| {
+        s.settings == settings
+            && s.backends
+                .is_some_and(|b| !b.desktop.ble && b.radio.is_none())
+    });
+    let rev = local.state().settings_rev;
+    let err = local.call(Cmd::BrowseBle(true)).unwrap_err();
+    assert!(!err.message.contains("private adapter id"));
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+    local.call_ok(Cmd::BrowseBle(true));
+    local.expect_state("explicit search reopens the radio", |s| {
+        s.backends.is_some_and(|b| {
+            b.desktop.ble
+                && b.radio.is_some_and(|r| {
+                    r.scan == BleStatus::Active && r.advertising == BleStatus::Active
+                })
+        })
+    });
+    local.call_ok(Cmd::BrowseBle(true));
+    let after = local.state();
+    assert_eq!(after.settings_rev, rev);
+    assert!(after.me.listening);
+    assert_eq!(after.me.port, port);
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn desktop_bluetooth_save_can_pair_disconnect_and_resume_without_restarting() {
     use std::sync::LazyLock;
     use tetituts::engine::api::{BleStatus, DesktopBackend, DesktopSession};
@@ -117,12 +174,12 @@ fn desktop_bluetooth_save_can_pair_disconnect_and_resume_without_restarting() {
     let local = TestPeer::start(opts);
     let toggle = |enabled| {
         let mut settings = local.state().settings;
-        settings.experimental.ble = enabled;
+        settings.integrations.ble = enabled;
         local.call_ok(Cmd::UpdateSettings(settings));
         local.expect_state("radio follows saved choice", |s| {
             s.backends
                 .is_some_and(|b| b.desktop.ble == enabled && b.radio.is_some() == enabled)
-                && s.settings.experimental.ble == enabled
+                && s.settings.integrations.ble == enabled
         });
     };
     assert!(local.call(Cmd::BrowseBle(true)).is_err());
@@ -470,6 +527,8 @@ fn c_files_up_to_the_slow_limit_flow_over_logical_data_channel_with_matching_has
     });
     assert_eq!(code, "file_too_large", "{message}");
     assert!(message.contains("too large for this route"), "{message}");
+    assert!(message.contains("Bluetooth"), "{message}");
+    assert!(message.contains("5 MiB per file"), "{message}");
     assert!(
         message.contains("IP route"),
         "expected advice to use an IP route: {message}"

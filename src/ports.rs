@@ -36,8 +36,36 @@ pub struct SinkCaps {
     pub scroll: bool,
 }
 
+/// Session status for backends with an explicit remote input consent dialog.
+/// The desktop must still use `SinkCaps` to decide which input can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteInputStatus {
+    Starting,
+    Ready,
+    Paused,
+    PermissionDenied,
+    /// The desktop lacks an interface needed to receive input. Asking for
+    /// another grant on the same backend cannot establish the session.
+    Unsupported,
+    Failed,
+}
+
+impl RemoteInputStatus {
+    pub fn can_retry(self) -> bool {
+        matches!(self, Self::PermissionDenied | Self::Failed)
+    }
+}
+
 pub trait InputSink: Send {
     fn caps(&self) -> SinkCaps;
+    fn remote_input_status(&self) -> Option<RemoteInputStatus> {
+        None
+    }
+    /// Explicit user request only. Start the consent dialog on a worker.
+    fn retry_remote_input(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Daftar dan urutan yang sama dengan yang dikirim di `Hello`/`MonitorsChanged`.
     fn set_monitors(&mut self, monitors: &[MonitorInfo]);
     /// Kembali cepat. Kontrol yang tidak didukung: `Ok(())` + dihitung.
@@ -45,6 +73,9 @@ pub trait InputSink: Send {
     fn dispatch(&mut self, input: Input) -> io::Result<()>;
     fn unsupported_count(&self) -> u64;
     fn cleanup_pending(&self) -> bool;
+    /// Called when the last input lease ends, even after a clean key-up.
+    /// Release any held controls and discard per-session pointer, click and
+    /// scroll state. Failure is retried before the next grant.
     fn finish_cleanup(&mut self) -> io::Result<()>;
     /// Posisi pointer OS saat ini, di ruang koordinat yang SAMA dengan
     /// `Captured::Pointer` pada OS itu, segar tepat setelah `dispatch`.
@@ -278,7 +309,8 @@ pub struct SourceCaps {
 }
 
 /// Segmen tepi, koordinat logis lokal. `id >= 1` (0 tidak sah) dan segmen
-/// sejajar sumbu (`x1 == x2` atau `y1 == y2`).
+/// sejajar sumbu (`x1 == x2` atau `y1 == y2`). Sesuai InputCapture, kedua ujung
+/// inklusif, tetapi posisi batas kanan/bawah ialah x + lebar atau y + tinggi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Barrier {
     pub id: u32,
@@ -389,6 +421,20 @@ pub trait InputSource: Send {
     /// memanggilnya dari pekerja, bukan dari loop engine. Gagal:
     /// `PermissionDenied` (izin ditolak), `Unsupported` (tanpa sumber), atau `Other`.
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>>;
+
+    /// Backends waiting for user consent should observe `cancel` while
+    /// starting. The controller sets it on disable or shutdown, including
+    /// while a portal is still showing a permission dialog.
+    fn start_cancellable(
+        &mut self,
+        events: SyncSender<Captured>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Box<dyn CaptureControl>> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.start(events)
+    }
 }
 
 pub trait CaptureControl: Send {
@@ -630,6 +676,8 @@ pub trait PowerHint: Send {
 
 /// Pipa pesan GATT dari `platform/ble`; `ble_link` membaginya menjadi kanal logis.
 pub trait MessagePipe: Send {
+    /// Current maximum outbound GATT value, including link headers. A peer
+    /// can use a different size. Negotiation can finish after subscription.
     fn mtu(&self) -> usize;
     /// `WouldBlock` bila penuh.
     fn try_send(&mut self, msg: &[u8]) -> io::Result<()>;

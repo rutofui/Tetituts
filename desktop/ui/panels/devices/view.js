@@ -1,11 +1,10 @@
-import { element, preventRepeatedEnter } from "../../lib/dom.js";
+import { element } from "../../lib/dom.js";
 
 export function createDeviceView(root, missingPeer) {
   const doc = root.ownerDocument;
   const el = element.bind(null, doc);
   const btn = (action, text, onClick, extra = {}) => {
     const b = el("button", { type: "button", "data-action": action, ...extra }, text);
-    b.addEventListener("keydown", preventRepeatedEnter);
     b.addEventListener("click", onClick);
     return b;
   };
@@ -83,7 +82,14 @@ export function createDeviceView(root, missingPeer) {
     const firstUsable = c ? Array.from(c.querySelectorAll("button")).find((b) => usable(b)) : null;
     const connection = k.s === "data-peer" && ["connect", "disconnect"].includes(k.v)
       ? usable(c?.querySelector("[data-connection]")) : null;
-    const next = connection ?? usable(c?.querySelector(`[${k.at}="${k.v}"]`)) ?? usable(c?.querySelector('[data-action="forget-cancel"]'))
+    const recovery = k.s === "data-peer" && (k.at === "data-perm" || k.at === "data-option" || k.v === "check-settings")
+      ? usable(c?.querySelector('[data-action="check-settings"]')) ?? usable(c?.querySelector('[data-action="details"]')) : null;
+    const removal = k.s === "data-peer" && (k.v.startsWith("forget") || k.v === "check-settings")
+      ? !c ? root.querySelector('[id="dev-h-peers"]')
+        : usable(c.querySelector('[data-action="forget-cancel"]'))
+          ?? usable(c.querySelector('[data-action="check-settings"]'))
+          ?? usable(c.querySelector('[data-action="forget"]')) : null;
+    const next = connection ?? usable(c?.querySelector(`[${k.at}="${k.v}"]`)) ?? recovery ?? removal
       ?? firstUsable ?? usable(c?.querySelector("summary"))
       ?? (k.s === "data-cand-id" ? root.querySelector('[id="dev-h-cand"]') : null);
     next?.focus?.();

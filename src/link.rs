@@ -327,6 +327,8 @@ const WAKE: Token = Token(0);
 const TCP: Token = Token(1);
 /// Frame tinggi berurutan digabung ke satu penulisan TLS sampai sebesar ini.
 const BATCH_BYTES: usize = 2048;
+/// A stream of very small reads must give outbound input a turn too.
+const READS_PER_TURN: usize = 8;
 /// Batas keluaran internal (Pong/Ping) yang belum tertulis.
 const MAX_INTERNAL: usize = 8;
 
@@ -382,11 +384,11 @@ struct Shared {
     q: Mutex<Queues>,
     waker: Arc<Waker>,
     iterations: AtomicU64,
-    // The loopback test counts encrypted writes accepted by the socket.
-    // SO_SNDBUF plus FIONREAD can miss in-flight data on Linux and Windows.
     #[cfg(test)]
-    written: AtomicU64,
+    write_probe: std::sync::OnceLock<Mutex<tests::WriteProbe>>,
     rtt_ms: AtomicU32,
+    // Only the last incomplete ClipData version and arrival time, never its text.
+    clip_part: Mutex<Option<(u64, Instant)>>,
     rejected: AtomicU64,
     next_stream: AtomicU32,
     cfg: MuxConfig,
@@ -404,6 +406,10 @@ impl Shared {
         }
         if q.high.len() >= self.cfg.high_queue {
             return Err(SendError::Overflow);
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.write_probe.get() {
+            lock(probe).enqueue();
         }
         q.high.push_back(High::Wire(wire));
         drop(q);
@@ -571,8 +577,9 @@ impl Mux {
             waker,
             iterations: AtomicU64::new(0),
             #[cfg(test)]
-            written: AtomicU64::new(0),
+            write_probe: std::sync::OnceLock::new(),
             rtt_ms: AtomicU32::new(0),
+            clip_part: Mutex::new(None),
             rejected: AtomicU64::new(0),
             next_stream: AtomicU32::new(0),
             cfg: cfg.clone(),
@@ -730,6 +737,12 @@ impl MuxHandle {
         self.shared().request_close();
     }
 
+    pub(crate) fn last_clip_part(&self, version: u64) -> Option<Instant> {
+        lock(&self.shared().clip_part)
+            .filter(|(v, _)| *v == version)
+            .map(|(_, at)| at)
+    }
+
     /// Jumlah putaran loop mux (untuk tes idle: tidak boleh berputar saat diam).
     pub fn loop_iterations(&self) -> u64 {
         self.shared().iterations.load(Ordering::Relaxed)
@@ -739,6 +752,19 @@ impl MuxHandle {
     pub fn rejected_msgs(&self) -> u64 {
         self.shared().rejected.load(Ordering::Relaxed)
     }
+}
+
+// K-2 serializes ClipData as discriminant 13, version, UTF-8 byte count,
+// then the text. Decode only this fixed-size prefix, without allocating or
+// requiring fragments to end on a character boundary. Other messages and
+// inconsistent length fields cannot keep a clipboard request alive.
+fn partial_clip_version(prefix: &[u8], total: usize) -> Option<u64> {
+    let ((tag, version, size), rest) =
+        postcard::take_from_bytes::<(u32, u64, usize)>(prefix).ok()?;
+    (tag == 13
+        && size <= crate::proto::MAX_CLIP_TEXT_BYTES
+        && total.checked_sub(prefix.len() - rest.len()) == Some(size))
+    .then_some(version)
 }
 
 // ------------------------------------------------------------------ loop
@@ -916,10 +942,15 @@ impl Engine {
             progress |= self.fill()?;
             progress |= self.drive_close();
             progress |= self.write_out()?;
+            let before_read = Instant::now();
             progress |= self.read_in()?;
             if !progress {
                 return Ok(());
             }
+            // Continuous traffic may never return to poll. Service close
+            // requests and keepalives without waiting for a quiet link.
+            self.tick(Instant::now())?;
+            self.check_end(before_read)?;
         }
     }
 
@@ -930,7 +961,9 @@ impl Engine {
                 Ok(0) => break,
                 Ok(_n) => {
                     #[cfg(test)]
-                    self.shared.written.fetch_add(_n as u64, Ordering::SeqCst);
+                    if let Some(probe) = self.shared.write_probe.get() {
+                        lock(probe).accept(_n, !self.tls.wants_write());
+                    }
                     progress = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -949,14 +982,22 @@ impl Engine {
 
     fn read_in(&mut self) -> io::Result<bool> {
         let mut progress = false;
-        while self.stalled.is_none() && !self.peer_done() && self.tls.wants_read() {
+        // Return to fill() after a bounded burst, even when the peer
+        // continuously sends data. Progress keeps service() draining the
+        // edge-triggered socket until WouldBlock, without another poll.
+        let mut received = 0;
+        for _ in 0..READS_PER_TURN {
+            if self.stalled.is_some() || self.peer_done() || !self.tls.wants_read() {
+                break;
+            }
             match self.tls.read_tls(&mut self.io) {
                 Ok(0) => {
                     self.peer_eof = true;
                     progress = true;
                     break;
                 }
-                Ok(_) => {
+                Ok(n) => {
+                    received += n;
                     self.last_rx = Instant::now();
                     progress = true;
                     if let Err(e) = self.tls.process_new_packets() {
@@ -965,9 +1006,14 @@ impl Engine {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                     }
                     self.drain_plain()?;
+                    if received >= MAX_PART_BYTES {
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // An interrupted read needs another try even without a new
+                // readiness edge. Yield to outbound traffic first.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
                 Err(e) => return Err(e),
             }
         }
@@ -1040,10 +1086,15 @@ impl Engine {
             .ok_or_else(|| invalid("Empty frame"))?;
         let item = match FrameTag::try_from(*tag) {
             Ok(FrameTag::Msg) => self.on_msg(decode_msg_frame(body)?),
-            Ok(FrameTag::Part) => match self.parts.push(body)? {
-                Some(m) => self.on_msg(m),
-                None => None,
-            },
+            Ok(FrameTag::Part) => {
+                let part = &self.shared.clip_part;
+                let msg = self.parts.push_observed(body, |prefix, total| {
+                    if let Some(version) = partial_clip_version(prefix, total) {
+                        *lock(part) = Some((version, Instant::now()));
+                    }
+                })?;
+                msg.and_then(|m| self.on_msg(m))
+            }
             Ok(_) => Some(Inbound::Frame(Frame::decode(payload)?)),
             Err(_) => return Err(invalid("Unknown tag")),
         };
@@ -1137,7 +1188,13 @@ impl Engine {
         let mut q = lock(&self.shared.q);
         while buf.len() < BATCH_BYTES {
             match q.high.pop_front() {
-                Some(High::Wire(w)) => buf.extend_from_slice(&w),
+                Some(High::Wire(w)) => {
+                    #[cfg(test)]
+                    if let Some(probe) = self.shared.write_probe.get() {
+                        lock(probe).batch();
+                    }
+                    buf.extend_from_slice(&w);
+                }
                 Some(High::Input {
                     lease,
                     input,

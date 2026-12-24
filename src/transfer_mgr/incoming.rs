@@ -1,7 +1,7 @@
 //! Receiver decisions, verification, conflict resolution and publication.
 
 use super::{
-    answer, done_from, notice, reject_text, transfer_done_bounded, Arc, AtomicBool, BTreeMap,
+    answer, done_from, notice, rejection_state, transfer_done_bounded, Arc, AtomicBool, BTreeMap,
     CancelReason, CleanupReason, Effect, EntryAction, EntryOutcome, EntryResult, Instant, Message,
     OfferId, PartialTransfer, Phase, PublishAction, PublishOutcome, Purpose, RejectReason, Role,
     RouteClass, SetupError, TerminalRecord, TransferMgr, TransferState, CONFLICT_TIMEOUT,
@@ -40,6 +40,34 @@ fn entry_results(
 }
 
 impl TransferMgr {
+    /// Progress from the local staging worker for the current accepted offer.
+    pub(crate) fn receiver_preparing(
+        &mut self,
+        now: Instant,
+        offer: OfferId,
+        attempt: u64,
+        prepared: u32,
+    ) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let Some(x) = self.xfers.get_mut(&offer) else {
+            return out;
+        };
+        if x.role != Role::In
+            || x.phase != Phase::Preparing
+            || x.flags.attempt != attempt
+            || x.setup.is_none()
+        {
+            return out;
+        }
+        if x.deadline.is_some_and(|deadline| now >= deadline) {
+            return self.tick(now);
+        }
+        if x.prepare_destination(now, prepared, &mut out) {
+            self.emit(now, offer, false, &mut out);
+        }
+        out
+    }
+
     /// `EngineCommand::AnswerTransfer` untuk tawaran masuk yang menunggu pengguna.
     pub fn answer(&mut self, now: Instant, offer: OfferId, accept: bool) -> Vec<Effect> {
         let mut out = Vec::new();
@@ -49,39 +77,19 @@ impl TransferMgr {
         if x.role != Role::In || x.phase != Phase::AwaitUser {
             return out;
         }
-        let peer = x.peer;
+        // The button may be pressed after the deadline but before the next tick.
+        if x.deadline.is_some_and(|deadline| now >= deadline) {
+            return self.tick(now);
+        }
         if !accept {
-            self.decline_in(
-                now,
-                offer,
-                RejectReason::Declined,
-                CancelReason::User,
-                &mut out,
-            );
-            return out;
+            self.decline_in(now, offer, RejectReason::Declined, &mut out);
+        } else if !self.offer_allowed(offer) {
+            self.decline_in(now, offer, RejectReason::NoPermission, &mut out);
+        } else if !self.has_slot((x.purpose == Purpose::Clipboard).then_some(offer)) {
+            self.decline_in(now, offer, RejectReason::Busy, &mut out);
+        } else {
+            self.accept_in(now, offer, &mut out);
         }
-        if !self.offer_allowed(offer) {
-            self.decline_in(
-                now,
-                offer,
-                RejectReason::NoPermission,
-                CancelReason::Revoked,
-                &mut out,
-            );
-            return out;
-        }
-        if !self.has_slot((x.purpose == Purpose::Clipboard).then_some(offer)) {
-            self.decline_in(
-                now,
-                offer,
-                RejectReason::Busy,
-                CancelReason::Error,
-                &mut out,
-            );
-            return out;
-        }
-        let _ = peer;
-        self.accept_in(now, offer, &mut out);
         out
     }
 
@@ -162,7 +170,7 @@ impl TransferMgr {
 
     /// `Receiver::publish_entries` mengembalikan `Err` sebagai panggilan (bukan
     /// hasil per entri): WS-31 memanggil ini. Hanya `Role::In` fase `Publishing`:
-    /// `Failed{why}` + `TransferCancel{Error}` ke peer + `Cleanup`; slot dilepas.
+    /// `Failed{why}` + `TransferCancel` ke peer + `Cleanup`; slot dilepas.
     pub fn publish_failed(&mut self, now: Instant, offer: OfferId, why: String) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(x) = self.xfers.get(&offer) else {
@@ -237,6 +245,7 @@ impl TransferMgr {
                 }
                 let x = self.xfers.get_mut(&offer).expect("ada");
                 x.done = done_from(&x.entries, x.total, pos).unwrap_or(0);
+                x.setup = None;
                 x.phase = Phase::Accepted;
                 x.deadline = x.clipboard_deadline(now);
                 out.push(Effect::Send {
@@ -316,6 +325,7 @@ impl TransferMgr {
             x.partial = Some(PartialTransfer {
                 total: tops.len(),
                 entries,
+                unfinished: super::unfinished_names(tops, &outcomes),
             });
         }
     }
@@ -359,6 +369,7 @@ impl TransferMgr {
                 x.partial = Some(PartialTransfer {
                     total: x.top.len(),
                     entries: entry_results(&x.top, &x.outcomes),
+                    unfinished: Vec::new(),
                 });
             }
             if now >= deadline {
@@ -377,7 +388,6 @@ impl TransferMgr {
         now: Instant,
         offer: OfferId,
         why: RejectReason,
-        record: CancelReason,
         out: &mut Vec<Effect>,
     ) {
         let Some(x) = self.xfers.get(&offer) else {
@@ -388,17 +398,12 @@ impl TransferMgr {
             peer,
             msg: answer(offer, false, None, Some(why)),
         });
-        let term = match why {
-            RejectReason::Declined => TransferState::Cancelled,
-            other => TransferState::Failed {
-                why: reject_text(other).into(),
-            },
-        };
+        let term = rejection_state(why);
         self.terminals.insert(
             (peer, offer),
             super::RetainedReply {
                 purpose: x.purpose,
-                record: TerminalRecord::Cancelled(record),
+                record: TerminalRecord::Rejected(why),
                 at: now,
             },
         );
@@ -409,10 +414,12 @@ impl TransferMgr {
         let Some(x) = self.xfers.get_mut(&offer) else {
             return;
         };
-        x.phase = Phase::Preparing;
-        x.deadline = x
-            .clipboard_deadline(now)
-            .or(Some(now + super::ANSWER_TIMEOUT));
+        if x.purpose == Purpose::Clipboard {
+            x.phase = Phase::Preparing;
+            x.deadline = x.clipboard_deadline(now);
+        } else {
+            x.prepare_destination(now, 0, out);
+        }
         out.push(Effect::StartReceive {
             offer,
             peer: x.peer,

@@ -90,6 +90,10 @@ fn log_excludes_private_payloads() {
             class: RouteClass::Slow,
         });
     }
+    log.sender.record(Event::Connection {
+        peer: [171; 32],
+        event: tetituts::engine::diagnostics::ConnectionEvent::DialFailed(io::ErrorKind::TimedOut),
+    });
     log.sender.record(Event::Edge {
         outcome: EdgeOutcome::Blocked,
         blocked: Some(EdgeFailure::Held),
@@ -108,6 +112,7 @@ fn log_excludes_private_payloads() {
     }
     assert!(!output.contains("abababab") && !output.contains("171, 171"));
     assert!(output.contains("notice edge_failed") && output.contains("notice unknown"));
+    assert!(output.contains("connection peer#1 DialFailed(TimedOut)"));
     assert_eq!(output.matches("peer#1 up Slow").count(), 2);
     assert!(output.contains("peer#2 up Slow") && output.contains("Blocked Held"));
 }

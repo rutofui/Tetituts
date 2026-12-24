@@ -1,68 +1,46 @@
 //! Exercise real portal messages and fd passing on a disposable session bus.
 //! The test never opens a real desktop portal or system clipboard.
 use super::*;
+use crate::wayland::test_bus::{path, respond, Bus, Options, OWNER, ROOT};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::io::{Read, Write};
 use tetituts::ports::{ClipCaps, ClipContent, ClipWriteError, ClipboardBackend};
 use zbus::{
-    connection::Builder,
     message::Header,
     zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value},
 };
 
-const ROOT: &str = "/org/freedesktop/portal/desktop";
-const OWNER: &str = "org.freedesktop.portal.Desktop";
 const CLIP: &str = "org.freedesktop.portal.Clipboard";
-type Options = HashMap<String, OwnedValue>;
 
-struct Bus(Child);
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+#[test]
+fn desktop_error_is_not_reported_as_declined_consent() {
+    use ashpd::desktop::ResponseError;
+    let kind = |response| portal_err(ashpd::Error::Response(response)).kind();
+    assert_eq!(
+        kind(ResponseError::Cancelled),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(kind(ResponseError::Other), io::ErrorKind::Other);
+    let stale = zbus::fdo::Error::UnknownObject("session ended".into());
+    assert_eq!(
+        portal_err(ashpd::Error::Zbus(zbus::Error::FDO(Box::new(stale)))).kind(),
+        io::ErrorKind::Other
+    );
 }
 
 #[derive(Default)]
 struct Mock {
     grant: AtomicBool,
+    missing_eis: AtomicBool,
+    keyboard_only: AtomicBool,
+    hold_consent: AtomicBool,
+    awaiting_response: AtomicBool,
     requested: AtomicBool,
     session: Mutex<Option<OwnedObjectPath>>,
     advertised: Mutex<Vec<String>>,
     output: Mutex<Option<std::io::PipeReader>>,
+    eis: Mutex<Option<UnixStream>>,
     written: Mutex<Option<(u32, bool)>>,
-}
-
-fn path(header: &Header<'_>, kind: &str, token: &OwnedValue) -> OwnedObjectPath {
-    let sender = header
-        .sender()
-        .unwrap()
-        .trim_start_matches(':')
-        .replace('.', "_");
-    let token = <&str>::try_from(token).unwrap();
-    format!("{ROOT}/{kind}/{sender}/{token}")
-        .try_into()
-        .unwrap()
-}
-
-async fn respond(
-    bus: &zbus::Connection,
-    header: &Header<'_>,
-    opts: &Options,
-    values: HashMap<&str, Value<'_>>,
-) -> OwnedObjectPath {
-    let request = path(header, "request", &opts["handle_token"]);
-    bus.emit_signal(
-        header.sender().cloned(),
-        &request,
-        "org.freedesktop.portal.Request",
-        "Response",
-        &(0u32, values),
-    )
-    .await
-    .unwrap();
-    request
 }
 
 struct Desktop(Arc<Mock>);
@@ -108,6 +86,11 @@ impl Desktop {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] bus: &zbus::Connection,
     ) -> OwnedObjectPath {
+        if self.0.hold_consent.load(Ordering::Acquire) {
+            // Return the request path without sending the Response signal.
+            self.0.awaiting_response.store(true, Ordering::Release);
+            return path(&header, "request", &options["handle_token"]);
+        }
         let enabled =
             self.0.requested.load(Ordering::Acquire) && self.0.grant.load(Ordering::Acquire);
         respond(
@@ -115,7 +98,14 @@ impl Desktop {
             &header,
             &options,
             HashMap::from([
-                ("devices", Value::from(3u32)),
+                (
+                    "devices",
+                    Value::from(if self.0.keyboard_only.load(Ordering::Acquire) {
+                        1u32
+                    } else {
+                        3u32
+                    }),
+                ),
                 ("clipboard_enabled", Value::from(enabled)),
             ]),
         )
@@ -123,9 +113,17 @@ impl Desktop {
     }
 
     #[zbus(name = "ConnectToEIS")]
-    fn connect_to_eis(&self, _session: OwnedObjectPath, _options: Options) -> OwnedFd {
-        let (stream, _) = UnixStream::pair().unwrap();
-        std::os::fd::OwnedFd::from(stream).into()
+    fn connect_to_eis(
+        &self,
+        _session: OwnedObjectPath,
+        _options: Options,
+    ) -> zbus::fdo::Result<OwnedFd> {
+        if self.0.missing_eis.load(Ordering::Acquire) {
+            return Err(zbus::fdo::Error::UnknownMethod("ConnectToEIS".into()));
+        }
+        let (stream, peer) = UnixStream::pair().unwrap();
+        *self.0.eis.lock().unwrap() = Some(peer);
+        Ok(std::os::fd::OwnedFd::from(stream).into())
     }
 }
 
@@ -153,7 +151,7 @@ impl Clip {
 
     fn selection_read(&self, _session: OwnedObjectPath, mime: &str) -> OwnedFd {
         let (reader, mut writer) = std::io::pipe().unwrap();
-        if mime == "text/plain" {
+        if matches!(mime, "text/plain" | "UTF8_STRING") {
             writer.write_all(b"from desktop").unwrap();
         }
         std::os::fd::OwnedFd::from(reader).into()
@@ -181,16 +179,8 @@ fn until(mut ready: impl FnMut() -> bool) {
 #[test]
 #[ignore = "requires dbus-daemon for an isolated session bus"]
 fn private_portal_clipboard_grant_read_write_and_revoke() {
-    let mut bus = Bus(Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap());
-    let mut address = String::new();
-    BufReader::new(bus.0.stdout.take().unwrap())
-        .read_line(&mut address)
-        .unwrap();
-    let connect = || Builder::address(address.trim()).unwrap();
+    let bus = Bus::new();
+    let connect = || bus.connect();
     let state = Arc::new(Mock::default());
     let service = zbus::block_on(
         connect()
@@ -205,6 +195,57 @@ fn private_portal_clipboard_grant_read_write_and_revoke() {
     .unwrap();
     let conn = zbus::block_on(connect().build()).unwrap();
     let rd = zbus::block_on(RemoteDesktop::with_connection(conn)).unwrap();
+    // Simulate shutting down with the dialog still visible. A fresh
+    // attempt on the same bus must be able to complete afterwards.
+    state.hold_consent.store(true, Ordering::Release);
+    let pending = Arc::new(zbus::block_on(rd.create_session(Default::default())).unwrap());
+    let stop = AtomicBool::new(false);
+    let client = portal::Client::new("cancelled");
+    let (result, ()) = zbus::block_on(futures_lite::future::zip(
+        open_portal(&rd, &pending, Some(client.clone()), &stop),
+        async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !state.awaiting_response.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                async_io::Timer::after(Duration::from_millis(5)).await;
+            }
+            stop.store(true, Ordering::Release);
+        },
+    ));
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(client.caps(), ClipCaps::default());
+    state.hold_consent.store(false, Ordering::Release);
+    // A partial grant cannot drive the pointer. Do not claim readiness or
+    // activate a clipboard session while input permission is incomplete.
+    state.keyboard_only.store(true, Ordering::Release);
+    state.grant.store(true, Ordering::Release);
+    let partial = Arc::new(zbus::block_on(rd.create_session(Default::default())).unwrap());
+    let result = zbus::block_on(open_portal(
+        &rd,
+        &partial,
+        Some(client.clone()),
+        &AtomicBool::new(false),
+    ));
+    assert_eq!(
+        result.err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(client.caps(), ClipCaps::default());
+    state.keyboard_only.store(false, Ordering::Release);
+    // A v2 broker can front an older implementation with no ConnectToEIS.
+    // Another consent prompt cannot fix an absent method.
+    state.missing_eis.store(true, Ordering::Release);
+    state.grant.store(true, Ordering::Release);
+    let session = Arc::new(zbus::block_on(rd.create_session(Default::default())).unwrap());
+    let result = zbus::block_on(open_portal(
+        &rd,
+        &session,
+        Some(client.clone()),
+        &AtomicBool::new(false),
+    ));
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(client.caps(), ClipCaps::default());
+    state.missing_eis.store(false, Ordering::Release);
     for granted in [false, true] {
         state.requested.store(false, Ordering::Release);
         state.grant.store(granted, Ordering::Release);
@@ -255,7 +296,31 @@ fn private_portal_clipboard_grant_read_write_and_revoke() {
             client.write_text("obsolete", initial),
             Err(ClipWriteError::Changed)
         ));
-        let ours = client.write_text("to desktop", initial + 1).unwrap();
+        // Some GNOME sessions wrap the array in a single-field D-Bus
+        // structure. A local copy must still invalidate the preceding token.
+        let gnome = |ours, mimes| {
+            let options = HashMap::from([
+                ("session_is_owner", Value::from(ours)),
+                ("mime_types", Value::from((mimes,))),
+            ]);
+            zbus::block_on(service.emit_signal(
+                None::<&str>,
+                ROOT,
+                CLIP,
+                "SelectionOwnerChanged",
+                &(&path, options),
+            ))
+            .unwrap();
+        };
+        gnome(true, vec!["text/plain"]);
+        gnome(false, vec!["UTF8_STRING", "text/plain"]);
+        until(|| client.change_token() > initial + 1);
+        assert_eq!(client.change_token(), initial + 2);
+        assert_eq!(
+            client.read().unwrap().content,
+            ClipContent::Text("from desktop".into())
+        );
+        let ours = client.write_text("to desktop", initial + 2).unwrap();
         assert!(client.peek().unwrap().ours);
         assert!(state
             .advertised
@@ -331,5 +396,131 @@ fn private_portal_clipboard_grant_read_write_and_revoke() {
             .unwrap();
         assert!(partial.len() < large.len());
         drop(guard);
+    }
+}
+
+#[test]
+fn absolute_motion_uses_the_device_owning_the_destination() {
+    let display = |x| DeviceDesc {
+        resumed: true,
+        pointer_absolute: true,
+        regions: vec![Rect {
+            x,
+            y: -10,
+            w: 1440,
+            h: 900,
+        }],
+        ..Default::default()
+    };
+    let devices = [display(0), display(1440)];
+    let select = |x, y| {
+        devices
+            .iter()
+            .position(|d| wants(d, &Cmd::Absolute { x, y }))
+    };
+    assert_eq!(select(0.0, -10.0), Some(0));
+    assert_eq!(select(1439.0, 889.0), Some(0));
+    assert_eq!(select(1440.0, 0.0), Some(1));
+    assert_eq!(select(2879.0, 889.0), Some(1));
+    assert_eq!(select(2880.0, 889.0), None);
+    assert_eq!(select(0.0, 890.0), None);
+    assert_eq!(select(f32::NAN, 0.0), None);
+}
+
+#[test]
+fn readiness_follows_the_combined_live_seat() {
+    let mut state = State::default();
+    let keyboard = DeviceDesc {
+        resumed: true,
+        keyboard: true,
+        ..Default::default()
+    };
+    let pointer = DeviceDesc {
+        resumed: true,
+        pointer: true,
+        button: true,
+        scroll: true,
+        ..Default::default()
+    };
+    state.descs.push(keyboard);
+    state.update_devices();
+    assert!(matches!(state.phase(), Phase::Pending));
+    state.descs.push(pointer);
+    state.update_devices();
+    assert!(matches!(state.phase(), Phase::Ready));
+    state.descs[0].resumed = false;
+    state.update_devices();
+    assert!(matches!(state.phase(), Phase::Paused));
+    state.descs[0].resumed = true;
+    state.update_devices();
+    assert!(matches!(state.phase(), Phase::Ready));
+    state.descs.pop();
+    state.update_devices();
+    assert!(matches!(state.phase(), Phase::Paused));
+    state.closed = Some(io::ErrorKind::BrokenPipe);
+    assert!(matches!(
+        state.phase(),
+        Phase::Closed {
+            established: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fractional_scroll_survives_on_mutter_and_native_v120_desktops() {
+    assert_eq!(wheel_event(true, 30, -60), WheelEvent::Pixels(2.5, -5.0));
+    assert_eq!(wheel_event(true, -120, 240), WheelEvent::Steps(-120, 240));
+    assert_eq!(wheel_event(false, 30, -60), WheelEvent::Steps(30, -60));
+    assert_eq!(
+        wheel_event(true, i32::MAX, i32::MIN),
+        WheelEvent::Steps(960, -960)
+    );
+}
+
+#[test]
+#[ignore = "requires dbus-daemon for an isolated session bus"]
+fn private_revocation_stops_a_stalled_handshake_without_clipboard() {
+    for owner_lost in [false, true] {
+        let bus = Bus::new();
+        let mock = Arc::new(Mock::default());
+        let service = zbus::block_on(
+            bus.connect()
+                .name(OWNER)
+                .unwrap()
+                .serve_at(ROOT, Desktop(mock.clone()))
+                .unwrap()
+                .build(),
+        )
+        .unwrap();
+        let conn = zbus::block_on(bus.connect().build()).unwrap();
+        let state = Mutex::new(State::default());
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_with_connection(conn, &state, &stop, None));
+            until(|| mock.eis.lock().unwrap().is_some());
+            // Keep the EIS server end open and silent. Revocation must be
+            // noticed on D-Bus, not delayed until socket EOF or timeout.
+            let start = Instant::now();
+            let expected = if owner_lost {
+                assert!(zbus::block_on(service.release_name(OWNER)).unwrap());
+                io::ErrorKind::BrokenPipe
+            } else {
+                let path = mock.session.lock().unwrap().clone().unwrap();
+                let info = HashMap::<String, OwnedValue>::new();
+                zbus::block_on(service.emit_signal(
+                    None::<&str>,
+                    &path,
+                    "org.freedesktop.portal.Session",
+                    "Closed",
+                    &info,
+                ))
+                .unwrap();
+                io::ErrorKind::PermissionDenied
+            };
+            assert_eq!(worker.join().unwrap().unwrap_err().kind(), expected);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert_eq!(lock(&state).closed, Some(expected));
+        });
     }
 }

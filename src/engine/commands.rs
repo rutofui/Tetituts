@@ -69,9 +69,24 @@ impl Engine {
                 engine_err("sesi_aktif", "Lifecycle permission is unavailable."),
             ),
             Cmd::SetListening(on) => self.cmd_set_listening(on),
+            Cmd::RetryListening(port) => self.cmd_retry_listening(port),
+            Cmd::RetryBluetooth => self.cmd_retry_bluetooth(),
             Cmd::OpenPairing => self.cmd_open_pairing(),
             Cmd::ClosePairing => self.cmd_close_pairing(),
+            Cmd::RefreshPairing => {
+                let now = self.now();
+                let events = self.core.pairing.refresh_prompt(now);
+                self.apply_pairing(events);
+                Ok(Reply::Done)
+            }
             Cmd::PairWith { endpoint } => self.cmd_pair_with(endpoint),
+            Cmd::AcceptPairing {
+                attempt,
+                before,
+                perms,
+                make_controller,
+                request,
+            } => self.cmd_accept_pairing(attempt, before, perms, make_controller, request),
             Cmd::ConfirmPairing {
                 attempt,
                 accept,
@@ -82,6 +97,7 @@ impl Engine {
             Cmd::Connect { peer } => self.cmd_connect(peer),
             Cmd::Disconnect { peer } => self.cmd_disconnect(peer),
             Cmd::Forget { peer } => self.cmd_forget(peer),
+            Cmd::EditPeer { peer, edit } => self.cmd_edit_peer(peer, edit),
             Cmd::SetPerms { peer, perms } => self.cmd_set_perms(peer, perms),
             Cmd::SetPeerOptions {
                 peer,
@@ -114,20 +130,56 @@ impl Engine {
                 self.cmd_focus(api::FocusTarget::Peer(peer), Some(request_id))
             }
             Cmd::TakeOver => self.cmd_take_over(),
+            Cmd::RetryCapture => self.retry_capture(),
+            Cmd::RetryRemoteInput => {
+                use crate::ports::RemoteInputStatus;
+                if self.core.session_blocks.blocked()
+                    || !self
+                        .core
+                        .ctl
+                        .remote_input
+                        .is_some_and(RemoteInputStatus::can_retry)
+                    || !self.core.ctl.handle().target(TgtCmd::RetryRemoteInput)
+                {
+                    return Err(engine_err(
+                        api::codes::NOT_AVAILABLE,
+                        "Remote input access cannot be requested right now.",
+                    ));
+                }
+                self.core.ctl.remote_input = Some(RemoteInputStatus::Starting);
+                self.dirty();
+                Ok(Reply::Done)
+            }
             Cmd::BroadcastStart { members, mode } => self.cmd_broadcast_start(members, mode),
+            Cmd::BroadcastReviewed { members, mode } => self.cmd_broadcast_reviewed(members, mode),
             Cmd::BroadcastStop => self.cmd_broadcast_stop(),
             Cmd::BrowseLan(on) => self.cmd_browse_lan(on),
+            Cmd::RefreshLan => {
+                self.core.net.refresh_lan()?;
+                self.dirty();
+                Ok(Reply::Done)
+            }
             Cmd::BrowseBle(on) => self.cmd_browse_ble(on),
             Cmd::ProbeTailscale => self.cmd_probe_tailscale(),
-            Cmd::Diagnose { endpoint } => self.cmd_diagnose(endpoint),
+            Cmd::Diagnose { endpoint } => self.cmd_diagnose(endpoint, None),
+            Cmd::RequestDiagnosis {
+                endpoint,
+                request_id,
+            } => self.cmd_diagnose(endpoint, Some(request_id)),
             Cmd::UpdateSettings(settings) => self.cmd_update_settings(settings),
             Cmd::PatchSettings(patch) => self.cmd_patch_settings(*patch),
             Cmd::Shutdown => self.cmd_shutdown(),
+            Cmd::SendReviewedFiles {
+                peer,
+                paths,
+                review,
+                via,
+            } => self.send_on_route(peer, paths, Some(via.is_some()), via, Some(review)),
             Cmd::SendFilesOnRoute {
                 peer,
                 paths,
                 relayed,
-            } => self.send_on_route(peer, paths, Some(relayed), None),
+            } => self.send_on_route(peer, paths, Some(relayed), None, None),
             Cmd::SendGesture { edge, offer, event } => self.send_gesture(*edge, offer, event),
             Cmd::AnswerGesture { notice, folder } => self.answer_gesture(*notice, folder),
             Cmd::SendDroppedFiles { edge, offer, paths } => self.send_drop(edge, offer, paths),
@@ -138,12 +190,25 @@ impl Engine {
                         "The screen edge, connection or file permissions changed. Drag again.",
                     ));
                 }
-                self.send_on_route(edge.peer, paths, Some(false), None)
+                self.send_on_route(edge.peer, paths, Some(false), None, None)
             }
             Cmd::SendFilesVia { peer, paths, via } => {
-                self.send_on_route(peer, paths, Some(true), Some(via))
+                self.send_on_route(peer, paths, Some(true), Some(via), None)
             }
-            Cmd::SendFiles { peer, paths } => self.send_on_route(peer, paths, None, None),
+            Cmd::SendFiles { peer, paths } => self.send_on_route(peer, paths, None, None, None),
+            Cmd::ClipboardSendOnSession { peer, session } => {
+                if self
+                    .core
+                    .exposed(&peer)
+                    .is_none_or(|live| live.gen != session)
+                {
+                    return Err(engine_err(
+                        api::codes::NOT_AVAILABLE,
+                        "The connection changed. Review the device and try again.",
+                    ));
+                }
+                self.cmd_sharing(Cmd::ClipboardSend { peer })
+            }
             // Subsistem berbagi: hanya validasi dasar di engine, selebihnya kait.
             sharing @ (Cmd::ClipboardSend { .. }
             | Cmd::ClipboardPause(_)
@@ -177,6 +242,28 @@ impl Engine {
         Ok(Reply::Done)
     }
 
+    pub(super) fn retry_capture(&mut self) -> Result<Reply, EngineError> {
+        use api::CaptureStatus;
+        if !source_runs(&self.core.settings)
+            || self.core.session_blocks.blocked()
+            || !matches!(
+                self.core.capture,
+                Some(CaptureStatus::PermissionDenied | CaptureStatus::Failed)
+            )
+        {
+            return Err(engine_err(
+                api::codes::NOT_AVAILABLE,
+                "Input capture cannot be retried right now.",
+            ));
+        }
+        if !self.core.ctl.handle().controller(CtlCmd::RestartSource) {
+            return Err(EngineError::not_available());
+        }
+        self.core.capture = Some(CaptureStatus::Starting);
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
     fn cmd_take_over(&mut self) -> Result<Reply, EngineError> {
         self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
         self.core.cfg.diagnostics.record(Diagnostic::TakeOver);
@@ -185,6 +272,51 @@ impl Engine {
             why: EndReason::Takeover,
         });
         Ok(Reply::Done)
+    }
+
+    /// Validate the entire selection on the actor thread, before requesting
+    /// any leases. A new session or display order requires a new review.
+    fn cmd_broadcast_reviewed(
+        &mut self,
+        members: Vec<(api::BroadcastMember, api::DisplayReview)>,
+        mode: Mode,
+    ) -> Result<Reply, EngineError> {
+        self.require_controller()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut targets = Vec::with_capacity(members.len());
+        for (member, review) in members {
+            let peer = member.peer;
+            if !seen.insert(peer) {
+                return Err(invalid("Select each computer only once for Broadcast."));
+            }
+            let current = self
+                .core
+                .exposed(&peer)
+                .is_some_and(|l| l.gen.to_string() == review.session);
+            let hello = self
+                .core
+                .peers
+                .get(&peer)
+                .and_then(|entry| entry.last_hello.as_ref());
+            if !current
+                || !hello.is_some_and(|h| {
+                    h.perms.control
+                        && h.perms.broadcast
+                        && h.caps
+                            .contains(Caps::CONTROL_TARGET | Caps::BROADCAST_TARGET)
+                        && h.monitors
+                            .get(usize::from(member.monitor))
+                            .is_some_and(|m| m.id == review.monitor_id)
+                })
+            {
+                return Err(engine_err(
+                    api::codes::NOT_AVAILABLE,
+                    "A connection, monitor or permission changed. Review the Broadcast targets and try again.",
+                ));
+            }
+            targets.push(member.into());
+        }
+        self.cmd_broadcast_start(targets, mode)
     }
 
     fn cmd_broadcast_start(
@@ -217,24 +349,32 @@ impl Engine {
     }
 
     fn cmd_browse_ble(&mut self, on: bool) -> Result<Reply, EngineError> {
-        self.core.net.browse_ble(on)?;
+        if on {
+            self.ensure_ble()?;
+        }
+        let result = self.core.net.browse_ble(on);
+        self.dirty();
+        result.map(|_| Reply::Done)
+    }
+
+    fn cmd_probe_tailscale(&mut self) -> Result<Reply, EngineError> {
+        self.core.net.probe_tailscale()?;
         self.dirty();
         Ok(Reply::Done)
     }
 
-    fn cmd_probe_tailscale(&mut self) -> Result<Reply, EngineError> {
-        self.core.net.probe_tailscale();
-        Ok(Reply::Done)
-    }
-
-    fn cmd_diagnose(&mut self, endpoint: String) -> Result<Reply, EngineError> {
+    fn cmd_diagnose(
+        &mut self,
+        endpoint: String,
+        request_id: Option<u64>,
+    ) -> Result<Reply, EngineError> {
         if endpoint.trim().is_empty() {
             return Err(invalid("Enter an address to check the connection."));
         }
         // Diteruskan apa adanya: `Diagnosis.endpoint` memantulkan string yang sama.
         self.core
             .net
-            .diagnose(endpoint)
+            .diagnose(endpoint, request_id)
             .map_err(|_| invalid("Connection checks are busy. Try again shortly."))?;
         Ok(Reply::Done)
     }

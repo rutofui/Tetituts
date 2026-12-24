@@ -1,13 +1,13 @@
 import { lanDiscovery, localAddressList } from "../lib/discovery.js";
-import { listenerScope } from "../lib/dom.js";
-import { deviceCode, deviceLabel } from "../lib/device-label.js";
-import { controlReason, crossingGuide, macInputNeeds, macInputRoles, sharedInputReason, SHARED_START } from "../lib/control.js";
+import { listenerScope, liveStatus } from "../lib/dom.js";
+import { connectionState, deviceCode, deviceLabel } from "../lib/device-label.js";
+import { captureFailed, captureIssue, controlReason, crossingGuide, macInputNeeds, macInputRoles, sharedInputReason, SHARED_START } from "../lib/control.js";
 import { sessionView, sharedPointerEnabled } from "../lib/session.js";
-import { BROADCAST_NEEDS_CONTROL, PAIR_REVIEW, allPerms, pairingRequests } from "../lib/pairing.js";
+import { BROADCAST_NEEDS_CONTROL, allPerms, pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
-import { localOs } from "../lib/support.js";
+import { sessionOs } from "../lib/support.js";
 import { createPairingDialog } from "./devices/dialog.js";
-import { CLOSED, HINT_CONTROLLER, HINT_CONTROLLER_SHARED, connectionState } from "./devices/labels.js";
+import { HINT_CONTROLLER, HINT_CONTROLLER_SHARED } from "./devices/labels.js";
 import { createNearbyDevices } from "./devices/nearby.js";
 import { createPeerRows, same } from "./devices/peers.js";
 import { routeLabel, slowRouteNotice } from "./devices/route.js";
@@ -18,7 +18,19 @@ export function mount(root, ctx) {
   const subscriptions = listenerScope();
   const checkRoute = slowRouteNotice(ctx.notify);
   const discovery = lanDiscovery(ctx);
-  const pairing = pairingRequests(ctx, root);
+  let pairingMessage = null;
+  const pairing = pairingRequests(ctx, root, {
+    onPairing(event, dial) {
+      if (event.type === "pairing_prompt") pairingResultVersion++;
+      if (dial?.earlier && pairingMessage === dial.endpoint) say("");
+      onPairing(event, dial);
+    },
+    onDismiss: attempt => dismissComparison(attempt),
+    onWindowChange() { renderAdd(); renderWindow(); resolvePairing(); },
+    onOtherPair(endpoint) {
+      if (pairingMessage?.type === endpoint.type && pairingMessage.value === endpoint.value) say("");
+    },
+  });
   const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   let state = null;
   let dead = false;
@@ -32,7 +44,7 @@ export function mount(root, ctx) {
   const getState = () => state;
   const view = createDeviceView(root, missingPeer);
   const { el, btn, attached, focusKey, restoreFocus, usable } = view;
-  const status = el("p", { class: "dev-status", role: "status", "aria-live": "polite" });
+  const status = el("p", { class: "dev-status", "data-device-status": "", ...liveStatus });
   // Shell mengumumkan lokasi pointer. Tambahkan hanya petunjuk penyiapan di sini.
   const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note" });
   pointerNote.hidden = true;
@@ -57,6 +69,7 @@ export function mount(root, ctx) {
   next.hidden = true;
   const winEl = el("section", { class: "dev-section panel-group", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const winControls = el("div", { class: "dev-window-actions" });
+  const retry = pairing.retryButton();
   const localDetails = el("details", { class: "dev-details" });
   const localSummary = el("summary", { "data-field": "local-code" });
   const localId = el("code", { "data-field": "local-id" });
@@ -67,9 +80,14 @@ export function mount(root, ctx) {
   // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
   let errNotice = 0;
   let linkError = null;
-  const dropNotice = () => { if (errNotice) { ctx.dismiss_notice?.(errNotice); errNotice = 0; } };
-  const say = (t) => {
+  let saveNotice = null;
+  const dropNotice = () => {
+    saveNotice = null;
+    if (errNotice) { ctx.dismiss_notice?.(errNotice); errNotice = 0; }
+  };
+  const say = (t, endpoint = null) => {
     if (dead) return;
+    pairingMessage = endpoint;
     linkError = null;
     dropNotice();
     status.setAttribute("aria-live", "polite");
@@ -93,8 +111,9 @@ export function mount(root, ctx) {
   // tergulir), galat juga tampil sebagai pemberitahuan. Hanya satu yang diumumkan: teks ditulis
   // dulu tanpa region live (baris kosong tidak tampil sehingga baru bisa diukur sesudahnya),
   // lalu diumumkan lewat baris status bila terlihat, atau lewat pemberitahuan bila tidak.
-  function sayError(t, opts) {
+  function sayError(t, opts, endpoint = null, notification = t) {
     if (dead) return;
+    pairingMessage = endpoint;
     linkError = null;
     dropNotice();
     status.setAttribute("aria-live", "off");
@@ -103,21 +122,62 @@ export function mount(root, ctx) {
       status.setAttribute("aria-live", "polite");
       status.textContent = "";
       status.textContent = t;
-    } else errNotice = ctx.notify?.(t, opts) ?? 0;
+    } else errNotice = ctx.notify?.(notification, opts) ?? 0;
+  }
+  function reportSaveError(id, message, detail, before) {
+    const opts = { panel: "devices", device: id, label: "Review device" };
+    const notification = `${deviceLabel(state, id)} · ${detail}`;
+    // Keep a new comparison or result in the main status. Its notification
+    // and the failed save have independent lifetimes, even on another tab.
+    if (before !== pairingResultVersion) {
+      const notice = ctx.notify?.(notification, opts);
+      return () => { if (notice) ctx.dismiss_notice?.(notice); };
+    }
+    sayError(message, opts, null, notification);
+    const token = saveNotice = {};
+    return () => { if (saveNotice === token) say(""); };
   }
   const commandError = e => e?.code === "bukan_pengendali" ? HINT_CONTROLLER
     : (typeof e?.message === "string" && e.message) || "Something went wrong.";
-  async function run(cmd, args, okText, link) {
+  // A failed request can finish after the user has already compared a code
+  // with another device. Keep that result and report the problem separately.
+  const linkNotices = new Map();
+  function clearLinkNotice(id) {
+    const pending = linkNotices.get(id);
+    if (pending) ctx.dismiss_notice?.(pending.notice);
+    linkNotices.delete(id);
+  }
+  function linkProblem(link, message) {
+    if (!finishLink(link)) return;
+    if (link.before === pairingResultVersion) {
+      sayError(message);
+      linkError = link;
+    } else {
+      const notice = ctx.notify?.(`${deviceLabel(state, link.id)} · ${message}`,
+        { panel: "devices", device: link.id, label: "Review device" });
+      if (notice) linkNotices.set(link.id, { ...link, notice });
+    }
+  }
+  async function run(cmd, args, link) {
     const before = pairingResultVersion;
     try {
       await ctx.ipc.invoke(cmd, args);
-      if (!dead && okText && before === pairingResultVersion) say(okText);
     } catch (e) {
-      if (!dead && (!link || pendingLinks.get(link.id) === link)) {
-        sayError(commandError(e));
-        linkError = link;
-      }
+      if (dead) return;
+      if (link) linkProblem(link, commandError(e));
+      else if (before === pairingResultVersion) sayError(commandError(e));
+      else ctx.notify?.(commandError(e));
     }
+  }
+
+  function finishLink(request) {
+    if (pendingLinks.get(request.id) !== request) return false;
+    clearTimeout(request.timer);
+    pendingLinks.delete(request.id);
+    const button = peersEl.querySelector(`[data-peer="${request.id}"]`)?.querySelector("[data-connection]");
+    button?.removeAttribute("aria-disabled");
+    button?.removeAttribute("aria-busy");
+    return true;
   }
 
   // IPC acknowledges the command. Only a snapshot can say whether a link is up
@@ -125,45 +185,56 @@ export function mount(root, ctx) {
   function connectionButton(p, phase) {
     const action = p.online || p.connecting ? "disconnect" : "connect";
     const label = p.online ? "Disconnect" : p.connecting ? "Cancel connection attempt" : "Reconnect";
-    const button = btn(action, label, async () => {
-      if (pendingLinks.has(p.id) || !attached(button)) return;
-      if (linkError?.id === p.id) say("");
-      const request = { id: p.id, phase };
-      pendingLinks.set(p.id, request);
+    const markPending = () => {
       button.setAttribute("aria-disabled", "true");
-      await run(`peer_${action}`, { peer: p.id }, null, request);
-      if (dead || pendingLinks.get(p.id) !== request) return;
-      pendingLinks.delete(p.id);
-      peersEl.querySelector(`[data-peer="${p.id}"]`)?.querySelector("[data-connection]")?.removeAttribute("aria-disabled");
+      button.setAttribute("aria-busy", "true");
+    };
+    const button = btn(action, label, async event => {
+      // A second click may land on the opposite action after a state change.
+      if (event.detail > 1 || pendingLinks.has(p.id) || !attached(button)) return;
+      if (linkError?.id === p.id) say("");
+      clearLinkNotice(p.id);
+      const request = { id: p.id, phase, before: pairingResultVersion };
+      pendingLinks.set(p.id, request);
+      markPending();
+      request.timer = setTimeout(async () => {
+        try { await ctx.state.refresh(); }
+        catch { /* The user can retry explicitly if the phase is still unknown. */ }
+        linkProblem(request, `Could not confirm the connection change for ${deviceLabel(state, p.id)}. Check the other device before trying again.`);
+      }, 5000);
+      request.timer.unref?.();
+      await run(`peer_${action}`, { peer: p.id }, request);
     }, { "data-connection": "", "aria-describedby": `dev-status-${p.id}` });
-    if (pendingLinks.has(p.id)) button.setAttribute("aria-disabled", "true");
+    if (pendingLinks.has(p.id)) markPending();
     return button;
   }
 
   const { candEl, renderCandidates } = createNearbyDevices(doc, ctx, view, {
     discovery, pairing, getState, say, sayError,
+    showEarlierFailure(endpoint, name, message) {
+      if (pairingMessage === endpoint) say("");
+      reportEarlier(name, message);
+    },
   });
   const rows = createPeerRows(ctx, view, {
-    getState, resultVersion: () => pairingResultVersion, connectionButton, onPermissionChange,
-    resolvePairing: () => resolvePairing(), render, run, say, sayError,
+    peersEl, getState, resultVersion: () => pairingResultVersion, connectionButton, onPermissionChange,
+    resolvePairing: () => resolvePairing(), render, run, say, reportSaveError,
   });
-  const { dlgSlot, onKey, resolvePairing, onPairing, closeDialog } = createPairingDialog(root, ctx, view, {
+  const { dlgSlot, earlier, reportEarlier, onKey, resolvePairing, onPairing, dismissComparison, stopDialog } = createPairingDialog(root, ctx, view, {
     heading, pairing, getState, isDead: () => dead, permissionsPending: rows.permissionsPending,
     onResult, say, sayError, commandError,
   });
   add.append(candEl, winEl);
-  root.replaceChildren(head, status, next, add, pointerNote, peersEl, permBanner, hint, dlgSlot);
+  root.replaceChildren(head, status, earlier, pairing.statusCheck(), next, add, pointerNote, peersEl, permBanner, hint, dlgSlot);
   subscriptions.on(doc, "keydown", onKey);
 
-  const winOpen = () => {
-    const u = state?.pairing?.open_until;
-    return u != null && u > Date.now();
-  };
+  const winOpen = () => pairingWindow(ctx, state?.pairing).canStop;
   const countdownText = () =>
     `Time left to receive requests: ${Math.max(0, Math.ceil((state.pairing.open_until - Date.now()) / 1000))} s.`;
   function renderAdd() {
-    add.hidden = !state || (!firstUse && !adding && !winOpen());
-    addDevice.hidden = !state || firstUse || winOpen();
+    const showWindow = winOpen() || pairingWindow(ctx, state?.pairing).missing;
+    add.hidden = !state || (!firstUse && !adding && !showWindow);
+    addDevice.hidden = !state || firstUse || showWindow;
     addDevice.textContent = add.hidden ? "Add device" : "Done";
     addDevice.setAttribute("aria-expanded", String(!add.hidden));
     heading.textContent = firstUse ? "Add your first device" : "Paired devices";
@@ -187,10 +258,18 @@ export function mount(root, ctx) {
       pairing.setWindow(open).catch(e => sayError(e?.message || "Could not change the pairing window."));
     };
     const info = el("div");
-    info.append(el("h3", { id: "dev-h-win", class: "group-title", "data-icon": "computer" }, "Incoming pairing"));
+    info.append(el("h3", { id: "dev-h-win", class: "group-title", "data-icon": "computer" },
+      pv?.awaiting_decision ? "Pairing in progress" : "Incoming pairing"));
     const kids = [info];
     if (pv?.awaiting_decision) {
-      info.append(el("p", {}, PAIR_REVIEW));
+      const { message, canStop, canRetry } = pairingWindow(ctx, pv);
+      info.append(el("p", { id: "dev-review-status", ...liveStatus }, message));
+      retry.hidden = !canRetry;
+      if (canRetry) {
+        retry.setAttribute("aria-describedby", "dev-review-status");
+        kids.push(retry);
+      }
+      if (canStop) kids.push(btn("pairing-close", "Close pairing", change(false)));
     } else if (winOpen()) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
       info.append(el("p", {}, `On the other computer, select Pair next to ${state?.me?.name || "this computer’s name"}.`));
@@ -201,7 +280,8 @@ export function mount(root, ctx) {
       info.append(listening
         ? el("p", {}, "Allow another computer to pair with this one for 60 seconds.")
         : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
-      if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
+      const reason = pv?.closed_reason === "paired" ? "Paired successfully" : listening && pairingRetryHint(pv);
+      if (reason) info.append(el("p", { "data-field": "closed_reason" }, reason));
       if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
       kids.push(btn("pairing-open", "Allow pairing on this computer", change(true),
         listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", "data-tooltip": "Turn on “Accept incoming connections” in Settings" }));
@@ -214,7 +294,7 @@ export function mount(root, ctx) {
     localId.hidden = !id;
     if (localId.textContent !== id) localId.textContent = id ?? "";
     winControls.replaceChildren(...kids);
-    pairing.syncWindow(winOpen());
+    pairing.syncWindow(pairingWindow(ctx, pv).receiving);
     if (winOpen() && !pv?.awaiting_decision) timer ??= setInterval(tick, 1000);
     else stopTimer();
   }
@@ -233,11 +313,15 @@ export function mount(root, ctx) {
     renderNext();
   }
 
-  function onResult(ev, pendingAnswer, pendingGoal) {
+  function onResult(ev, pendingAnswer, pendingGoal, background = false) {
     pairingResultVersion++;
     const approved = pendingAnswer?.accept && pendingAnswer.attempt === ev.attempt;
     if (approved && ev.ok && ev.peer) {
       rows.discard(ev.peer);
+      clearLinkNotice(ev.peer);
+      const pending = pendingLinks.get(ev.peer);
+      if (pending) finishLink(pending);
+      if (background && followup) { render(); return; }
       // A re-pair may still have the previous session's permissions in state.
       const current = state?.peers?.find(p => p.id === ev.peer)?.my_perms;
       const previous = current && allPerms(current);
@@ -284,15 +368,16 @@ export function mount(root, ctx) {
       heading.focus?.();
     }));
     const inputRoles = { source: !!(shared || outgoing), target: perms.control };
-    const missingInput = (ctx.os ?? localOs()) === "macos" && macInputNeeds(state?.os_permissions, inputRoles).label;
+    const missingInput = sessionOs(state?.backends, ctx.os) === "macos" && macInputNeeds(state?.os_permissions, inputRoles).label;
     // The peer only advertises this capability while its setting and input adapters are ready.
     const remotePointerReady = peer?.caps?.includes("shared_pointer");
-    const recovery = (ctx.os ?? localOs()) === "macos" ? "menu bar" : "tray";
+    const recovery = sessionOs(state?.backends, ctx.os) === "macos"
+      ? "Return using the menu bar" : "Choose Return to this computer";
     let message, diagram;
     if (!peer || peer.pending_pair) message = "Waiting for this device to finish pairing.";
     else if (followup.previousPerms || rows.permissionsPending(id) || !peer.my_perms) message = `Checking permissions for ${name}…`;
     else if (!peer.online) {
-      message = `${name} is paired but not connected.`;
+      message = peer.connecting ? `Connecting to ${name}…` : `${name} is paired but not connected.`;
       controls.append(btn("next-connect", "Review connection", () => showDevice(id)?.focus?.()));
     } else if (state.controlled_by?.peer === id && (!perms.control || (state.controlled_by.broadcast && !perms.broadcast))) {
       message = `Waiting for the previous control session with ${name} to end.`;
@@ -323,13 +408,16 @@ export function mount(root, ctx) {
     } else if (shared && !state.settings?.shared_pointer) {
       message = `Turn on “Share one pointer across devices” in Settings on ${remotePointerReady ? "this computer" : "both computers"}.`;
       jump("Open Settings", "settings", { sharedPointer: true });
+    } else if ((shared || outgoing) && captureIssue(state)) {
+      message = captureIssue(state);
+      if (captureFailed(state)) jump("Open Settings", "settings", { capture: true });
     } else if (shared && sharedInputReason(state, ctx.os)) {
       message = sharedInputReason(state, ctx.os);
       jump("Review permissions", "onboarding", { inputRoles });
     } else if (shared && !remotePointerReady) {
       message = `On ${name}, check that “Share one pointer across devices” is on in Settings and Tetituts has input permissions.`;
     } else if (!shared && !outgoing) {
-      message = `To try controlling this computer, use the mouse and keyboard on ${name}. You can take back control from the ${recovery}.`;
+      message = `To try controlling this computer, use the mouse and keyboard on ${name}. To stop, choose Take back control at the top of this window.`;
     } else {
       const session = sessionView(state, ctx.os);
       const holder = state.pointer_on ?? (session.kind === "remote" ? state.focus.peer : null);
@@ -358,10 +446,10 @@ export function mount(root, ctx) {
       } else {
         diagram = edgeDiagram(guide);
         followup.help = false;
-        const chord = formatChord(state.settings?.chord, ctx.os ?? localOs());
+        const chord = formatChord(state.settings?.chord, sessionOs(state?.backends, ctx.os));
         message = remote
           ? `The pointer is on ${name}. ${guide.text} Check that the pointer returns to this computer.`
-          : `Return using the ${recovery}${chord ? ` or ${chord}` : ""}. ${guide.text} Check that the pointer moves to ${name} and back.`;
+          : `${recovery}${chord ? ` or press ${chord}` : ""}. ${guide.text} Check that the pointer moves to ${name} and back.`;
         finish("It worked", "trial-done");
         controls.append(btn("next-position", "Change position", () => ctx.show("layout", { device: id })));
         controls.append(btn("next-help", "It didn’t work", () => {
@@ -392,6 +480,8 @@ export function mount(root, ctx) {
     const link = row.querySelector("[data-connection]");
     if (!permission && link && !state.peers.find(p => p.id === id)?.online) return link;
     row.querySelector("details").setAttribute("open", "");
+    const recheck = row.querySelector('[data-action="check-settings"]');
+    if (recheck) return recheck;
     return permission ? row.querySelector(`[data-perm="${permission}"]`) : row.querySelector("summary");
   }
   function updateControl() {
@@ -405,12 +495,13 @@ export function mount(root, ctx) {
   function render() {
     const fk = focusKey();
     const focusedBefore = fk ? doc.activeElement : null;
+    const addingFocused = doc.activeElement === addDevice;
     const peers = state?.peers ?? [];
     const paired = new Set(peers.map(p => p.id));
     if (followup && paired.has(followup.id)) followup.seen = true;
     else if (followup?.seen) followup = null;
     const enabled = sharedPointerEnabled(state, ctx.os);
-    const needMacPerm = !followup && (ctx.os ?? localOs()) === "macos" &&
+    const needMacPerm = !followup && sessionOs(state?.backends, ctx.os) === "macos" &&
       macInputNeeds(state?.os_permissions, macInputRoles(state)).label;
     permBanner.hidden = !needMacPerm;
     if (needMacPerm) {
@@ -431,11 +522,12 @@ export function mount(root, ctx) {
     pointerNote.textContent = pointerNote.hidden ? "" : eligible ? sharedInputReason(state, ctx.os) || `Shared pointer enabled. ${SHARED_START}`
       : "Shared pointer enabled. Connect a compatible device and allow control in both directions.";
     const current = link => peers.some(p => p.id === link.id && connectionState(p) === link.phase);
-    for (const link of pendingLinks.values()) if (!current(link)) pendingLinks.delete(link.id);
+    for (const link of pendingLinks.values()) if (!current(link)) finishLink(link);
+    for (const link of linkNotices.values()) if (!current(link)) clearLinkNotice(link.id);
     if (linkError && !current(linkError)) say("");
     const previous = new Map(Array.from(peersEl.querySelectorAll("[data-peer]"), row => [row.getAttribute("data-peer"), row]));
     const pl = el("ul", { class: "dev-list" });
-    const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
+    const chord = formatChord(state?.settings?.chord, sessionOs(state?.backends, ctx.os));
     pl.append(...peers.map((p) => rows.peerRow(p, previous.get(p.id), chord, session, state, followup)));
     const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Return to this computer: ${chord}.`);
     const showHint = !followup && session.kind === "local" && chord && peers.some(p => !controlReason(state, p, ctx.os));
@@ -449,16 +541,16 @@ export function mount(root, ctx) {
     renderWindow();
     renderNext();
     // Elemen terfokus yang masih terpasang tidak perlu (dan tidak boleh) difokus ulang.
-    if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
+    if (addingFocused && addDevice.hidden) heading.focus?.();
+    else if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
   }
 
-  subscriptions.add(ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing));
   subscriptions.on(discovery, "change", render);
   let lastView, lastLatency;
   function update(s) {
     if (dead) return;
     state = s ?? null;
-    rows.reconcile(s);
+    const recovered = rows.reconcile(s);
     if (s) checkRoute(s.peers);
     resolvePairing();
     // A transfer can deliver ten snapshots per second. Keep the actual buttons,
@@ -475,12 +567,12 @@ export function mount(root, ctx) {
     const samples = latency.join(",");
     const view = JSON.stringify([ctx.os, s?.me, devices, s?.roster, s?.candidates, s?.pairing, winOpen(),
       s?.focus, s?.controlled_by, s?.shared_controllers, s?.pointer_on, s?.session_blocked,
-      s?.backends?.session, s?.backends?.wayland, s?.backends?.caps,
+      s?.backends?.session, s?.backends?.wayland, s?.backends?.caps, s?.capture,
       s?.settings?.chord, s?.settings?.shared_pointer, s?.settings?.auto_accept_files, s?.os_permissions, s?.layout, s?.support,
       !!(followup && rows.permissionsPending(followup.id))]);
     const measured = samples !== lastLatency;
     lastLatency = samples;
-    if (view === lastView) {
+    if (!recovered && view === lastView) {
       if (measured) {
         const routes = new Map(s.peers.map(p => [p.id, p.online && p.route]));
         for (const row of peersEl.querySelectorAll("[data-peer]")) {
@@ -502,7 +594,7 @@ export function mount(root, ctx) {
   return {
     updateControl,
     showAddDevice,
-    showDevice: id => showDevice(id),
+    showDevice,
     showFilePermission: id => showDevice(id, "files_send"),
     showClipboardPermission: (id, direction) => showDevice(id, direction === "write" ? "clip_write" : "clip_read"),
     update,
@@ -512,9 +604,11 @@ export function mount(root, ctx) {
       subscriptions.clear();
       pairing.stop();
       stopTimer();
-      closeDialog();
+      stopDialog();
       rows.clear();
-      pendingLinks.clear();
+      dropNotice();
+      for (const link of pendingLinks.values()) finishLink(link);
+      for (const id of linkNotices.keys()) clearLinkNotice(id);
       root.replaceChildren();
     },
   };

@@ -11,6 +11,15 @@ use std::time::SystemTime;
 
 pub use super::control::{LeaseOutcome, SourceState};
 
+/// Only stable, anonymous transitions. Never include a hostname or OS message.
+#[derive(Clone, Copy, Debug)]
+pub enum ConnectionEvent {
+    Dialing,
+    DialFailed(std::io::ErrorKind),
+    TransportLost(std::io::ErrorKind),
+    LanRestored,
+}
+
 #[derive(Clone, Copy)]
 pub enum Event {
     Start,
@@ -24,6 +33,10 @@ pub enum Event {
         peer: DeviceId,
         up: bool,
         class: RouteClass,
+    },
+    Connection {
+        peer: DeviceId,
+        event: ConnectionEvent,
     },
     Lease {
         peer: DeviceId,
@@ -68,6 +81,7 @@ impl NoticeCode {
             "fokus_tidak_tersedia",
             "edge_failed",
             "lease_berakhir",
+            "remote_button_interrupted",
             "capture_berhenti",
             "capture_pemulihan",
             "identify",
@@ -87,6 +101,7 @@ impl NoticeCode {
             "shortcut_restored",
             "shortcut_reset",
             "autostart_failed",
+            "autostart_restored",
             "folder_penerimaan",
             "ble",
             "tray",

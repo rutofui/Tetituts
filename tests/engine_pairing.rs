@@ -45,6 +45,75 @@ fn expect_stale_confirm(peer: &TestPeer, attempt: u64) {
     assert_eq!(err.code, codes::INVALID_ARGUMENT);
 }
 
+// Compare the serialized recovery fields a reloaded desktop can actually see.
+// The exact object check also prevents retaining codes, identities or grants.
+fn expect_pairing_status(peer: &TestPeer, field: &str, attempt: u64, status: &str) {
+    let expected = serde_json::json!({"attempt": attempt, "status": status});
+    peer.expect_state(&format!("{field} {attempt} {status}"), |state| {
+        serde_json::to_value(state.pairing).unwrap()[field] == expected
+    });
+}
+
+#[test]
+fn pairing_status_tracks_the_outgoing_slot_through_review_and_storage() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    expect_pairing_status(&guest, "outgoing_status", at.guest_attempt, "active");
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    guest.expect_state("finished choosing access", |s| !s.pairing.awaiting_decision);
+    expect_pairing_status(&guest, "outgoing_status", at.guest_attempt, "active");
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    expect_pairing_status(&guest, "outgoing_status", at.guest_attempt, "paired");
+    expect_pairing_status(&host, "incoming_result", at.host_attempt, "paired");
+    assert_eq!(host.store.peers().len(), 1);
+    assert_eq!(guest.store.peers().len(), 1);
+}
+
+#[test]
+fn pairing_status_never_reports_a_failed_local_save_as_paired() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    host.store.fail_all_saves();
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert_eq!(
+        pairing_result(&host, at.host_attempt),
+        (false, Some("gagal_simpan".into()))
+    );
+    assert!(host.store.peers().is_empty());
+    expect_pairing_status(&host, "incoming_result", at.host_attempt, "gagal_simpan");
+}
+
+#[test]
+fn pairing_status_keeps_directions_separate_and_replaces_an_old_result() {
+    let a = TestPeer::new("a");
+    let b = TestPeer::new("b");
+    let first = start_pairing(&a, &b, None);
+    confirm(&b, first.guest_attempt, false, Perms::default(), false);
+    expect_failed(&b, first.guest_attempt);
+    expect_failed(&a, first.host_attempt);
+    let other = start_pairing(&b, &a, None);
+    confirm(&a, other.guest_attempt, false, Perms::default(), false);
+    expect_failed(&a, other.guest_attempt);
+    expect_failed(&b, other.host_attempt);
+    expect_pairing_status(&b, "outgoing_status", first.guest_attempt, "rejected");
+    expect_pairing_status(&b, "incoming_result", other.host_attempt, "rejected");
+    let next = start_pairing(&a, &b, None);
+    expect_pairing_status(&b, "outgoing_status", next.guest_attempt, "active");
+    expect_pairing_status(&b, "incoming_result", other.host_attempt, "rejected");
+    confirm(&b, next.guest_attempt, false, Perms::default(), false);
+    expect_failed(&a, next.host_attempt);
+    expect_failed(&b, next.guest_attempt);
+    expect_pairing_status(&b, "outgoing_status", next.guest_attempt, "rejected");
+    assert!(a.store.peers().is_empty() && b.store.peers().is_empty());
+}
+
 #[test]
 fn pairing_success_trusts_both_sides_and_applies_dialog_choices() {
     let host = TestPeer::new("host");
@@ -115,6 +184,110 @@ fn review(host: &TestPeer, expected: u64) -> Option<PairingRequest> {
         EngineEvent::PairingReview { attempt, request } if *attempt == expected => Some(*request),
         _ => None,
     })
+}
+
+#[test]
+fn repeat_pairing_does_not_restore_a_revoked_grant_from_a_stale_dialog() {
+    let host = TestPeer::new("receiver");
+    let guest = TestPeer::new("initiator");
+    pair(&host, &guest, control(), false);
+    wait_session(&host, &guest);
+    host.call_ok(Cmd::SetPerms {
+        peer: guest.id,
+        perms: Perms::default(),
+    });
+    assert_eq!(host.store.peers()[0].perms, Perms::default());
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    let answer = host.call(Cmd::AcceptPairing {
+        attempt: at.host_attempt,
+        before: Some(control()),
+        perms: control(),
+        make_controller: false,
+        request: None,
+    });
+    let outcome = pairing_result(&host, at.host_attempt);
+    assert_eq!(
+        host.store.peers()[0].perms,
+        Perms::default(),
+        "a stale pairing approval restored revoked control"
+    );
+    assert_eq!(answer.unwrap_err().code, codes::SETTINGS_CONFLICT);
+    assert_eq!(outcome, (false, Some("access_changed".into())));
+    expect_stale_confirm(&host, at.host_attempt);
+    expect_failed(&guest, at.guest_attempt);
+}
+
+#[test]
+fn repeat_pairing_checks_the_full_local_group_on_both_sides() {
+    for receiving in [true, false] {
+        for missing in [true, false] {
+            let host = TestPeer::new("receiver");
+            let guest = TestPeer::new("initiator");
+            pair(&host, &guest, Perms::default(), false);
+            wait_session(&host, &guest);
+            let at = start_pairing(&host, &guest, None);
+            let (reviewer, attempt, other, other_attempt) = if receiving {
+                confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+                assert_eq!(review(&host, at.host_attempt), None);
+                (&host, at.host_attempt, &guest, at.guest_attempt)
+            } else {
+                (&guest, at.guest_attempt, &host, at.host_attempt)
+            };
+            let stale = Perms {
+                clip_write: true,
+                ..Perms::default()
+            };
+            let answer = reviewer.call(Cmd::AcceptPairing {
+                attempt,
+                before: (!missing).then_some(stale),
+                perms: control(),
+                make_controller: !receiving,
+                request: None,
+            });
+            assert_eq!(answer.unwrap_err().code, codes::SETTINGS_CONFLICT);
+            assert_eq!(
+                pairing_result(reviewer, attempt),
+                (false, Some("access_changed".into()))
+            );
+            expect_failed(other, other_attempt);
+            assert_eq!(reviewer.store.peers()[0].perms, Perms::default());
+            assert!(!reviewer.state().me.controller);
+        }
+    }
+}
+
+#[test]
+fn repeat_pairing_allows_a_deliberate_change_after_a_fresh_review() {
+    let host = TestPeer::new("receiver");
+    let guest = TestPeer::new("initiator");
+    for existing in [false, true] {
+        let at = start_pairing(&host, &guest, None);
+        guest.call_ok(Cmd::AcceptPairing {
+            attempt: at.guest_attempt,
+            before: existing.then_some(Perms::default()),
+            perms: Perms::default(),
+            make_controller: false,
+            request: None,
+        });
+        assert_eq!(review(&host, at.host_attempt), None);
+        host.call_ok(Cmd::AcceptPairing {
+            attempt: at.host_attempt,
+            before: existing.then_some(Perms::default()),
+            perms: if existing {
+                control()
+            } else {
+                Perms::default()
+            },
+            make_controller: false,
+            request: None,
+        });
+        assert!(pairing_result(&host, at.host_attempt).0);
+        assert!(pairing_result(&guest, at.guest_attempt).0);
+        wait_session(&host, &guest);
+        assert_eq!(host.store.peers()[0].perms.control, existing);
+    }
 }
 
 #[test]
@@ -385,6 +558,15 @@ fn a_late_request_gets_a_full_review_after_admission_closes() {
     relay.thaw(Dir::ToTarget);
     assert_eq!(review(&host, at.host_attempt), Some(request));
 
+    let review = host
+        .expect_state("review deadline after admission closes", |s| {
+            s.pairing
+                .incoming_review
+                .is_some_and(|r| r.attempt == at.host_attempt)
+        })
+        .pairing
+        .incoming_review
+        .unwrap();
     // Past the 60 s admission window, the old 30 s Confirm limit and the
     // initial 120 s code dialog, but still within the receiver's review.
     for peer in [&host, &guest] {
@@ -392,6 +574,7 @@ fn a_late_request_gets_a_full_review_after_admission_closes() {
     }
     host.expect_state("closed to new connections", |s| {
         s.pairing.awaiting_decision
+            && s.pairing.incoming_review == Some(review)
             && s.pairing.open_until.is_none()
             && s.pairing.closed_reason == Some(PairingClosedReason::Expired)
     });
@@ -405,7 +588,9 @@ fn a_late_request_gets_a_full_review_after_admission_closes() {
     assert!(pairing_result(&guest, at.guest_attempt).0);
     assert_eq!(host.store.peers()[0].perms, accepted);
     host.expect_state("paired after review", |s| {
-        !s.pairing.awaiting_decision && s.pairing.closed_reason == Some(PairingClosedReason::Paired)
+        s.pairing.incoming_review.is_none()
+            && !s.pairing.awaiting_decision
+            && s.pairing.closed_reason == Some(PairingClosedReason::Paired)
     });
 }
 
@@ -688,10 +873,10 @@ fn pending_guest() -> (TestPeer, TestPeer, TcpRelay) {
     );
     let relay = TcpRelay::in_front_of(&host);
     let at = start_pairing(&host, &guest, Some(relay.endpoint()));
-    let before = relay.bytes(Dir::ToClient);
+    let before = guest.buffered_pair_confirms();
     confirm(&host, at.host_attempt, true, Perms::default(), false);
     // `Confirm` host sampai ke guest; sesudahnya jawaban host (`ConfirmAck`) ditahan.
-    assert!(relay.wait_bytes_above(Dir::ToClient, before, WAIT));
+    assert!(poll_until(WAIT, || guest.buffered_pair_confirms() > before));
     relay.freeze(Dir::ToClient);
     confirm(&guest, at.guest_attempt, true, Perms::default(), true);
     let (ok, why) = pairing_result(&host, at.host_attempt);
@@ -764,14 +949,15 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
     assert!(first.iter().any(|p| p.id == host.id && !p.pending));
     let added_at = first.iter().find(|p| p.id == host.id).unwrap().added_at;
     guest.advance(Duration::from_secs(3600));
-    // Isolate re-pairing from the existing session: its keepalive/Hello bytes must
-    // not satisfy wait_bytes_above before the pairing Confirm has been forwarded.
+    // Use a separate relay to keep the existing session live during re-pairing.
     let relay = TcpRelay::in_front_of(&host);
-    // Pairing ulang; `ConfirmAck` host ditahan seperti `pending_guest`.
+    // Force fragmented delivery of the confirmation before pausing the ACK.
+    relay.limit_read(8);
     let at = start_pairing(&host, &guest, Some(relay.endpoint()));
-    let before = relay.bytes(Dir::ToClient);
+    relay.throttle(Some(1_000));
+    let before = guest.buffered_pair_confirms();
     confirm(&host, at.host_attempt, true, Perms::default(), false);
-    assert!(relay.wait_bytes_above(Dir::ToClient, before, WAIT));
+    assert!(poll_until(WAIT, || guest.buffered_pair_confirms() > before));
     relay.freeze(Dir::ToClient);
     confirm(&guest, at.guest_attempt, true, Perms::default(), false);
     assert!(pairing_result(&host, at.host_attempt).0);
@@ -820,9 +1006,9 @@ fn forgetting_while_an_ack_is_in_flight_never_recreates_pending_trust() {
                 Dir::ToTarget,
             )
         };
-        let before = relay.bytes(incoming);
+        let before = local.buffered_pair_confirms();
         confirm(remote, remote_id, true, control(), false);
-        assert!(relay.wait_bytes_above(incoming, before, WAIT));
+        assert!(poll_until(WAIT, || local.buffered_pair_confirms() > before));
         relay.freeze(incoming);
         confirm(local, local_id, true, control(), true);
         assert!(pairing_result(remote, remote_id).0);
@@ -967,8 +1153,12 @@ fn failed_repair_keeps_prior_permissions_role_and_manual_route() {
             ..PairOpts::default()
         },
     );
+    // The first Hello finalizes the keyboard default independently of
+    // pairing. Take the rollback snapshot after that transaction commits.
+    wait_session(&host, &guest);
     let before = guest.store.peers();
     assert_eq!(before.len(), 1);
+    assert!(!before[0].awaiting_peer_os);
     let mut changed = before[0].perms;
     changed.files_send = !changed.files_send;
     let relay = TcpRelay::in_front_of(&host);
@@ -1115,7 +1305,66 @@ fn changed_certificate_is_rejected() {
 }
 
 #[test]
+fn an_incoming_session_stops_the_next_outbound_fallback() {
+    use std::net::TcpListener;
+    use tetituts::engine::api::Persisted;
+    use tetituts::identity::Identity;
+    use tetituts::trust::TrustedPeer;
+
+    // One address is still waiting for its first reply when the other
+    // computer connects. A new fallback would compete with that live session.
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fallback = TcpListener::bind("127.0.0.1:0").unwrap();
+    stalled.set_nonblocking(true).unwrap();
+    fallback.set_nonblocking(true).unwrap();
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let mut saved_a = TrustedPeer::new(a.certificate().clone(), "A", control())
+        .unwrap()
+        .to_record();
+    let mut saved_b = TrustedPeer::new(b.certificate().clone(), "B", control())
+        .unwrap()
+        .to_record();
+    saved_b.addresses = vec![
+        format!("last:{}", stalled.local_addr().unwrap()),
+        fallback.local_addr().unwrap().to_string(),
+    ];
+    let a = TestPeer::start(PeerOpts::new("A").identity(a).persisted(Persisted {
+        peers: vec![saved_b],
+        ..Persisted::default()
+    }));
+    let mut pending = None;
+    assert!(poll_until(WAIT, || {
+        pending = stalled.accept().ok();
+        pending.is_some()
+    }));
+    saved_a.addresses = vec![a.socket_addr().to_string()];
+    let b = TestPeer::start(PeerOpts::new("B").identity(b).persisted(Persisted {
+        peers: vec![saved_a],
+        ..Persisted::default()
+    }));
+    wait_session(&a, &b);
+    let generation = a.peer_view(b.id).unwrap().session.unwrap();
+    drop(pending);
+    assert!(
+        !poll_until(Duration::from_millis(800), || fallback.accept().is_ok()),
+        "a late fallback opened after the reverse session was ready"
+    );
+    assert_eq!(a.peer_view(b.id).unwrap().session, Some(generation));
+    assert!(b.peer_view(a.id).unwrap().online);
+}
+
+#[test]
 fn two_controllers_dialing_each_other_end_up_with_one_connection() {
+    check_crossed_dials(false);
+}
+
+#[test]
+fn delayed_preferred_dial_replaces_the_already_visible_connection() {
+    check_crossed_dials(true);
+}
+
+fn check_crossed_dials(delay_preferred: bool) {
     let (probe_a, log_a) = DialerProbe::new();
     let (probe_b, log_b) = DialerProbe::new();
     let a = TestPeer::start(PeerOpts::new("A").hooks(probe_a));
@@ -1139,72 +1388,50 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
             ..PairOpts::default()
         },
     );
-    wait_session(&a, &b);
-    for (local, remote) in [(&a, &b), (&b, &a)] {
-        local.call_ok(Cmd::SetPeerOptions {
-            peer: remote.id,
-            auto_connect: false,
-            swap_ctrl_cmd: false,
-        });
-        local.call_ok(Cmd::Disconnect { peer: remote.id });
+    let observes_dialer = |a_opens: bool| {
+        let (la, lb) = (lock_log(&log_a), lock_log(&log_b));
+        la.exposed_now == [b.id]
+            && lb.exposed_now == [a.id]
+            && if a_opens {
+                la.dialer_now == [b.id] && lb.dialer_now.is_empty()
+            } else {
+                lb.dialer_now == [a.id] && la.dialer_now.is_empty()
+            }
+    };
+    let (accepted_a, accepted_b) = hold_crossed_dials(&a, &b, &relay_a, &relay_b);
+    let (winner, loser) = if a.id < b.id {
+        (&relay_b, &relay_a)
+    } else {
+        (&relay_a, &relay_b)
+    };
+    if delay_preferred {
+        // Make the larger ID's connection fully visible before the smaller
+        // ID finishes dialing. A cached hook sample can still name this link
+        // just after both engines have already replaced it.
+        loser.thaw(Dir::ToTarget);
+        wait_session(&a, &b);
+        assert!(poll_until(WAIT, || observes_dialer(a.id > b.id)));
+        winner.thaw(Dir::ToTarget);
+    } else {
+        relay_a.thaw(Dir::ToTarget);
+        relay_b.thaw(Dir::ToTarget);
     }
-    assert!(poll_until(WAIT, || {
-        relay_a.open_connections() + relay_b.open_connections() == 0
-    }));
-
-    // Kedua dial ditahan di ClientHello, lalu dilepas bersamaan: dua koneksi bertemu.
-    relay_a.freeze(Dir::ToTarget);
-    relay_b.freeze(Dir::ToTarget);
-    let (accepted_a, accepted_b) = (relay_a.accepted(), relay_b.accepted());
-    a.call_ok(Cmd::SetController(true));
-    b.call_ok(Cmd::SetController(true));
-    a.call_ok(Cmd::Connect { peer: b.id });
-    b.call_ok(Cmd::Connect { peer: a.id });
-    assert!(poll_until(WAIT, || {
-        relay_a.accepted() > accepted_a && relay_b.accepted() > accepted_b
-    }));
-    relay_a.thaw(Dir::ToTarget);
-    relay_b.thaw(Dir::ToTarget);
 
     wait_session(&a, &b);
     assert!(
-        poll_until(WAIT, || relay_a.open_connections()
-            + relay_b.open_connections()
-            == 1),
+        poll_until(WAIT, || winner.open_connections() == 1
+            && loser.open_connections() == 0),
         "D-06: tersisa satu koneksi (a={}, b={})",
         relay_a.open_connections(),
         relay_b.open_connections()
     );
     wait_session(&a, &b);
 
-    // setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
-    // sisi (klien TLS koneksi yang dipertahankan) menjadi pembuka kanal data. Sebelum
-    // resolusi selesai bisa terlihat dua sesi sementara, jadi tunggu keadaan akhir
-    // (satu koneksi tersisa sudah dipastikan di atas), lalu periksa predikatnya.
-    let (id_a, id_b) = (a.id, b.id);
-    let settled = poll_until(WAIT, || {
-        let (la, lb) = (lock_log(&log_a), lock_log(&log_b));
-        la.exposed_now == [id_b]
-            && lb.exposed_now == [id_a]
-            && la.dialer_now.len() + lb.dialer_now.len() == 1
-    });
-    let (la, lb) = (lock_log(&log_a).clone(), lock_log(&log_b).clone());
+    // The hooks sample on separate ticks. Wait for both to reflect the
+    // surviving socket, then verify the same role after the redial window.
     assert!(
-        settled,
-        "tepat satu sisi data_dialer(peer).is_some(): a={:?} b={:?}",
-        la.dialer_now, lb.dialer_now
-    );
-
-    // D-06 "pertahankan dial id terkecil": yang menjadi pembuka data adalah sisi ber-id
-    // terkecil (koneksi yang ia dial dipertahankan di kedua ujung).
-    let a_dials = !la.dialer_now.is_empty();
-    assert_eq!(
-        a_dials,
-        id_a < id_b,
-        "pembuka data harus id terkecil: a<b={} a={:?} b={:?}",
-        id_a < id_b,
-        la.dialer_now,
-        lb.dialer_now
+        poll_until(WAIT, || observes_dialer(a.id < b.id)),
+        "D-06: the lower ID must open the data channel"
     );
 
     // Tanpa dial ulang: tiap relay menerima tepat satu koneksi baru sejak dial ditahan
@@ -1222,10 +1449,10 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
         "ada dial ulang setelah resolusi duplikat"
     );
     assert_eq!(
-        relay_a.open_connections() + relay_b.open_connections(),
-        1,
-        "tetap satu koneksi"
+        (winner.open_connections(), loser.open_connections()),
+        (1, 0)
     );
+    assert!(observes_dialer(a.id < b.id));
     for (p, other) in [(&a, &b), (&b, &a)] {
         let v = p.peer_view(other.id).expect("peer terdaftar");
         assert!(v.online, "{} tetap online", p.name);
@@ -1348,6 +1575,63 @@ fn power_guard_is_held_while_a_session_is_live_and_released_after() {
 }
 
 #[test]
+fn diagnosis_distinguishes_reachability_from_current_device_trust() {
+    use tetituts::engine::api::{DiagCode, DiagStatus};
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    let check = |known: bool, request_id: u64| {
+        a.call_ok(Cmd::RequestDiagnosis {
+            endpoint: b.addr(),
+            request_id,
+        });
+        let got = a.expect_event("Diagnosis", |e| match e {
+            EngineEvent::Diagnosis {
+                endpoint,
+                request_id: id,
+                steps,
+            } if endpoint == &b.addr() => {
+                assert_eq!(*id, Some(request_id));
+                Some(steps.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["resolve", "tcp", "tls", "trust"],
+            "{got:?}"
+        );
+        assert!(
+            got[..3].iter().all(|s| s.status == DiagStatus::Ok),
+            "{got:?}"
+        );
+        let identity = &got[3];
+        if known {
+            assert_eq!(identity.status, DiagStatus::Ok);
+            assert_eq!(identity.code, None);
+        } else {
+            assert_eq!(identity.status, DiagStatus::Failed);
+            assert_eq!(identity.code, Some(DiagCode::UntrustedPeer));
+            assert!(identity
+                .advice
+                .as_deref()
+                .unwrap()
+                .contains("Allow pairing"));
+        }
+        assert_eq!(a.state().peers.len(), usize::from(known));
+        assert!(a.state().peers.iter().all(|p| !p.pending_pair));
+    };
+    check(false, 100);
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+    check(true, 101);
+    a.call_ok(Cmd::Forget { peer: b.id });
+    a.expect_state("removed before checking again", |state| {
+        state.peers.is_empty()
+    });
+    check(false, 102);
+}
+
+#[test]
 fn diagnosis_endpoint_echoes_the_diagnose_string_verbatim() {
     let a = TestPeer::new("A");
     let endpoint = "  LocalHost:1 ".to_string();
@@ -1355,7 +1639,11 @@ fn diagnosis_endpoint_echoes_the_diagnose_string_verbatim() {
         endpoint: endpoint.clone(),
     });
     let got = a.expect_event("Diagnosis", |e| match e {
-        EngineEvent::Diagnosis { endpoint, .. } => Some(endpoint.clone()),
+        EngineEvent::Diagnosis {
+            endpoint,
+            request_id: None,
+            ..
+        } => Some(endpoint.clone()),
         _ => None,
     });
     assert_eq!(got.as_bytes(), endpoint.as_bytes());
@@ -1707,4 +1995,45 @@ fn new_peer_swap_ctrl_cmd_default_follows_the_os_pair_and_user_choice_sticks() {
         s.peers.iter().any(|p| p.id == win.id && p.online)
     });
     assert!(!swap(&mac, &win), "pairing ulang tidak mengubah pilihan");
+}
+
+#[test]
+fn first_hello_mapping_survives_restart_and_never_overrides_a_saved_choice() {
+    use tetituts::engine::api::Persisted;
+    use tetituts::identity::Identity;
+    use tetituts::proto::Os;
+    use tetituts::trust::TrustedPeer;
+
+    for (awaiting_peer_os, saved_swap, expected) in [(true, false, true), (false, false, false)] {
+        let mac_id = Identity::generate().unwrap();
+        let win_id = Identity::generate().unwrap();
+        let mut win = TrustedPeer::new(win_id.certificate().clone(), "win", control()).unwrap();
+        win.options.auto_connect = false;
+        let mut opts = PeerOpts::new("mac").persisted(Persisted {
+            peers: vec![win.to_record()],
+            ..Persisted::default()
+        });
+        opts.os = Some(Os::Macos);
+        let mac = TestPeer::start(opts.identity(clone_identity(&mac_id)));
+        let mut saved = TrustedPeer::new(mac_id.certificate().clone(), "mac", control())
+            .unwrap()
+            .to_record();
+        saved.awaiting_peer_os = awaiting_peer_os;
+        saved.swap_ctrl_cmd = saved_swap;
+        saved.addresses = vec![mac.socket_addr().to_string()];
+        // Serialize through the profile format, including the old format
+        // where the new flag is absent.
+        let json = serde_json::to_string(&saved).unwrap();
+        assert_eq!(json.contains("awaiting_peer_os"), awaiting_peer_os);
+        let mut opts = PeerOpts::new("win").persisted(Persisted {
+            peers: vec![serde_json::from_str(&json).unwrap()],
+            ..Persisted::default()
+        });
+        opts.os = Some(Os::Windows);
+        let win = TestPeer::start(opts.identity(win_id));
+        wait_session(&mac, &win);
+        let saved = win.store.peers().remove(0);
+        assert!(!saved.awaiting_peer_os);
+        assert_eq!(saved.swap_ctrl_cmd, expected);
+    }
 }

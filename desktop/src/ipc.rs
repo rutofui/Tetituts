@@ -31,6 +31,12 @@ pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
     EngineError::new(codes::INVALID_ARGUMENT, message)
 }
 
+/// Session generations are decimal strings in WebView IPC so values above
+/// JavaScript's integer precision limit survive a round trip.
+pub(crate) fn session_id(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok().filter(|n| n.to_string() == value)
+}
+
 /// `Reply` yang tidak cocok dengan perintahnya (bug engine/kontrak): `belum_tersedia`.
 pub(crate) fn unexpected() -> EngineError {
     EngineError::new(codes::NOT_AVAILABLE, "Unexpected response from the engine.")

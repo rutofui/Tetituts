@@ -18,7 +18,7 @@ Usage: platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <name>] 
   --trials N        Trials per mode (default: 10)
   --modes <list>    Ordered subset of: read,promise,inject,inject-finder,cancel,inject-cancel,abort-mid
                     (default: all)
-  --out <folder>    Report directory (default: $HOME/tetituts-drag-h4-<timestamp>)
+  --out <folder>    New or empty report directory (default: $HOME/tetituts-drag-h4-<timestamp>)
   --skip-build      Use the existing example binary without rebuilding
 Exit codes: 0 all steps meet the thresholds, 1 a step did not meet them, 2 invalid arguments or prerequisites.
 USAGE
@@ -34,9 +34,16 @@ while [[ $# -gt 0 ]]; do
     --replace) replace=1; shift ;;
     --skip-build) skip_build=1; shift ;;
     --identity) [[ $# -ge 2 ]] || die "--identity requires a value"; identity=$2; shift 2 ;;
-    --trials) [[ $# -ge 2 && $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 100 ]] || die "--trials 1..100"; trials=$2; shift 2 ;;
+    --trials)
+      [[ $# -ge 2 && $2 =~ ^[0-9]{1,3}$ ]] || die "--trials 1..100"
+      trials=$((10#$2))
+      (( trials >= 1 && trials <= 100 )) || die "--trials 1..100"
+      shift 2 ;;
     --modes) [[ $# -ge 2 ]] || die "--modes requires a value"; modes=$2; shift 2 ;;
-    --out) [[ $# -ge 2 ]] || die "--out requires a value"; out=$2; shift 2 ;;
+    --out)
+      [[ $# -ge 2 && -n "$2" ]] || die "--out requires a value"
+      case "$2" in /*) out=$2 ;; *) out="$PWD/$2" ;; esac
+      shift 2 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -45,8 +52,12 @@ done
 repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "Run this script inside the Tetituts repository"
 cd "$repo"
 [[ -x desktop/packaging/install-dev.sh || -f desktop/packaging/install-dev.sh ]] || die "desktop/packaging/install-dev.sh was not found"
+[[ -n "$modes" && "$modes" != *, && "$modes" != *$'\n'* ]] || die "Specify at least one mode and no empty entries"
 IFS=, read -r -a mode_list <<<"$modes"
+seen=,
 for m in "${mode_list[@]}"; do
+  [[ "$seen" != *",$m,"* ]] || die "Repeated mode: $m"
+  seen+="$m,"
   case "$m" in read|promise|inject|inject-finder|cancel|inject-cancel|abort-mid) ;; *) die "Unknown mode: $m" ;; esac
 done
 
@@ -55,6 +66,11 @@ app="$dev_home/Tetituts.app"
 stamp=$(date +%Y%m%d-%H%M%S)
 [[ -n "$out" ]] || out="$HOME/tetituts-drag-h4-$stamp"
 mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+# Reusing an earlier run can overwrite reports or make an old Finder copy
+# count as a new delivery. Reserve the working paths before installation.
+contents=$(LC_ALL=C ls -A "$out") || die "Could not read the report directory"
+[[ -z "$contents" ]] || die "Use a new or empty --out folder to keep previous results intact"
 
 # Pertanyaan manual: jawaban dinormalkan (y/ya/yes, huruf besar/kecil apa pun -> y; lainnya -> N) lalu
 # dicatat ke manual.txt sebagai "<kunci> = y|N". EOF (Ctrl-D) = N, skrip tetap lanjut sampai RINGKASAN.
@@ -64,7 +80,8 @@ ask() {
   case "$a" in [yY] | [yY][aA] | [yY][eE][sS]) a=y ;; *) a=N ;; esac
   echo "$1 = $a" >>"$out/manual.txt"
 }
-exe=platform/macos/target/debug/examples/drag_probe
+target=${CARGO_TARGET_DIR:-platform/macos/target}
+exe="$target/debug/examples/drag_probe"
 
 echo "== H-4 native drag: writing reports to $out"
 
@@ -76,7 +93,7 @@ fi
 # --- build
 if [[ $skip_build -eq 0 ]]; then
   echo "== Building the drag_probe example"
-  cargo build --manifest-path platform/macos/Cargo.toml --example drag_probe
+  cargo build --locked --target-dir "$target" --manifest-path platform/macos/Cargo.toml --example drag_probe
 fi
 [[ -x "$exe" ]] || die "The probe binary was not found at $exe"
 
@@ -91,6 +108,7 @@ if [[ -e "$app" ]]; then
   echo "   Restore the previous bundle with:"
   echo "   sh desktop/packaging/install-dev.sh \"$backup\" --replace"
 fi
+mkdir "$out/read-files" "$out/dest-root"
 echo "== Installing the probe as $app (identity: $identity)"
 install_args=("$exe" --identity "$identity")
 [[ $replace -eq 1 ]] && install_args+=(--replace)
@@ -100,15 +118,13 @@ echo "== H-1b: enable $app under System Settings > Privacy & Security > Accessib
 echo "   (and Input Monitoring if macOS asks). Injection modes report SKIP or FAIL if permission is missing."
 read -r -p "Press Enter after granting permission, or Ctrl-C to stop: " _
 
-# Folder tujuan Finder untuk mode promise / inject-finder: dest-root/{sub-a,sub-b}
-dest="$out/dest-root"
-mkdir -p "$dest/sub-a" "$dest/sub-b"
+# Prepare a separate destination for each Finder copy.
+read_dest="$out/dest-root"
 # Mode read: satu subfolder unik per percobaan (read-01, read-02, ...) agar Finder tidak
 # menampilkan dialog "ganti berkas" saat a/b/c.txt diseret berulang.
-for ((i = 1; i <= trials; i++)); do mkdir -p "$dest/$(printf 'read-%02d' "$i")"; done
+for ((i = 1; i <= trials; i++)); do mkdir "$read_dest/$(printf 'read-%02d' "$i")"; done
 # Berkas contoh untuk mode read (nama tetap agar --expect bisa memeriksa).
 src_dir="$out/read-files"
-mkdir -p "$src_dir"
 for n in a.txt b.txt c.txt; do echo "Contents of $n" >"$src_dir/$n"; done
 
 cleanup() {
@@ -124,7 +140,7 @@ trap cleanup INT TERM
 run_probe() { # <nama-laporan> <mode> [argumen probe...]
   local name=$1 mode=$2; shift 2
   local report="$out/$name.json"
-  rm -f "$report"
+  [[ ! -e "$report" && ! -L "$report" ]] || die "A report already exists at $report"
   # open mengembalikan kode 0 walau probe gagal; hasil dibaca dari laporan.
   open -n -W --env TETITUTS_REQUIRE_TCC=1 "$app" --args "$mode" --trials "$trials" --report "$report" --workdir "$out/work-$name" "$@" || true
   [[ -f "$report" ]] || echo "!! The report was not found at $report. Check whether the probe completed." >&2
@@ -132,8 +148,15 @@ run_probe() { # <nama-laporan> <mode> [argumen probe...]
 
 for m in "${mode_list[@]}"; do
   echo
+  # Both promise modes produce probe-01.txt, probe-02.txt and so on.
+  # Separate roots avoid a replace dialog during the injected gesture.
+  if [[ "$m" == promise || "$m" == inject-finder ]]; then
+    dest="$out/dest-$m"
+    mkdir "$dest" "$dest/sub-a" "$dest/sub-b"
+  fi
   case "$m" in
     read)
+      dest="$read_dest"
       echo "=== STEP 1 (read): Read the file list from the drag pasteboard ==="
       echo "Finder opens $src_dir. The probe window title shows the trial number."
       echo "  Select a.txt, b.txt, and c.txt. Hold Option and left-click to copy them, drag to the trial's subfolder in $dest, release the mouse button, then release Option."
@@ -188,73 +211,7 @@ done
 echo
 echo "=== SUMMARY ($out) ==="
 rc=0
-/usr/bin/python3 - "$out" "$trials" "${mode_list[@]}" <<'PY' || rc=$?
-import json, os, sys
-out, expected, modes = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
-man = os.path.join(out, "manual.txt")
-# Jawaban "batal sebelum lepas" per mode (cancel <-> cancel, inject-cancel <-> inject-cancel).
-manual = {}
-if os.path.exists(man):
-    for line in open(man):
-        k, sep, v = line.partition(": batal sebelum lepas = ")
-        if sep:
-            manual[k.strip()] = v.strip()
-# Ambang (konvensi skrip ini; rencana WS-75): read/promise/inject* >= 90% dari percobaan,
-# cancel/inject-cancel = semua percobaan, abort-mid = informasi (lihat detail).
-need = lambda m, n: n if m in ("cancel", "inject-cancel") else (0 if m == "abort-mid" else -(-n * 9 // 10))
-ok_all = True
-for m in modes:
-    p = os.path.join(out, m + ".json")
-    if not os.path.exists(p):
-        print(f"{m:14s} NO REPORT"); ok_all = False; continue
-    try:
-        r = json.load(open(p))
-    except Exception as e:
-        print(f"{m:14s} Invalid report: {e}"); ok_all = False; continue
-    acts = [a for a in r["actions"] if a["name"] != "preflight"]
-    # release-final fail (tombol tersangkut) menggagalkan ringkasan di SEMUA mode, termasuk abort-mid.
-    release_failed = any(a["name"] == "release-final" and a["status"] == "fail" for a in acts)
-    if release_failed:
-        ok_all = False
-    pre = [a for a in r["actions"] if a["name"] == "preflight"]
-    if pre:
-        print(f"{m:14s} PREFLIGHT {pre[0]['status']}: {pre[0]['detail']}"); ok_all = False; continue
-    trials = [a for a in acts if a["name"] != "release-final"]
-    if sorted(a["name"] for a in trials) != sorted(f"{m}-{i:02}" for i in range(1, expected + 1)):
-        print(f"{m:14s} Incomplete or duplicate trial numbers (expected {expected})")
-        ok_all = False
-        continue
-    c = {s: sum(1 for a in trials if a["status"] == s) for s in ("pass", "fail", "skip")}
-    n = len(trials)
-    ok = not release_failed and c["pass"] >= need(m, n) and c["skip"] == 0
-    if m != "abort-mid":
-        ok_all &= ok
-    print(f"{m:14s} pass={c['pass']}/{n} fail={c['fail']} skip={c['skip']} threshold>={need(m, n)} -> {'PASS' if ok else 'FAIL'}")
-    for a in acts:
-        if a["status"] != "pass":
-            print(f"   {a['name']}: {a['status']} {a['detail']}")
-    # A consistent early-release failure can reflect AppKit callback timing (section 7.8).
-    # The manual answer must belong to the same mode. Recognize reports from either UI language.
-    if m in ("cancel", "inject-cancel") and trials and all(
-        a["status"] == "fail" and (
-            "The left button was already released" in a["detail"]
-            or "tombol kiri sudah dilepas" in a["detail"]
-        )
-        for a in trials
-    ):
-        ans = manual.get(m, "missing")
-        if ans == "y":
-            print(f"   {m}: All trials reported that the left button was already released, and the manual answer for {m} is y"
-                  ". This may be inconclusive (see section 7.8).")
-        else:
-            print(f"   {m}: All trials reported that the left button was already released. The manual answer for {m} is {ans}. The result is still a failure.")
-if os.path.exists(man):
-    print("--- Manual answers ---")
-    answers = open(man).read().rstrip()
-    answers = answers.replace("batal sebelum lepas", "canceled before release")
-    print(answers.replace("drag Finder normal", "Finder drag remained normal"))
-sys.exit(0 if ok_all else 1)
-PY
+/usr/bin/python3 -B platform/macos/examples/drag_probe_report.py "$out" "$trials" "${mode_list[@]}" || rc=$?
 echo
 echo "Manual answers: $out/manual.txt (if available). Use the command above to restore the previous bundle if needed."
 exit $rc

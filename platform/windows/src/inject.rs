@@ -216,7 +216,7 @@ impl InputSink for Sink {
                 self.post_checked(&[event])?;
                 self.held.insert(control);
                 if let Control::Key(usage) = control {
-                    if !keymap::is_modifier(usage) {
+                    if keymap::repeats(usage) {
                         if let Some(d) = self.driver() {
                             d.press(usage);
                         }
@@ -424,6 +424,17 @@ mod tests {
 
     fn sink() -> Sink {
         Sink::unarmed()
+    }
+
+    #[test]
+    fn extended_layout_pause_uses_the_virtual_key_not_a_num_lock_scan() {
+        for release in [false, true] {
+            let key = control_event(Control::Key(0x48), release).unwrap();
+            let k = unsafe { key.Anonymous.ki };
+            assert_eq!((k.wVk, k.wScan), (0x13, 0));
+            assert_eq!(k.dwFlags, if release { KEYEVENTF_KEYUP } else { 0 });
+            assert_eq!(k.dwExtraInfo, TAG);
+        }
     }
 
     #[test]

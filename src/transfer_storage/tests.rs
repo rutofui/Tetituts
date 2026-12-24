@@ -184,6 +184,93 @@ fn dropping_a_partial_receive_releases_the_file_before_cleanup() {
 }
 
 #[test]
+fn destination_setup_counts_explicit_entries_and_keeps_digest_order_across_empty_files() {
+    let (_tmp, path) = destination();
+    let entries = [
+        ("outer/middle/first", EntryKind::File, 3),
+        ("outer/middle/empty", EntryKind::File, 0),
+        ("outer", EntryKind::Directory, 0),
+        ("second", EntryKind::File, 4),
+        ("trailing", EntryKind::File, 0),
+    ];
+    let hashes = vec![hash(b"abc"), hash(b""), hash(b"last"), hash(b"")];
+    let mut counts = Vec::new();
+    let mut receiver = Receiver::begin_with_progress(
+        &path,
+        manifest(&entries),
+        hashes.clone(),
+        7,
+        |_, _| Ok(()),
+        |n| {
+            counts.push(n);
+            Ok(())
+        },
+    )
+    .unwrap();
+    counts.dedup();
+    assert_eq!(counts, vec![0, 1, 2, 3, 4, 5]);
+    for (i, bytes) in [(0, b"abc".as_slice()), (3, b"last".as_slice())] {
+        let position = receiver.position().unwrap();
+        assert_eq!(position.file_index, i);
+        receiver.write_chunk(position, bytes).unwrap();
+    }
+    assert!(receiver.is_complete());
+    receiver.publish("out").unwrap();
+    assert_eq!(
+        fs::read(path.join("out/outer/middle/first")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(fs::read(path.join("out/second")).unwrap(), b"last");
+    for file in ["out/outer/middle/empty", "out/trailing"] {
+        assert_eq!(fs::metadata(path.join(file)).unwrap().len(), 0);
+    }
+    let mut corrupt = hashes;
+    corrupt[3] = hash(b"bad");
+    let err = Receiver::begin(&path, manifest(&entries), corrupt, 7)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_no_staging(&path);
+}
+
+#[test]
+fn destination_setup_cancellation_stops_at_the_current_item_and_cleans_staging() {
+    let (_tmp, path) = destination();
+    let entries = [
+        ("one", EntryKind::Directory, 0),
+        ("one/empty", EntryKind::File, 0),
+        ("nested/two", EntryKind::File, 1),
+        ("more", EntryKind::File, 0),
+    ];
+    for stop in 0..=entries.len() as u32 {
+        let mut last = None;
+        let mut recorded = false;
+        let result = Receiver::begin_with_progress(
+            &path,
+            manifest(&entries),
+            vec![hash(b""), hash(b"a"), hash(b"")],
+            1,
+            |_, _| {
+                recorded = true;
+                Ok(())
+            },
+            |prepared| {
+                assert!(prepared <= stop);
+                last = Some(prepared);
+                if prepared == stop {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::Interrupted);
+        assert_eq!(last, Some(stop));
+        assert_eq!(recorded, stop > 0);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn rejects_invalid_quota_digest_and_cleans_cancelled_receives() {
     let (_temporary, path) = destination();
     let offer = manifest(&[("nested/content", EntryKind::File, 4)]);
@@ -323,6 +410,47 @@ fn feed(receiver: &mut Receiver, contents: &[&[u8]]) {
     assert!(receiver.is_complete());
 }
 
+#[test]
+fn publishing_full_volume_preserves_completed_entries_and_pending_bytes() {
+    for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+        let (_tmp, dir) = destination();
+        let offer = manifest(&[("a", EntryKind::File, 3), ("b", EntryKind::File, 3)]);
+        let mut receiver =
+            Receiver::begin(&dir, offer, vec![hash(b"one"), hash(b"two")], 6).unwrap();
+        feed(&mut receiver, &[b"one", b"two"]);
+        let stage = dir.join(&names(&dir)[0]);
+        let mut rename = Stage::entry_mover();
+        let mut progress = Vec::new();
+        let err = receiver
+            .publish_entries_with(
+                &[],
+                ok,
+                |s, from, to| {
+                    if from == "b" {
+                        Err(io::Error::from(kind))
+                    } else {
+                        rename(s, from, to)
+                    }
+                },
+                |n| progress.push(n),
+            )
+            .unwrap_err();
+        assert_eq!(progress, [1]);
+        assert_eq!(err.kind(), kind);
+        assert_eq!(
+            receiver.outcomes(),
+            vec![(0, PublishOutcome::Published { renamed: None })]
+        );
+        assert_eq!(receiver.pending(), [1]);
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"one");
+        assert_eq!(fs::read(stage.join("b")).unwrap(), b"two");
+        assert!(!dir.join("b").exists());
+        receiver.cancel().unwrap();
+        assert_no_staging(&dir);
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"one");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unsupported_exclusive_rename_preserves_staged_payload_and_destination() {
@@ -338,7 +466,12 @@ fn unsupported_exclusive_rename_preserves_staged_payload_and_destination() {
     for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
         for actions in [vec![], vec![(0, PublishAction::Rename("sentinel".into()))]] {
             let err = receiver
-                .publish_entries_with(&actions, ok, |_, _, _| Err(unix::rename_error(errno)))
+                .publish_entries_with(
+                    &actions,
+                    ok,
+                    |_, _, _| Err(unix::rename_error(errno)),
+                    |_| panic!("no decision"),
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Unsupported);
             assert_eq!(fs::read(stage.join("payload")).unwrap(), b"new");
@@ -374,7 +507,11 @@ fn publishes_empty_nested_and_unicode_entries_one_by_one() {
     );
     feed(&mut receiver, &[b"abc"]);
     assert_eq!(receiver.pending(), vec![0, 1, 3]);
-    let results = receiver.publish_entries(&[], ok).unwrap();
+    let mut progress = Vec::new();
+    let results = receiver
+        .publish_with_progress(&[], ok, |n| progress.push(n))
+        .unwrap();
+    assert_eq!(progress, [1, 2, 3]);
     let published = PublishOutcome::Published { renamed: None };
     assert_eq!(
         results,
@@ -718,7 +855,14 @@ fn publishes_ten_thousand_top_level_entries_at_once() {
         .collect();
     let offer = validate(entries).unwrap();
     let mut receiver = Receiver::begin(&path, offer, vec![hash(b""); MAX_ENTRIES], 0).unwrap();
-    let results = receiver.publish_entries(&[], ok).unwrap();
+    let mut processed = 0;
+    let results = receiver
+        .publish_with_progress(&[], ok, |count| {
+            processed += 1;
+            assert_eq!(count, processed);
+        })
+        .unwrap();
+    assert_eq!(processed as usize, MAX_ENTRIES);
     assert_eq!(results.len(), MAX_ENTRIES);
     assert!(results
         .iter()

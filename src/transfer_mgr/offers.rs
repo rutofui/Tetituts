@@ -194,6 +194,8 @@ impl TransferMgr {
             flags: JobFlags::new(throttle),
             deadline: Some(now + ANSWER_TIMEOUT),
             conflict_deadline: None,
+            setup: None,
+            data_accepted: false,
             claimed: [false; 2],
             retries: 0,
             retry_high_water: 0,
@@ -245,6 +247,7 @@ impl TransferMgr {
                 }
                 let msg = match &reply.record {
                     TerminalRecord::Done(msg) => msg.clone(),
+                    TerminalRecord::Rejected(why) => answer(offer, false, None, Some(*why)),
                     TerminalRecord::Cancelled(why) => Message::TransferCancel { offer, why: *why },
                 };
                 out.push(Effect::Send { peer, msg });

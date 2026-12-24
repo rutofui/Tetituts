@@ -247,10 +247,18 @@ impl Sharing {
                 }
             });
             let ctrl = Self::controller_of(cx, p, session.reported_controller);
+            let caps = cx.negotiated_caps(p);
+            let changed = session.clip_session.caps ^ caps;
+            session.clip_session.caps = caps;
             if session.clip_session.peer_is_controller != ctrl {
                 session.clip_session.peer_is_controller = ctrl;
                 let clip_session = session.clip_session.clone();
                 reqs.extend(self.refresh_clip_session(cx, p, clip_session));
+            } else if changed.intersects(Caps::CLIP_TEXT | Caps::CLIP_FILES) {
+                if changed.contains(Caps::CLIP_FILES) && !caps.contains(Caps::CLIP_FILES) {
+                    self.cancel_for(cx, Some(p));
+                }
+                reqs.extend(self.clip.update_caps_k2(cx, p, caps));
             }
             let mine = cx.perms(p).map(|(m, _)| m).unwrap_or_default();
             self.xfer.session(cx, p, gen, mine, ctrl);
@@ -725,6 +733,13 @@ impl Sharing {
                 .cloned()
                 .map(|mut t| {
                     t.done = 0;
+                    t.preparation = None;
+                    // Beginning and ending setup are structural. Batch the
+                    // intermediate counts at the usual snapshot cadence.
+                    if let Some(setup) = &mut t.destination_progress {
+                        setup.prepared = 0;
+                    }
+                    t.saving = None;
                     t
                 })
                 .collect()
@@ -779,6 +794,7 @@ impl SharingHooks for Sharing {
                     v.state,
                     TransferState::Done { .. }
                         | TransferState::Failed { .. }
+                        | TransferState::Declined
                         | TransferState::Cancelled
                 )
             })
@@ -952,7 +968,8 @@ impl SharingHooks for Sharing {
                     }
                 }
             }
-            Message::TransferAnswer { .. }
+            Message::TransferPreparing { .. }
+            | Message::TransferAnswer { .. }
             | Message::TransferVerified { .. }
             | Message::TransferDone { .. } => self.xfer.on_message(cx, peer, msg, false),
             Message::TransferCancel { offer, .. } => {

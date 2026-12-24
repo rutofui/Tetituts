@@ -67,6 +67,17 @@ pub(crate) fn to_portal(barriers: &[Barrier]) -> io::Result<Vec<PortalBarrier>> 
     Ok(out)
 }
 
+/// Router IDs are local to a revision. Only a single, identical segment
+/// in the other set can safely replace an old ID.
+#[cfg(target_os = "linux")]
+pub(crate) fn matching_id(edge: &Barrier, other: &[Barrier]) -> Option<u32> {
+    let mut found = other
+        .iter()
+        .filter(|b| (b.x1, b.y1, b.x2, b.y2) == (edge.x1, edge.y1, edge.x2, edge.y2));
+    let id = found.next()?.id;
+    found.next().is_none().then_some(id)
+}
+
 /// Galat himpunan penghalang yang ditolak compositor (semua-atau-tidak; pesan memuat id).
 pub(crate) fn failed_barriers_error(failed: &[u32]) -> io::Error {
     io::Error::new(
@@ -262,6 +273,8 @@ pub(crate) struct Active {
     pub(crate) id: u32,
     pub(crate) barrier: u32,
     pub(crate) since: Instant,
+    /// Revision and crossing point while waiting for the matching EIS sequence.
+    pending: Option<(u32, i32, i32)>,
 }
 
 /// Efek yang harus dijalankan pemanggil di luar kunci: `Release` portal.
@@ -280,6 +293,7 @@ pub(crate) struct Core {
     ctl: CaptureSettings,
     out: Emitter,
     active: Option<Active>,
+    early_sequence: Option<u32>,
     installed: Option<Installed>,
     held: BTreeSet<Control>,
     motion_rem: (f64, f64),
@@ -309,6 +323,7 @@ impl Core {
             ctl: CaptureSettings::default(),
             out: Emitter::new(tx),
             active: None,
+            early_sequence: None,
             installed: None,
             held: BTreeSet::new(),
             motion_rem: (0.0, 0.0),
@@ -378,12 +393,72 @@ impl Core {
         self.installed = None;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn barriers(&self) -> &[Barrier] {
+        self.installed.as_ref().map_or(&[], |set| &set.barriers)
+    }
+
+    /// On Mutter 46–48 the physical grant stays armed. Keep the current
+    /// activation only if its original segment is still uniquely reachable.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_activation(
+        &mut self,
+        now: Instant,
+        rev: u32,
+        next: &[Barrier],
+    ) -> Option<ReleaseOp> {
+        let mut a = self.active?;
+        let mapped = self
+            .barriers()
+            .iter()
+            .find(|b| b.id == a.barrier)
+            .and_then(|b| matching_id(b, next));
+        if let Some(id) = mapped {
+            a.barrier = id;
+            if let Some((pending_rev, ..)) = a.pending.as_mut() {
+                *pending_rev = rev;
+            }
+            self.active = Some(a);
+            return None;
+        }
+        self.compositor_released(now);
+        Some(release_op(a, None))
+    }
+
     /// Himpunan terkini (untuk dipasang ulang saat `ZonesChanged`).
     pub(crate) fn installed(&self) -> Option<(u32, Vec<Barrier>)> {
         self.installed.as_ref().map(|i| (i.rev, i.barriers.clone()))
     }
 
     // ---- sinyal portal
+
+    /// The portal and EIS use independent sockets. Either one can arrive
+    /// first, and a keyboard and a pointer can each announce the same start.
+    pub(crate) fn emulating(&mut self, now: Instant, sequence: u32) {
+        if self.active.is_some_and(|a| a.id == sequence) {
+            self.confirm_activation(now);
+        } else {
+            self.early_sequence = Some(sequence);
+        }
+    }
+
+    fn confirm_activation(&mut self, now: Instant) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        if let Some((rev, x, y)) = a.pending.take() {
+            self.out.push(
+                Captured::Activated {
+                    rev,
+                    activation: u64::from(a.id),
+                    barrier: a.barrier,
+                    x,
+                    y,
+                },
+                now,
+            );
+        }
+    }
 
     /// `Activated`. `Some(op)` = aktivasi ditolak, pemanggil harus melepasnya di portal.
     pub(crate) fn activated(
@@ -425,17 +500,12 @@ impl Core {
             id: id.unwrap_or(0),
             barrier: seg.id,
             since: now,
+            pending: Some((rev, x, y)),
         });
-        self.out.push(
-            Captured::Activated {
-                rev,
-                activation: u64::from(id.unwrap_or(0)),
-                barrier: seg.id,
-                x,
-                y,
-            },
-            now,
-        );
+        let early = self.early_sequence.take();
+        if activation.is_none() || activation == early {
+            self.confirm_activation(now);
+        }
         None
     }
 
@@ -492,7 +562,7 @@ impl Core {
     // ---- event libei (hanya saat aktif)
 
     fn live(&self) -> bool {
-        self.active.is_some() && !self.stopped
+        self.active.is_some_and(|a| a.pending.is_none()) && !self.stopped
     }
 
     pub(crate) fn motion(&mut self, now: Instant, dx: f32, dy: f32) {
@@ -668,6 +738,16 @@ impl Core {
                 .push(Captured::ForceLocal(ForceReason::Overflow), now);
             return op;
         }
+        if let Some(a) = self.active {
+            // An activation without EIS would swallow even the emergency
+            // chord. Release without taking a remote lease and expose retry.
+            if a.pending.is_some()
+                && now.saturating_duration_since(a.since) >= Duration::from_secs(1)
+            {
+                self.fatal(now);
+                return Some(release_op(a, None));
+            }
+        }
         if let (Some(a), Some(max)) = (self.active, self.ctl.watchdog()) {
             if now.saturating_duration_since(a.since) >= max {
                 self.end_active();
@@ -717,6 +797,7 @@ mod tests {
         let (mut c, rx) = core(cap);
         let now = Instant::now();
         c.commit_barriers(3, &[bar(7, 1919, 0, 1079)]);
+        c.emulating(now, 42);
         assert_eq!(
             c.activated(now, Some(42), Some((1919.4, 500.6)), Some(7)),
             None
@@ -791,6 +872,53 @@ mod tests {
         assert!(to_portal(&[bar(u32::MAX, 0, 0, 1)]).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_edges_map_pending_activations_and_release_only_the_removed_edge() {
+        let (mut c, rx) = core(8);
+        let now = Instant::now();
+        let left = bar(1, 0, 0, 899);
+        let right = bar(2, 1440, 0, 899);
+        let single = [Barrier { id: 1, ..right }];
+        c.commit_barriers(1, &[left, right]);
+        assert_eq!(
+            c.activated(now, Some(11), Some((1440.0, 55.0)), Some(2)),
+            None
+        );
+        assert_eq!(c.retain_activation(now, 2, &single), None);
+        c.commit_barriers(2, &single);
+        c.emulating(now, 11);
+        assert_eq!(
+            drain(&rx),
+            [Captured::Activated {
+                rev: 2,
+                activation: 11,
+                barrier: 1,
+                x: 1440,
+                y: 55
+            }]
+        );
+        assert_eq!(c.retain_activation(now, 3, &[left, right]), None);
+        c.commit_barriers(3, &[left, right]);
+        assert_eq!(c.active().unwrap().barrier, 2);
+        assert!(drain(&rx).is_empty());
+        assert_eq!(
+            c.retain_activation(now, 4, &[left]),
+            Some(ReleaseOp {
+                activation: Some(11),
+                at: None
+            })
+        );
+        c.commit_barriers(4, &[left]);
+        assert_eq!(
+            drain(&rx),
+            [Captured::ForceLocal(ForceReason::CompositorReleased)]
+        );
+        assert!(c.active().is_none());
+        c.deactivated(now, Some(11));
+        assert!(drain(&rx).is_empty());
+    }
+
     #[test]
     fn activated_reports_rev_barrier_and_rounded_position() {
         let (mut c, rx, _) = active_core(8);
@@ -814,6 +942,7 @@ mod tests {
     fn activated_without_position_uses_barrier_midpoint() {
         let (mut c, rx) = core(4);
         c.commit_barriers(1, &[bar(9, 100, 0, 199)]);
+        c.emulating(Instant::now(), 1);
         c.activated(Instant::now(), Some(1), None, Some(9));
         assert_eq!(
             drain(&rx),
@@ -825,6 +954,47 @@ mod tests {
                 y: 99
             }]
         );
+    }
+
+    #[test]
+    fn waits_for_matching_eis_start_and_ignores_duplicate_or_late_devices() {
+        let (mut c, rx) = core(12);
+        let now = Instant::now();
+        c.commit_barriers(15, &[bar(7, 1440, 0, 899)]);
+        c.activated(now, Some(35), Some((1454.0, 400.0)), Some(7));
+        c.emulating(now, 34);
+        c.motion(now, 20.0, 1.0);
+        assert!(c.check_suppress().is_err());
+        assert!(drain(&rx).is_empty());
+        c.emulating(now, 35);
+        c.emulating(now, 35);
+        c.check_suppress().unwrap();
+        c.motion(now, 5.0, 0.0);
+        assert_eq!(kinds(&drain(&rx)), ["activated", "motion"]);
+        c.plan_release(None, None).unwrap();
+        c.activated(now, Some(36), None, Some(7));
+        c.deactivated(now, Some(36));
+        c.emulating(now, 36);
+        assert!(!c.live());
+        assert!(!drain(&rx)
+            .iter()
+            .any(|e| matches!(e, Captured::Activated { .. })));
+    }
+
+    #[test]
+    fn portal_hit_without_an_eis_stream_cannot_trap_the_pointer_or_request_control() {
+        let (mut c, rx) = core(8);
+        let now = Instant::now();
+        c.commit_barriers(42, &[bar(7, 1440, 0, 899)]);
+        c.emulating(now, 93);
+        c.activated(now, Some(94), None, Some(7));
+        assert!(c.tick(now + Duration::from_millis(999)).is_none());
+        let op = c.tick(now + Duration::from_secs(1)).unwrap();
+        assert_eq!(op.activation, Some(94));
+        assert_eq!(op.at, None);
+        c.emulating(now, 94);
+        assert!(c.active().is_none());
+        assert_eq!(drain(&rx), [Captured::Stopped(StopReason::Fatal)]);
     }
 
     #[test]
@@ -895,6 +1065,7 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         c.commit_barriers(1, &[bar(7, 0, 0, 9)]);
+        c.emulating(Instant::now(), 1);
         c.activated(Instant::now(), Some(1), None, Some(7));
         c.check_suppress().unwrap();
     }
@@ -993,6 +1164,7 @@ mod tests {
         assert!(drain(&rx).is_empty());
         c.plan_release(None, None).unwrap();
         c.activated(now, Some(1), None, Some(7));
+        c.emulating(now, 1);
         drain(&rx);
         c.motion(now, 0.9, 0.0); // sisa lama tidak bocor
         assert!(drain(&rx).is_empty());
@@ -1026,8 +1198,17 @@ mod tests {
                 ..
             }
         ));
+        for (button, code) in [(4, 0x113), (5, 0x114)] {
+            c.button(now, code, true);
+            c.button(now, code, false);
+            let events = drain(&rx);
+            assert!(matches!(events.as_slice(),[
+                Captured::Input{input:Input::Down(Control::Button(d)),..},
+                Captured::Input{input:Input::Up(Control::Button(u)),..},
+            ] if *d == button && *u == button));
+        }
         // tak terpetakan: dilewati dan dihitung
-        c.button(now, 0x113, true); // BTN_SIDE
+        c.button(now, 0x115, true);
         c.key(now, 0x2FF, true);
         assert_eq!(c.unmapped(), 2);
         assert!(drain(&rx).is_empty());

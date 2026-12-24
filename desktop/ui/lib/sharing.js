@@ -1,4 +1,5 @@
-import { deviceLabel } from "./device-label.js";
+import { connectionIssue, connectionState, deviceLabel } from "./device-label.js";
+import { isTerminal } from "./transfers.js";
 
 // PeerView reports the last Hello, not a delivery receipt. Keep direction,
 // reachability and advertised support separate, including older snapshots.
@@ -21,6 +22,9 @@ export function clipboardAccess(peer, localCaps) {
 // The switch controls pausing. Who may receive text is a separate, live condition.
 export function clipboardScope(state) {
   if (!state?.clipboard) return { kind: "unknown", summary: "Checking clipboard status…" };
+  if (state.session_blocked) return {
+    kind: "suspended", summary: "Sharing is paused until the system confirms this desktop is active and unlocked. New copies stay local.",
+  };
   if (state.clipboard.paused) return {
     kind: "paused", summary: "Sharing paused. Copies made while paused stay local when you resume.",
   };
@@ -30,7 +34,12 @@ export function clipboardScope(state) {
     return { kind: "unsupported", summary: `Text sharing is unavailable on this computer.${help}` };
   }
   const peers = (state.peers ?? []).map(p => ({ id: p.id, ...clipboardAccess(p, caps) })).filter(p => p.connected);
-  if (!peers.length) return { kind: "offline", summary: "No paired device is connected." };
+  if (!peers.length) {
+    if (state.peers?.some(p => connectionState(p) === "connecting")) {
+      return { kind: "connecting", summary: "Connecting… New copies stay local until a device is ready." };
+    }
+    return { kind: "offline", summary: "No paired device is connected." };
+  }
   const supported = peers.filter(p => p.text);
   if (!supported.length) return { kind: "unsupported", summary: "No connected device supports clipboard text." };
   // Describe each pair of grants separately. An outbound grant for B and
@@ -74,6 +83,35 @@ export function routeName(state, peer, other) {
   return peer?.name && deviceLabel(state, peer.device, peer.name, [peer, other]);
 }
 
+// The connection can terminate at a controller. Only name a direct
+// sender or final recipient when this transfer identifies it.
+export function transferDirection(state, t) {
+  const source = t.origin?.device !== t.peer ? t.origin : null;
+  const peer = sharingName(state, t.peer, source);
+  const other = t.counterparty;
+  const done = t.state?.type === "done";
+  const stopped = !done && isTerminal(t);
+  if (!other) {
+    // Older snapshots only carry the connection and, sometimes, the origin.
+    if (t.direction !== "receive") return `${done ? "Sent" : stopped ? "Transfer" : "Sending"} via ${peer}`;
+    const verb = done ? "Received" : stopped ? "Transfer" : "Receiving";
+    if (t.origin?.device === t.peer) return `${verb} from ${peer}`;
+    return `${verb} via ${peer}` + (source?.name ? `, from ${routeName(state, source)}` : "");
+  }
+  const name = other === t.peer ? peer : sharingName(state, other, source);
+  if (t.relay && t.direction === "send") {
+    const verb = done ? "Forwarded" : stopped ? "Transfer" : "Forwarding";
+    return `${verb} from ${peer} to ${name}`;
+  }
+  const via = other === t.peer ? "" : ` via ${peer}`;
+  if (t.direction === "receive") {
+    const verb = done ? "Received" : stopped ? "Transfer" : "Receiving";
+    return `${verb} from ${name}${via}`;
+  }
+  const verb = done ? "Sent" : stopped ? "Transfer" : "Sending";
+  return `${verb} to ${name}${via}`;
+}
+
 // Only the controller can relay a file offer. Prefer an online direct route
 // even when a relay route is also advertised for that device.
 export function fileRecipients(state) {
@@ -84,15 +122,17 @@ export function fileRecipients(state) {
   const relayIds = new Set(roster.map((r) => r.id));
   const direct = (state.peers ?? []).filter((p) => p.online || !relayIds.has(p.id)).map((p) => {
     const name = nameOf(p.id);
-    const fix = p.online && !p.my_perms?.files_send;
+    // A disconnected peer may still carry the last session's folder and
+    // permissions. Wait for a fresh hello before offering either for review.
+    const issue = connectionIssue(p);
+    if (issue) return { id: p.id, name, why: issue, connect: true, connecting: connectionState(p) === "connecting" };
+    const fix = !p.my_perms?.files_send;
     let why = null;
-    if (p.pending_pair) why = "finish pairing first";
-    else if (!p.online) why = "device disconnected";
-    else if (fix) why = `Please allow this computer to send files to ${name}.`;
+    if (fix) why = `Please allow this computer to send files to ${name}.`;
     else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
       why = "this device is not accepting files";
     }
-    return { id: p.id, name, label: p.receive_label, why, fix: fix && !p.pending_pair, connect: !p.online || !!p.pending_pair };
+    return { id: p.id, name, label: p.receive_label, ...(p.session && { session: p.session }), why, fix };
   });
   if (state.me?.controller) return direct;
 

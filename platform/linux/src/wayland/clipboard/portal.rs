@@ -8,19 +8,20 @@ use super::{
     READ_TIMEOUT,
 };
 use ashpd::desktop::{
-    clipboard::{Clipboard, SelectionOwnerChanged, SetSelectionOptions},
+    clipboard::{Clipboard, SetSelectionOptions},
     remote_desktop::RemoteDesktop,
     Session,
 };
 use async_io::Timer;
 use futures_lite::{future, StreamExt};
 use futures_util::stream::FuturesUnordered;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use zbus::zvariant::{serialized::Context, to_bytes, OwnedObjectPath, LE};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_WRITES: usize = 8;
@@ -29,6 +30,17 @@ struct Access {
     clipboard: Clipboard,
     session: Arc<Session<RemoteDesktop>>,
     path: OwnedObjectPath,
+}
+
+/// Normal portal signals carry an array of strings (as). Some GNOME
+/// backends return it inside a one-field structure ((as)). Decode the
+/// entire list or none of it, including sensitivity and origin markers.
+fn selection_mimes(mimes: OwnedValue) -> Option<Vec<String>> {
+    let value = match Value::from(mimes) {
+        Value::Structure(s) if s.fields().len() == 1 => s.into_fields().pop()?,
+        v => v,
+    };
+    Vec::<String>::try_from(value).ok()
 }
 
 #[derive(Default)]
@@ -137,8 +149,7 @@ impl Client {
             .await
             .ok()?;
         let signals = clipboard.receive_all_signals().await.ok()?;
-        let bytes = to_bytes(Context::new_dbus(LE, 0), session.as_ref()).ok()?;
-        let (path, _) = bytes.deserialize::<OwnedObjectPath>().ok()?;
+        let path = crate::wayland::portal_wait::session_path(session.as_ref()).ok()?;
         bounded(clipboard.request(session.as_ref(), Default::default()))
             .await
             .ok()?;
@@ -246,16 +257,28 @@ impl Request {
             let body = message.body();
             match message.header().member().map(|v| v.as_str()) {
                 Some("SelectionOwnerChanged") => {
-                    let Ok((path, change)) =
-                        body.deserialize::<(OwnedObjectPath, SelectionOwnerChanged)>()
+                    let Ok((path, mut change)) =
+                        body.deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
                     else {
                         continue;
                     };
-                    if path == self.access.path {
-                        self.client.lock().owner_changed(
-                            change.session_is_owner().unwrap_or(false),
-                            change.mime_types(),
-                        );
+                    if path != self.access.path {
+                        continue;
+                    }
+                    let ours = change
+                        .remove("session_is_owner")
+                        .is_some_and(|v| bool::try_from(v) == Ok(true));
+                    let mimes = change
+                        .remove("mime_types")
+                        .and_then(selection_mimes)
+                        .unwrap_or_default();
+                    let mut state = self.client.lock();
+                    if state
+                        .access
+                        .as_ref()
+                        .is_some_and(|a| Arc::ptr_eq(a, &self.access))
+                    {
+                        state.owner_changed(ours, &mimes);
                     }
                 }
                 Some("SelectionTransfer") => {
@@ -416,6 +439,20 @@ impl ClipboardBackend for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_formats_keep_private_markers_and_reject_partial_lists() {
+        let typed = |v| selection_mimes(OwnedValue::try_from(v).unwrap());
+        let types = vec!["text/plain", super::super::MIME_SENSITIVE];
+        for value in [Value::from(types.clone()), Value::from((types.clone(),))] {
+            let mimes = typed(value).unwrap();
+            assert_eq!(mimes, types);
+            assert!(classify(&mimes).sensitive);
+        }
+        assert!(typed(Value::from(("text/plain",))).is_none());
+        assert!(typed(Value::from((vec!["text/plain"], true))).is_none());
+        assert!(typed(Value::from(vec![1u32])).is_none());
+    }
 
     #[test]
     fn pending_or_denied_access_is_inert() {

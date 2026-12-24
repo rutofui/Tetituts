@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pembantu analisis log latensi / rekaman (dipanggil freeze.sh dan latency.sh). Keluaran: key=value."""
-import json, math, os, re, sys, time
+import hashlib, json, math, os, re, sys, time
+from pathlib import Path
 from collections import Counter, namedtuple
 
 
@@ -111,15 +112,48 @@ def cmd_freeze_b(alat, blat, recp, t0, tc):
     kv("post_cont_a_granted", sum(1 for x in a if x[0] > tc and x[2] == "granted"))
 
 
+class EventCounter:
+    """Count newly appended complete rows without rereading a growing test log."""
+
+    def __init__(self, path, kind):
+        self.path = path
+        self.kind = kind.encode("ascii")
+        self.file_id = None
+        self.offset = self.count = 0
+
+    def read(self):
+        try:
+            with open(self.path, "rb") as log:
+                stat = os.fstat(log.fileno())
+                identity = (stat.st_dev, stat.st_ino)
+                if identity != self.file_id or stat.st_size < self.offset:
+                    self.offset = self.count = 0
+                    self.file_id = identity
+                log.seek(self.offset)
+                for line in log:
+                    if not line.endswith(b"\n"):
+                        break
+                    self.offset += len(line)
+                    row = line.split()
+                    if (len(row) == 4 and row[2] == self.kind
+                            and row[0].isdigit() and row[3].isdigit()):
+                        self.count += 1
+        except FileNotFoundError:
+            self.offset = self.count = 0
+            self.file_id = None
+        return self.count
+
+
 def cmd_wait_stable(log, kind, timeout, stable, expected):
-    """Selesai bila jumlah baris `kind` >= expected dan diam `stable` detik, atau diam lama (3x stable)."""
-    deadline, stable, expected = time.time() + float(timeout), float(stable), int(expected)
-    last, since = -1, time.time()
-    while time.time() < deadline:
-        n = sum(1 for r in lat(log) if r[2] == kind)
+    """Stop after the expected count settles or the stream has been idle for several seconds."""
+    deadline, stable, expected = time.monotonic() + float(timeout), float(stable), int(expected)
+    last, since = -1, time.monotonic()
+    counter = EventCounter(log, kind)
+    while time.monotonic() < deadline:
+        n = counter.read()
         if n != last:
-            last, since = n, time.time()
-        idle = time.time() - since
+            last, since = n, time.monotonic()
+        idle = time.monotonic() - since
         if (n >= expected and idle >= stable) or (n > 0 and idle >= 3 * stable + 2):
             kv("wait_count", n)
             return 0
@@ -180,7 +214,34 @@ def cmd_xfer_window(path, need_bytes):
     return 0
 
 
-def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
+def cmd_verify_copy(source, *roots):
+    """A full staging file can still fail publication. Check the final copy."""
+    source = Path(source)
+    def digest(path):
+        result = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                result.update(block)
+        return result.digest()
+    try:
+        copies = [p for root in roots for p in Path(root).rglob(source.name)
+                  if not any(part.startswith(".tetituts-") for part in p.relative_to(root).parts)]
+        if not copies:
+            return 2  # still staging
+        match = (len(copies) == 1 and not copies[0].is_symlink() and copies[0].is_file()
+                 and copies[0].stat().st_size == source.stat().st_size
+                 and digest(copies[0]) == digest(source))
+    except OSError:
+        match = False
+    kv("published_sha256_match", int(match))
+    return 0 if match else 1
+
+
+def cmd_keyboard(*args):
+    return cmd_latency(*args, keyboard=True)
+
+
+def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None, *, keyboard=False):
     a, b = lat(alat), lat(blat)
     # Frame non-input di tujuan (move_to saat lease mulai) ikut tercatat sebagai dispatched:
     # keluarkan dari korelasi dengan memakai jenis di rekaman B (seq rekaman = seq frame).
@@ -204,6 +265,18 @@ def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
     kv("dispatched", len(d))
     kv("dispatched_other_leases", len(disp) - len(d))
     seqs = [x[3] for x in d]
+    complete = True
+    if keyboard:
+        # The scripted loopback stream contains one initial move, then
+        # alternating presses and releases on one unchanged lease.
+        n = int(n_expected)
+        complete = (len(granted) == 1 and leases == [granted[0][1]]
+                    and len(r) == n + 1 and len(seqs) == n and len(allins) == len(ins) == n
+                    and n % 2 == 0 and r[0].get("kind") == "move_to" and r[0].get("seq") == 1
+                    and all(row.get("seq") == seq == i + 2
+                            and row.get("kind") == ("key_up" if i % 2 else "key_down")
+                            for i, (row, seq) in enumerate(zip(r[1:], seqs))))
+        kv("keyboard_order", "complete" if complete else "mismatch")
     dup = len(seqs) - len(set(seqs))
     gaps = sum(max(0, q - p - 1) for p, q in zip(seqs, seqs[1:]) if q > p)
     back = sum(1 for p, q in zip(seqs, seqs[1:]) if q <= p)
@@ -244,13 +317,14 @@ def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
             kv("latency_during_transfer_max_ms", ms(max(win)))
     # burst: dispersi tiba di sumber (input_in) vs lama seluruh pemutaran
     span_in = ins[k - 1][0] - ins[0][0]
+    kv("input_in_span_ns", span_in)
     kv("input_in_span_ms", ms(span_in))
     kv("dispatched_span_ms", ms(d[k - 1][0] - d[0][0]))
     if k > 1:
         kv("service_us_per_event", round((d[k - 1][0] - d[0][0]) / (k - 1) / 1000, 1))
     kv("first_input_ns", ins[0][0])
     kv("last_dispatched_ns", d[k - 1][0])
-    return 0
+    return 0 if complete else 1
 
 
 # Native/physical measurements use versioned rows from both hosts. The old
@@ -407,6 +481,8 @@ if __name__ == "__main__":
             "freeze-a": cmd_freeze_a,
             "freeze-b": cmd_freeze_b,
             "latency": cmd_latency,
+            "keyboard": cmd_keyboard,
+            "verify-copy": cmd_verify_copy,
             "cross-host": cmd_cross_host,
             "wait-stable": cmd_wait_stable,
             "xfer-watch": cmd_xfer_watch,

@@ -74,8 +74,8 @@ pub struct TsNode {
     pub online: bool,
     /// `OS` ("" bila hilang).
     pub os: String,
-    /// `Some(true)` bila `CurAddr` tidak kosong (jalur langsung); `Some(false)` bila `Relay`
-    /// terisi tanpa `CurAddr`; `None` bila tidak diketahui.
+    /// Jalur aktif menurut CLI. `Some(true)` untuk koneksi langsung,
+    /// `Some(false)` untuk DERP/peer relay, `None` saat idle atau tidak diketahui.
     pub direct: Option<bool>,
 }
 
@@ -204,6 +204,10 @@ struct RawNode {
     online: Option<bool>,
     #[serde(rename = "OS")]
     os: Option<String>,
+    #[serde(rename = "Active")]
+    active: Option<bool>,
+    #[serde(rename = "PeerRelay")]
+    peer_relay: Option<String>,
     #[serde(rename = "Relay")]
     relay: Option<String>,
     #[serde(rename = "CurAddr")]
@@ -272,10 +276,18 @@ impl RawNode {
     }
 
     fn into_node(self) -> TsNode {
-        let direct = match (self.cur_addr.as_deref(), self.relay.as_deref()) {
-            (Some(a), _) if !a.is_empty() => Some(true),
-            (_, Some(r)) if !r.is_empty() => Some(false),
-            _ => None,
+        // An idle peer can still have a home DERP region. Mirror the active
+        // status check in the CLI and tolerate versions without Active.
+        let populated =
+            |field: &Option<String>| field.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let direct = if self.active == Some(false) || self.online == Some(false) {
+            None
+        } else if populated(&self.cur_addr) {
+            Some(true)
+        } else if populated(&self.peer_relay) || populated(&self.relay) {
+            Some(false)
+        } else {
+            None
         };
         let dns = self
             .dns_name
@@ -332,7 +344,7 @@ pub fn parse_status(json: &[u8]) -> io::Result<TailscaleStatus> {
         ),
         Some("Starting") => (
             TailscaleState::Stopped,
-            Some("Tailscale sedang mulai".to_string()),
+            Some("Tailscale is starting.".to_string()),
         ),
         Some("NoState") => (
             TailscaleState::Stopped,
@@ -636,6 +648,14 @@ mod tests {
         assert_eq!(l.state, TailscaleState::Stopped);
         assert!(l.detail.as_deref().unwrap().contains("Sign in"));
         assert_ne!(s.detail, l.detail);
+
+        let starting = parse_status(br#"{"BackendState":"Starting"}"#).unwrap();
+        assert_eq!(starting.state, TailscaleState::Stopped);
+        assert_eq!(
+            starting.view().detail.as_deref(),
+            Some("Tailscale is starting.")
+        );
+        assert!(starting.candidates().is_empty());
     }
 
     #[test]
@@ -663,6 +683,30 @@ mod tests {
             }
         );
         assert!(s.candidates().is_empty());
+    }
+
+    #[test]
+    fn active_path_requires_current_evidence_and_accepts_peer_relays() {
+        let direct = |data: &str| {
+            serde_json::from_str::<RawNode>(data)
+                .unwrap()
+                .into_node()
+                .direct
+        };
+        assert_eq!(direct(r#"{"Active":false,"Relay":"sea"}"#), None);
+        assert_eq!(direct(r#"{"Active":false,"CurAddr":"192.0.2.1:8"}"#), None);
+        assert_eq!(
+            direct(r#"{"Active":true,"CurAddr":"","PeerRelay":"100.66.2.5:8:vni:1"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            direct(r#"{"Active":true,"CurAddr":"192.0.2.1:8","Relay":"sea"}"#),
+            Some(true)
+        );
+        assert_eq!(direct(r#"{"Active":true,"CurAddr":" ","Relay":" "}"#), None);
+        assert_eq!(direct(r#"{"Online":false,"CurAddr":"192.0.2.1:8"}"#), None);
+        // Older CLI versions may omit Active.
+        assert_eq!(direct(r#"{"Relay":"sea"}"#), Some(false));
     }
 
     #[test]

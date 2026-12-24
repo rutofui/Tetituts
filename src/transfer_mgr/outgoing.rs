@@ -2,9 +2,63 @@
 
 use super::{
     label_of, notice, send_allowed, top_level, BTreeMap, CancelReason, CleanupReason, DeviceId,
-    Effect, EntryKindWire, Instant, JobFlags, ManifestOutcome, Message, OfferId, PathBuf, Phase,
-    Purpose, Role, RouteClass, TransferMgr, TransferState, Xfer, ANSWER_TIMEOUT, MAX_QUEUED,
+    Effect, Instant, JobFlags, ManifestOutcome, Message, OfferId, PathBuf, Phase, Purpose, Role,
+    RouteClass, TransferMgr, TransferState, Xfer, ANSWER_TIMEOUT, MAX_QUEUED,
 };
+
+use crate::transfer_manifest::{EntryKind, ValidatedManifest};
+
+/// Only validated, relative names enter the user-facing notice. Never display
+/// the local source path or an arbitrary file system error.
+#[derive(Debug)]
+pub(crate) struct FileLimitError {
+    name: String,
+    route: RouteClass,
+    limit: u64,
+}
+
+impl FileLimitError {
+    pub(crate) fn check(
+        manifest: &ValidatedManifest,
+        route: RouteClass,
+        limit: u64,
+    ) -> Result<(), Self> {
+        if let Some(file) = manifest
+            .entries()
+            .iter()
+            .find(|entry| entry.kind == EntryKind::File && entry.size > limit)
+        {
+            return Err(Self {
+                name: file.path.clone(),
+                route,
+                limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for FileLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = match self.limit {
+            n if n > 0 && n.is_multiple_of(1 << 30) => format!("{} GiB", n >> 30),
+            n if n > 0 && n.is_multiple_of(1 << 20) => format!("{} MiB", n >> 20),
+            1 => "1 byte".to_owned(),
+            n => format!("{n} bytes"),
+        };
+        if self.route == RouteClass::Slow {
+            write!(f, "\"{}\" is too large for this route. Bluetooth and relayed or unconfirmed Tailscale connections allow {limit} per file. For a direct IP route, connect both computers to the same local network and try again.", self.name)
+        } else {
+            write!(
+                f,
+                "\"{}\" exceeds the file size limit of {limit}.",
+                self.name
+            )
+        }
+    }
+}
+
+impl std::error::Error for FileLimitError {}
 
 impl TransferMgr {
     /// `EngineCommand::SendFiles`. `peer` = hop kendali; `destination` = tujuan
@@ -81,6 +135,8 @@ impl TransferMgr {
             flags: JobFlags::new(env.lease_active),
             deadline: None,
             conflict_deadline: None,
+            setup: None,
+            data_accepted: false,
             claimed: [false; 2],
             retries: 0,
             retry_high_water: 0,
@@ -169,8 +225,7 @@ impl TransferMgr {
             return out;
         };
         let total = manifest.total_file_bytes();
-        let entries = manifest.into_wire();
-        if entries.is_empty() {
+        if manifest.entries().is_empty() {
             out.push(notice(
                 "nothing_to_send",
                 "There are no files that can be sent.",
@@ -188,20 +243,12 @@ impl TransferMgr {
             );
             return out;
         }
-        let limit = self.limits.max_file_bytes(env.route);
-        if let Some(big) = entries
-            .iter()
-            .find(|e| e.kind == EntryKindWire::File && e.size > limit)
+        // Check again just before the offer. The route can change while a
+        // large file is being read or the manifest worker is queued.
+        if let Err(error) =
+            FileLimitError::check(&manifest, env.route, self.limits.max_file_bytes(env.route))
         {
-            let msg = if env.route == RouteClass::Slow {
-                format!(
-                    "\"{}\" is too large for this route. Use an IP route instead.",
-                    big.path
-                )
-            } else {
-                format!("\"{}\" exceeds the file size limit.", big.path)
-            };
-            out.push(notice("file_too_large", &msg));
+            out.push(notice("file_too_large", &error.to_string()));
             self.end(
                 now,
                 offer,
@@ -215,6 +262,7 @@ impl TransferMgr {
             );
             return out;
         }
+        let entries = manifest.into_wire();
         let msg = {
             let x = &self.xfers[&offer];
             Message::TransferOffer {

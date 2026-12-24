@@ -2,13 +2,12 @@
 //!
 //! KONSTRUKTOR BEKU: `session::Watch::new() -> io::Result<Watch>`  (impl `SessionWatch`)
 //!
-//! Sumber: sinyal `Lock`/`Unlock` pada objek sesi proses ini (`GetSessionByPID`, cadangan
-//! `XDG_SESSION_ID`) dan `PrepareForSleep(bool)` pada `org.freedesktop.login1.Manager` (true ->
-//! `WillSleep`, false -> `DidWake`); pemetaannya murni di [`map_signal`]. Sesi yang tak ditemukan
-//! tidak menggagalkan `new()` (hanya tidur/bangun yang diamati).
-//! `new()` mengembalikan `Err` cepat tanpa bus sistem/logind (batas waktu panggilan 5 detik) dan non-Linux;
-//! `lib.rs` lalu memakai komponen nol. `watch` memakai dua utas latar (sesi, manager) yang berhenti saat
-//! `send` gagal (diketahui pada sinyal berikutnya) atau koneksi putus.
+//! Session, service ownership and sleep changes share one ordered subscription.
+//! A missing or replaced logind service pauses input and clipboard sharing
+//! until the user's foreground session can be confirmed again.
+
+#[cfg(target_os = "linux")]
+mod monitor;
 
 use std::io;
 use std::sync::mpsc::Sender;
@@ -133,24 +132,14 @@ pub(crate) mod logind {
 pub struct Watch {
     #[cfg(target_os = "linux")]
     conn: zbus::blocking::Connection,
-    #[cfg(target_os = "linux")]
-    session: Option<zbus::zvariant::OwnedObjectPath>,
 }
 
 impl Watch {
     #[cfg(target_os = "linux")]
     pub fn new() -> io::Result<Watch> {
-        let conn = logind::connect()?;
-        let mgr = logind::manager(&conn)?;
-        let by_pid: Result<zbus::zvariant::OwnedObjectPath, _> =
-            mgr.call("GetSessionByPID", &(std::process::id(),));
-        let session = by_pid.ok().or_else(|| {
-            let id = std::env::var("XDG_SESSION_ID")
-                .ok()
-                .filter(|s| !s.is_empty())?;
-            mgr.call("GetSession", &(id,)).ok()
-        });
-        Ok(Watch { conn, session })
+        Ok(Self {
+            conn: logind::connect()?,
+        })
     }
 
     /// Non-Linux: tidak ada logind; pemanggil memakai komponen nol.
@@ -164,95 +153,6 @@ impl Watch {
 }
 
 #[cfg(target_os = "linux")]
-fn pump(proxy: zbus::blocking::Proxy<'static>, events: Sender<SessionEvent>) {
-    let Ok(signals) = proxy.receive_all_signals() else {
-        return;
-    };
-    for msg in signals {
-        let header = msg.header();
-        let Some(member) = header.member() else {
-            continue;
-        };
-        let arg = msg.body().deserialize::<bool>().ok();
-        if let Some(ev) = map_signal(member.as_str(), arg) {
-            if events.send(ev).is_err() {
-                return;
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn monitor_session(watch: &Watch, events: &Sender<SessionEvent>) -> io::Result<()> {
-    use zbus::{
-        blocking::{MessageIterator, Proxy},
-        message::Type,
-        MatchRule,
-    };
-    let path = watch
-        .session
-        .as_ref()
-        .ok_or_else(|| io::Error::other("No logind session"))?;
-    let interface = "org.freedesktop.login1.Session";
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(logind::DEST)
-        .map_err(logind::err)?
-        .path(path.clone())
-        .map_err(logind::err)?
-        .build();
-    // Subscribe before reading the initial state. A single queue orders the
-    // session signals and property updates, even during an unlock transition.
-    let signals =
-        MessageIterator::for_match_rule(rule, &watch.conn, Some(64)).map_err(logind::err)?;
-    let properties = Proxy::new(
-        &watch.conn,
-        logind::DEST,
-        path.clone(),
-        "org.freedesktop.DBus.Properties",
-    )
-    .map_err(logind::err)?;
-    let current = || -> io::Result<SessionEvent> {
-        let v: zbus::zvariant::OwnedValue = properties
-            .call("Get", &(interface, "LockedHint"))
-            .map_err(logind::err)?;
-        Ok(if bool::try_from(v).map_err(logind::err)? {
-            SessionEvent::Locked
-        } else {
-            SessionEvent::Unlocked
-        })
-    };
-    events.send(current()?).map_err(logind::err)?;
-    for msg in signals {
-        let msg = msg.map_err(logind::err)?;
-        let header = msg.header();
-        let name = header.member().map(|n| n.as_str());
-        let iface = header.interface().map(|i| i.as_str());
-        let event = match (iface, name) {
-            (Some("org.freedesktop.login1.Session"), Some("Lock")) => SessionEvent::Locked,
-            (Some("org.freedesktop.login1.Session"), Some("Unlock")) => current()?,
-            (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
-                let (owner, changed, invalid): (
-                    String,
-                    std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-                    Vec<String>,
-                ) = msg.body().deserialize().map_err(logind::err)?;
-                if owner != interface
-                    || (!changed.contains_key("LockedHint")
-                        && !invalid.iter().any(|n| n == "LockedHint"))
-                {
-                    continue;
-                }
-                current()?
-            }
-            _ => continue,
-        };
-        events.send(event).map_err(logind::err)?;
-    }
-    Err(io::Error::other("logind disconnected"))
-}
-
-#[cfg(target_os = "linux")]
 pub struct RetryingWatch;
 
 #[cfg(target_os = "linux")]
@@ -261,7 +161,7 @@ fn start_monitor(mut initial: Option<Watch>, events: Sender<SessionEvent>) {
         .name("logind-session".into())
         .spawn(move || loop {
             if let Some(watch) = initial.take().or_else(|| Watch::new().ok()) {
-                let _ = monitor_session(&watch, &events);
+                let _ = monitor::monitor(&watch.conn, &events);
             }
             if events.send(SessionEvent::Locked).is_err() {
                 break;
@@ -289,15 +189,9 @@ impl SessionWatch for Watch {
         start_monitor(
             Some(Watch {
                 conn: self.conn.clone(),
-                session: self.session.clone(),
             }),
-            events.clone(),
+            events,
         );
-        if let Ok(p) = logind::manager(&self.conn) {
-            let _ = std::thread::Builder::new()
-                .name("logind-sleep".into())
-                .spawn(move || pump(p, events));
-        }
     }
 }
 

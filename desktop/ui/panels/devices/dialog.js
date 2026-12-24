@@ -1,10 +1,11 @@
+import { liveError, liveStatus } from "../../lib/dom.js";
+import { isComposingKey, isSinglePress } from "../../lib/keyboard.js";
 import {
-  PAIR_ACCESS_CHANGED, PAIR_EXPIRED, PAIR_SAVE_FAILED, PERMS, allPerms, editPairingPermission,
-  pairingChoices, pairingComparison, pairingDecision, pairingRequest, pairingSelected,
-  pairingSummary, reviewPairingRequest, togglePairingChoice,
+  PAIR_ACCESS_CHANGED, PERMS, allPerms, editPairingPermission,
+  pairingChoices, pairingComparison, pairingDecision, pairingEventActive, pairingProblem, pairingRequest, pairingSelected,
+  pairingSummary, pairingWindow, retirePairing, reviewPairingRequest, togglePairingChoice, declineUnseen, rejectArgs,
 } from "../../lib/pairing.js";
-import { localOs } from "../../lib/support.js";
-import { WHY } from "./labels.js";
+import { sessionOs } from "../../lib/support.js";
 
 const HOLD_MS = 1000; // Cegah klik untuk kode lama menyetujui kode baru.
 
@@ -17,11 +18,77 @@ export function createPairingDialog(root, ctx, view, {
   let dlg = null;
   let pendingAnswer = null;
   let pendingGoal = null;
+  let reviewTimer = null;
+  // The engine can still be completing an approval when a different peer
+  // opens a comparison. Keep its outcome separate from the new decision.
+  const earlier = el("p", { class: "dev-status", "data-earlier-pairing": "", ...liveStatus });
+  earlier.hidden = true;
+  const displaced = new Map();
+  function showEarlier(text) {
+    if (text != null) earlier.textContent = text;
+    earlier.hidden = !!dlg || !earlier.textContent;
+    if (dlg?.earlier) {
+      dlg.earlier.hidden = !earlier.textContent;
+      dlg.earlier.textContent = earlier.textContent;
+    }
+  }
+  function reportEarlier(name, message) {
+    const text = `Earlier pairing${name ? " with " + name : " request"} · ${message}`;
+    showEarlier(text);
+    if (root.hidden) ctx.notify?.(text, { panel: "devices" });
+  }
+  function finishEarlier(attempt, message) {
+    const decision = displaced.get(attempt);
+    if (!decision) return;
+    displaced.delete(attempt);
+    reportEarlier(decision.goal.name, message);
+  }
+
+  function stopReviewTimer() {
+    clearInterval(reviewTimer);
+    reviewTimer = null;
+  }
+
+  // The engine owns expiry. An older snapshot, the 60-second admission
+  // window, and the time spent waiting for a request are all independent.
+  function updateReviewTimer() {
+    const d = dlg;
+    if (!d?.timer) return stopReviewTimer();
+    const pv = getState()?.pairing;
+    const review = d.initiator ? pv?.outgoing_review : pv?.incoming_review;
+    // If the prompt arrived without its permission event, the modal
+    // must offer its own recovery action inside the keyboard focus trap.
+    if (d.retry && d.waiting && !d.loading) {
+      const retry = review?.attempt === d.attempt && pairingWindow(ctx, pv).canRetry;
+      if (d.retry.hidden === retry) {
+        d.retry.hidden = !retry;
+        d.summary.textContent = retry ? "The access request couldn’t be loaded. Reload it or decline pairing." : pairingSummary(d);
+      }
+    }
+    if ((d.waiting && (!d.retry || d.retry.hidden)) || d.sent ||
+        review?.attempt !== d.attempt || !Number.isFinite(review?.until)) {
+      d.timer.hidden = true;
+      return stopReviewTimer();
+    }
+    const seconds = Math.ceil((review.until - Date.now()) / 1000);
+    const text = seconds > 0
+      ? `Time to decide · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+      : "Waiting for pairing status…";
+    if (d.timer.textContent !== text) d.timer.textContent = text;
+    d.timer.hidden = false;
+    if (seconds <= 0) return stopReviewTimer();
+    if (reviewTimer == null) {
+      reviewTimer = setInterval(updateReviewTimer, 1000);
+      reviewTimer.unref?.();
+    }
+  }
 
   function closeDialog() {
+    stopReviewTimer();
     if (dlg?.holdTimer) { clearTimeout(dlg.holdTimer); dlg.holdTimer = null; }
     const restore = dlg;
     dlg = null;
+    showEarlier();
     dlgSlot.replaceChildren();
     if (restore && !isDead() && !root.hidden) {
       const trigger = usable(restore.trigger);
@@ -33,7 +100,7 @@ export function createPairingDialog(root, ctx, view, {
     if (d.sharedLabel) {
       const selected = d.mode === "shared";
       d.sharedLabel.textContent = selected
-        ? "Shared pointer selected · Experimental" : "Shared pointer · Experimental";
+        ? "Shared pointer selected" : "Shared pointer";
       // While waiting, only keep the shared option in the tab order if it
       // explains the submitted choice. Restore it on a failed confirmation.
       d.alternate.hidden = !!d.sent && !selected;
@@ -65,23 +132,38 @@ export function createPairingDialog(root, ctx, view, {
   function renderActs(d) {
     updateChoices(d);
     const kids = [];
-    const a = btn("pair-accept", acceptLabel(d), () => d === dlg && answer(true), { "aria-describedby": "dev-pair-summary" });
-    const r = btn("pair-reject", "Decline", () => d === dlg && answer(false));
+    const a = btn("pair-accept", acceptLabel(d), () => d === dlg && attached(a) && answer(true), { "aria-describedby": "dev-pair-summary" });
+    const r = btn("pair-reject", "Decline", () => d === dlg && attached(r) && answer(false));
     if (d.waiting) a.disabled = true;
     for (const b of [a, r]) if (d.sent) { b.disabled = true; b.setAttribute("disabled", ""); }
     if (d.hold) a.setAttribute("aria-disabled", "true"); // bukan disabled: fokus tidak boleh jatuh ke body
-    kids.push(a, r);
-    if (d.sent) kids.push(btn("pair-close", "Close", closeDialog, { "aria-describedby": "dev-pair-wait" }),
-      el("p", { id: "dev-pair-wait", role: "status" },
+    kids.push(a);
+    if (d.waiting && !d.loading) {
+      d.retry = pairing.retryButton(true);
+      d.retry.setAttribute("aria-describedby", "dev-pair-summary");
+      kids.push(d.retry);
+    }
+    // Shift+Tab from the dialog always reaches Decline before any other action.
+    kids.push(r);
+    if (d.sent) {
+      const close = btn("pair-close", "Close", () => {
+        if (d === dlg && d.sent && attached(close)) closeDialog();
+      }, { "aria-describedby": "dev-pair-wait" });
+      kids.push(close, el("p", { id: "dev-pair-wait", ...liveStatus },
         `Waiting for ${d.name || "the other device"} to confirm. Closing this dialog keeps pairing in progress. You can change permissions in Devices after pairing.`));
+    }
     d.acts.replaceChildren(...kids);
+    updateReviewTimer();
     if (d.sent) kids[2].focus?.();
   }
   function renderDialog() {
     if (!dlg) return dlgSlot.replaceChildren();
     const d = dlg;
     const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title", "aria-describedby": "dev-pair-code dev-pair-name", tabindex: "-1", "data-attempt": String(d.attempt) });
-    box.append(el("h3", { id: "dev-dlg-title" }, "Compare pairing codes"));
+    const title = el("div", { class: "dev-review-title" });
+    d.timer = el("span", { "data-field": "review-time", class: "dev-hint", role: "timer", "aria-live": "off" });
+    title.append(el("h3", { id: "dev-dlg-title" }, "Compare pairing codes"), d.timer);
+    box.append(title);
     const sas = el("p", { class: "dev-code", id: "dev-pair-code" });
     sas.append(el("span", { class: "sr-only" }, `Pairing code ${Array.from(d.code).join(" ")}`),
       el("span", { "aria-hidden": "true", "data-field": "code" }, d.code));
@@ -90,15 +172,20 @@ export function createPairingDialog(root, ctx, view, {
     box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
       "This device name is unverified. Choose “Codes match” only if both screens show the same code."));
     if (d.changed) {
-      box.append(el("p", { class: "dev-hint", role: "alert", "data-field": "changed_note" },
-        "A new request replaced the previous one. Check the code and device name again."));
+      box.append(el("p", { class: "dev-hint", ...liveError, "data-field": "changed_note" },
+        d.crossed ? "Two requests are open. Check this code and device name on both computers."
+          : "A new request replaced the previous one. Check the code and device name again."));
+    }
+    if (d.accessChanged) {
+      box.append(el("p", { class: "dev-hint", ...liveError, "data-field": "access-note" },
+        "Saved permissions changed. Check the code and review access again before pairing."));
     }
     const who = d.name || "the other computer";
     const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-goals-title" });
     d.sharedLabel = null;
     d.alternate = null;
     for (const [key, label] of pairingChoices) {
-      if (key === "shared" && (ctx.os ?? localOs()) === "linux") continue;
+      if (key === "shared" && sessionOs(getState()?.backends, ctx.os) === "linux") continue;
       // For a new receiver show only requested features. On a repeat pairing
       // leave all shortcuts available so existing access can also be removed.
       if (d.review && !d.existing && key !== "none" && !pairingSelected(d, key)) continue;
@@ -117,7 +204,7 @@ export function createPairingDialog(root, ctx, view, {
       if (d.review?.shared_pointer || d.mode === "shared") d.alternate.setAttribute("open", "");
       d.sharedLabel = el("summary");
       const description = el("p", { class: "dev-hint", id: "dev-shared-description" },
-        "Either computer can move one pointer. This replaces Mouse & keyboard and requires control in both directions.");
+        "Either computer can move one pointer. This replaces Mouse & keyboard. Allow control in both directions, then turn on Shared pointer in Settings on both computers.");
       choice.setAttribute("aria-describedby", "dev-shared-description");
       d.alternate.append(d.sharedLabel, description, choice);
     }
@@ -144,10 +231,10 @@ export function createPairingDialog(root, ctx, view, {
       }
       box.append(el("p", { class: "dev-hint", "data-role": "pair-hint" }, hint), goals);
       if (d.alternate) box.append(d.alternate);
-      if (d.unsupportedShared) box.append(el("p", { role: "alert" },
+      if (d.unsupportedShared) box.append(el("p", { ...liveError },
         "Shared pointer isn’t supported on this computer."));
     }
-    d.summary = el("p", { id: "dev-pair-summary", role: "status" });
+    d.summary = el("p", { id: "dev-pair-summary", ...liveStatus });
     const customize = el("details", { "data-field": "customize" });
     customize.append(el("summary", {}, "Customize permissions"));
     const fs = el("fieldset", {});
@@ -182,8 +269,10 @@ export function createPairingDialog(root, ctx, view, {
     box.append(det, d.summary);
     d.box = box;
     d.acts = el("div", { class: "dev-actions" });
-    d.error = el("p", { role: "alert", class: "dev-error", "data-pair-error": "" });
-    box.append(d.error, d.acts);
+    d.error = el("p", { ...liveError, class: "dev-error", "data-pair-error": "" });
+    d.earlier = el("p", { class: "dev-hint", "data-earlier-pairing": "", ...liveStatus });
+    showEarlier();
+    box.append(d.error, d.acts, d.earlier);
     renderActs(d);
     const backdrop = d.backdrop = el("div", { class: "dev-backdrop" });
     backdrop.addEventListener("pointerdown", (e) => { e.preventDefault?.(); d.box?.focus?.(); });
@@ -192,31 +281,55 @@ export function createPairingDialog(root, ctx, view, {
     // Fokus awal pada dialog mencegah Enter menyetujui kode sebelum diperiksa.
     box.focus?.();
   }
-  const rejectArgs = (attempt) => ({ attempt, accept: false, perms: allPerms({}), make_controller: false });
   async function answer(accept) {
     const d = dlg;
     if (!d || d.sent || (accept && (d.hold || d.waiting))) return;
     const args = accept
       ? { attempt: d.attempt, accept: true, perms: allPerms(d.perms), make_controller: d.initiator ? !!d.make : false }
       : rejectArgs(d.attempt);
+    if (accept && d.saved) args.before = allPerms(d.saved);
     if (accept && d.initiator && d.coordinated) args.request = pairingRequest(d);
     // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
+    const sendFailed = accept ? pairing.submitted(d.attempt, d.initiator) : null;
     pendingAnswer = args;
     pendingGoal = accept ? {
-      outgoing: d.initiator && (d.mode === "control" || d.make),
+      name: d.name || "the other computer", comparedPeer: d.fingerprint, outgoing: d.initiator && (d.mode === "control" || d.make),
       shared: d.mode === "shared", request: args.request,
     } : null;
     if (accept) { d.error.textContent = ""; d.sent = args; renderActs(d); } else closeDialog();
+    // A lost reply must not strand an invisible code. Offer an explicit
+    // reload or close, without resending a decision or reopening the dialog.
+    const timer = !accept && ctx.pairRequests?.workspace && setTimeout(() => {
+      if (isDead() || pendingAnswer !== args) return;
+      pendingAnswer = null;
+      if (pairing.recoverDecline(d.attempt)) sayError("Couldn’t confirm the decline. Check whether pairing is still open.");
+    }, 5000);
+    timer?.unref?.();
     try {
       await ctx.ipc.invoke("pairing_confirm", args);
       if (!isDead() && pendingAnswer === args) say(accept ? "Waiting for the other device to confirm…" : "Pairing declined.");
     } catch (e) {
-      // A final result or a replacement prompt retires this exact submission.
-      if (isDead() || pendingAnswer !== args) return;
+      const superseded = isDead() || pendingAnswer !== args;
+      sendFailed?.(superseded);
+      if (superseded) {
+        if (!isDead() && accept) finishEarlier(d.attempt, "Could not confirm the decision. Check Devices before trying again.");
+        return;
+      }
       pendingAnswer = null;
       pendingGoal = null;
+      if (accept && e?.code === "settings_conflict") {
+        // The engine retired this exact attempt. Never restore its choices
+        // if the result event was lost or arrives after the command reply.
+        retirePairing(ctx, d.attempt);
+        if (dlg === d) closeDialog();
+        sayError("Saved permissions changed. Pair again to review the current access.");
+        return;
+      }
       const message = commandError(e);
-      if (!accept) return sayError(message);
+      if (!accept) {
+        if (pairing.recoverDecline(d.attempt)) return sayError("Couldn’t confirm the decline. Check whether pairing is still open.");
+        return sayError(message);
+      }
       // Close can precede a failed IPC reply. Restore the original dialog,
       // including deselected suggestions, without submitting a second time.
       if (!dlg) {
@@ -229,6 +342,8 @@ export function createPairingDialog(root, ctx, view, {
       say(message);
       d.error.textContent = message;
       d.box.focus?.();
+    } finally {
+      clearTimeout(timer);
     }
   }
   function focusables(n, out = []) {
@@ -246,10 +361,10 @@ export function createPairingDialog(root, ctx, view, {
   function onKey(e) {
     const d = dlg;
     if (isDead() || !d || root.hidden || !within(doc.activeElement, d.box)) return;
-    if (e.key === "Escape") {
+    if (isSinglePress(e, "Escape")) {
       e.preventDefault?.();
       if (d.sent) closeDialog(); else answer(false);
-    } else if (e.key === "Tab") {
+    } else if (e.key === "Tab" && !e.defaultPrevented && !isComposingKey(e)) {
       const list = focusables(d.box);
       const first = list[0] ?? d.box, last = list[list.length - 1] ?? d.box;
       const a = doc.activeElement;
@@ -260,74 +375,146 @@ export function createPairingDialog(root, ctx, view, {
     }
   }
 
-  // A prompt can beat the first snapshot or the last permission change.
-  // Resolve the fingerprint before offering a grant, including on re-pair.
+  function holdApproval(d) {
+    clearTimeout(d.holdTimer);
+    d.hold = true;
+    d.holdTimer = setTimeout(() => {
+      d.holdTimer = null;
+      if (isDead() || dlg !== d || !d.hold) return;
+      d.hold = false;
+      d.acts?.querySelector('[data-action="pair-accept"]')?.removeAttribute("aria-disabled");
+    }, HOLD_MS);
+    d.holdTimer?.unref?.();
+  }
+
+  // A prompt can arrive before a save is acknowledged or before the next
+  // snapshot. Keep deliberate choices through heartbeats, but never inherit
+  // a superseded grant, even if the code and fingerprint are still the same.
   function resolvePairing() {
+    const d = dlg;
+    if (!d) return;
+    updateReviewTimer();
+    if (d.sent) return;
     const state = getState();
-    if (!dlg?.loading || !Array.isArray(state?.peers) || permissionsPending(dlg.fingerprint)) return;
-    Object.assign(dlg, pairingDecision(dlg.loading, state));
-    if (dlg.waiting && dlg.earlyReview) {
-      reviewPairingRequest(dlg, dlg.earlyReview.request, (ctx.os ?? localOs()) !== "linux");
+    const waiting = !Array.isArray(state?.peers) || permissionsPending(d.fingerprint);
+    if (d.loading) {
+      if (waiting) return;
+      Object.assign(d, pairingDecision(d.prompt, state));
+    } else {
+      const peer = state?.peers?.find(p => p.id === d.fingerprint);
+      if (!waiting && !!peer === d.existing &&
+          (!peer || PERMS.every(([key]) => !!peer.my_perms?.[key] === d.saved[key]))) return;
+      // Replace the decision object too, so detached controls cannot respond.
+      clearTimeout(d.holdTimer);
+      dlg = {
+        trigger: d.trigger, focus: d.focus, prompt: d.prompt, proposal: d.proposal,
+        crossed: d.crossed, changed: d.changed, accessChanged: true,
+        ...pairingDecision(d.prompt, state, waiting),
+      };
     }
-    delete dlg.earlyReview;
+    if (!dlg.loading && dlg.waiting && dlg.proposal) {
+      reviewPairingRequest(dlg, dlg.proposal.request, sessionOs(state?.backends, ctx.os) !== "linux");
+    }
+    if (dlg.accessChanged && !dlg.loading) holdApproval(dlg);
     renderDialog();
   }
-  function onPairing(ev) {
-    if (isDead() || !ev) return;
+  function onPairing(ev, dial) {
+    if (isDead() || !pairingEventActive(ctx, ev)) return;
     if (ev.type === "pairing_prompt") {
-      if (pendingAnswer?.attempt === ev.attempt) return;
+      if (pendingAnswer?.attempt === ev.attempt || dlg?.attempt === ev.attempt) return;
+      // Opposite directions can both be live. Discard the previous code,
+      // never its unanswered request. A later refresh reads it from the engine.
+      const old = dlg;
+      if (!old && !pendingAnswer && !displaced.size) showEarlier("");
+      const crossed = ctx.pairRequests?.workspace && old && !old.sent && old.initiator !== ev.initiator;
+      if (pendingAnswer?.accept && ctx.pairRequests?.workspace) {
+        displaced.set(pendingAnswer.attempt, { goal: pendingGoal, perms: pendingAnswer.perms });
+        say("");
+        showEarlier(`Earlier pairing with ${pendingGoal.name} · Waiting for confirmation…`);
+      } else if (!old && pendingAnswer && !pendingAnswer.accept && ctx.pairRequests?.workspace) {
+        // The other direction can prompt before this decline is delivered.
+        // Leave recovery available, but never send the decline a second time.
+        pairing.recoverDecline(pendingAnswer.attempt);
+      } else if (!crossed) {
+        retirePairing(ctx, old?.attempt ?? pendingAnswer?.attempt);
+      }
       pendingAnswer = null;
       pendingGoal = null;
-      // Tolak permintaan lama sebelum menampilkan kode pengganti.
-      const old = dlg;
-      if (old && old.attempt === ev.attempt && old.initiator === !!ev.initiator &&
-        old.fingerprint === ev.fingerprint && old.code === ev.code && old.name === ev.name) return;
       if (old?.holdTimer) { clearTimeout(old.holdTimer); old.holdTimer = null; }
-      if (old && !old.sent && old.attempt !== ev.attempt) {
+      if (old && !old.sent && !crossed) {
         try { Promise.resolve(ctx.ipc.invoke("pairing_confirm", rejectArgs(old.attempt))).catch(() => {}); } catch { /* best-effort */ }
       }
       const active = doc.activeElement;
       const trigger = root.contains(active) || active?.matches?.("button,input,select,a[href],summary") ? active : null;
       dlg = {
-        trigger: old ? old.trigger : trigger,
+        prompt: ev, trigger: old ? old.trigger : trigger,
         focus: old ? old.focus : focusKey(),
         ...pairingDecision(ev, getState(), permissionsPending(ev.fingerprint)),
       };
-      if (old && old.attempt !== ev.attempt) {
-        dlg.changed = dlg.hold = true;
-        const d = dlg;
-        d.holdTimer = setTimeout(() => {
-          d.holdTimer = null;
-          if (isDead() || dlg !== d || !d.hold) return;
-          d.hold = false;
-          d.acts?.querySelector('[data-action="pair-accept"]')?.removeAttribute("aria-disabled");
-        }, HOLD_MS);
-        d.holdTimer?.unref?.();
+      if (old) {
+        dlg.crossed = crossed;
+        dlg.changed = true;
+        holdApproval(dlg);
       }
+      ctx.showPairing?.();
       renderDialog();
     } else if (ev.type === "pairing_review") {
       // Only the first Confirm on this exact waiting link can suggest access.
       // A suggestion never triggers pairing_confirm or changes a saved grant.
-      if (!dlg?.waiting || dlg.sent || dlg.attempt !== ev.attempt) return;
-      if (dlg.loading) {
-        dlg.earlyReview ??= ev;
-        return;
-      }
-      reviewPairingRequest(dlg, ev.request, (ctx.os ?? localOs()) !== "linux");
+      if (!dlg?.waiting || dlg.sent || dlg.proposal || dlg.attempt !== ev.attempt) return;
+      dlg.proposal = ev;
+      if (dlg.loading) return;
+      reviewPairingRequest(dlg, ev.request, sessionOs(getState()?.backends, ctx.os) !== "linux");
       renderDialog();
     } else if (ev.type === "pairing_result") {
-      if (!dlg && !pendingAnswer && pairing.ignores(ev.attempt)) return;
+      const previous = displaced.get(ev.attempt);
+      // The command reply may be the only way to identify this dial.
+      // Allow its matching result to be delivered again once the ID is known.
+      if (!previous && dlg?.attempt !== ev.attempt && pendingAnswer?.attempt !== ev.attempt &&
+          pairing.ignores(ev.attempt)) return;
+      const endpoint = dial?.endpoint;
+      retirePairing(ctx, ev.attempt);
+      if (previous) {
+        const result = ev.recovered && ev.ok ? { ...ev, peer: previous.goal.comparedPeer } : ev;
+        onResult(result, { attempt: ev.attempt, accept: true, perms: previous.perms }, previous.goal, true);
+        finishEarlier(ev.attempt, ev.ok ? "Pairing succeeded." : pairingProblem(ev.why).message);
+        return;
+      }
+      if (dial?.earlier && !ev.ok) {
+        reportEarlier(dial.name, pairingProblem(ev.why).message);
+        return;
+      }
       if ((dlg && dlg.attempt !== ev.attempt) || (pendingAnswer && pendingAnswer.attempt !== ev.attempt)) return;
-      onResult(ev, pendingAnswer, pendingGoal);
+      // Recovery snapshots deliberately contain no identity. Only the
+      // matching, locally approved comparison may supply the follow-up ID.
+      const result = ev.recovered && ev.ok && pendingAnswer?.accept && pendingAnswer.attempt === ev.attempt
+        ? { ...ev, peer: pendingGoal?.comparedPeer } : ev;
+      onResult(result, pendingAnswer, pendingGoal);
       pendingAnswer = null;
       pendingGoal = null;
       if (dlg?.attempt === ev.attempt) closeDialog();
-      if (ev.ok) say("Pairing succeeded");
-      else if (ev.why === "access_changed") say(PAIR_ACCESS_CHANGED);
-      else if (ev.why === "gagal_simpan") sayError(PAIR_SAVE_FAILED, { panel: "devices" });
-      else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
+      if (ev.ok) say("Pairing succeeded", endpoint);
+      else if (ev.why === "access_changed") say(PAIR_ACCESS_CHANGED, endpoint);
+      else {
+        const address = endpoint?.type === "ip" ? endpoint.value : null;
+        sayError(pairingProblem(ev.why, address).message, { panel: "devices" }, endpoint);
+      }
     }
   }
 
-  return { dlgSlot, onKey, resolvePairing, onPairing, closeDialog };
+  function dismissComparison(attempt) {
+    if (pendingAnswer?.attempt === attempt && !pendingAnswer.accept) pendingAnswer = null;
+    if (dlg?.attempt === attempt && !dlg.sent) closeDialog();
+  }
+
+  function stopDialog() {
+    if (ctx.pairRequests?.workspace) {
+      if (dlg && !dlg.sent) declineUnseen(ctx, dlg.attempt);
+      else if (pendingAnswer && !pendingAnswer.accept) pairing.recoverDecline(pendingAnswer.attempt);
+    }
+    displaced.clear();
+    closeDialog();
+  }
+
+  return { dlgSlot, earlier, reportEarlier, onKey, resolvePairing, onPairing, dismissComparison, stopDialog };
 }

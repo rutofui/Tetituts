@@ -67,6 +67,13 @@ pub(crate) struct PipeDriver {
     shared: Arc<Shared>,
 }
 
+/// Leave most of the backlog in BleLink, where control can still
+/// overtake file data. The OS drains these packets in strict FIFO order.
+/// This limit is independent of incoming credits and callback queues.
+pub(crate) fn radio_pipe(mtu: usize) -> (PipeEnd, PipeDriver) {
+    pipe(mtu, 8)
+}
+
 /// Buat sepasang ujung. `depth` = jumlah pesan maksimum antrean KELUAR (minimal 1); antrean
 /// masuk dibatasi byte sesuai `max_inbound_wire_bytes(mtu)`.
 pub(crate) fn pipe(mtu: usize, depth: usize) -> (PipeEnd, PipeDriver) {
@@ -100,7 +107,7 @@ pub(crate) fn pipe_with_limit(
 }
 
 fn reset() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionReset, "ble: pipa ditutup")
+    io::Error::new(io::ErrorKind::ConnectionReset, "ble: connection closed")
 }
 
 impl MessagePipe for PipeEnd {
@@ -117,7 +124,11 @@ impl MessagePipe for PipeEnd {
             if msg.len() > s.mtu {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("ble: pesan {} byte melebihi mtu {}", msg.len(), s.mtu),
+                    format!(
+                        "ble: the {}-byte packet exceeds the {}-byte limit",
+                        msg.len(),
+                        s.mtu
+                    ),
                 ));
             }
             if s.outgoing.len() >= s.depth {
@@ -284,6 +295,52 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::time::Duration;
+
+    #[test]
+    fn a_full_file_transfer_cannot_queue_a_long_burst_ahead_of_control() {
+        use tetituts::ble_link::{BleLink, LinkOpts, LinkRole};
+
+        for mtu in [20, 244] {
+            let (sender, radio) = radio_pipe(mtu);
+            let (receiver, peer) = radio_pipe(mtu);
+            let a = BleLink::new(
+                Box::new(sender),
+                LinkRole::ControlClient,
+                LinkOpts::default(),
+            )
+            .unwrap();
+            let b = BleLink::new(
+                Box::new(receiver),
+                LinkRole::ControlServer,
+                LinkOpts::default(),
+            )
+            .unwrap();
+            let mut tx = a.control().unwrap();
+            let mut rx = b.control().unwrap();
+            let mut file = a.open_data().unwrap();
+            for _ in 0..8 {
+                assert_eq!(file.try_write(&[0; 4096]).unwrap(), 4096);
+            }
+            assert_eq!(tx.try_write(b"input").unwrap(), 5);
+            let mut buf = [0; 5];
+            // Even with an unread file channel, only a short burst can
+            // already be in the OS queue when the input becomes ready.
+            for writes in 1..=9 {
+                assert!(peer.deliver(radio.take_outgoing().unwrap()));
+                let _ = tx.try_read(&mut [0; 1]);
+                match rx.try_read(&mut buf) {
+                    Ok(n) => {
+                        assert_eq!(&buf[..n], b"input");
+                        break;
+                    }
+                    Err(e) => {
+                        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                        assert!(writes < 9, "control stuck behind file packets, mtu {mtu}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn drain_sends_existing_and_new_messages_in_order_before_exit() {

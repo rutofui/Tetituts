@@ -195,8 +195,10 @@ test("Escape selama drag memulihkan rute pra-drag dan fokus drag.monitor", async
   proto.focus = function () { this.ownerDocument.activeElement = this; };
   try {
     const m = await boot();
-    const routes = [{ from: ["self", "a1"], to: [B, "b1"], side: "right", start: 0, end: 100 }];
-    m.panel.update({ layout: { ...reply(), routes } });
+    const layout = reply();
+    Object.assign(layout.doc.devices[1], { x: 340, y: 0 });
+    layout.routes = [{ from: ["self", "a2"], to: [B, "b1"], side: "right", start: 0, end: 100 }];
+    m.panel.update({ layout });
     assert.equal(m.root.querySelectorAll("[data-route]").length, 1);
     m.down(1, "self", "a2");
     m.map.dispatch("pointermove", m.ev(1, 30, 0));

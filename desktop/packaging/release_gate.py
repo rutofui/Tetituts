@@ -210,6 +210,35 @@ def verify_delivery(delivery, platforms):
             "Windows native receipt disagrees with candidate dispatch")
 
 
+def parse_qa(raw):
+    def unique(pairs):
+        data = dict(pairs)
+        require(len(data) == len(pairs), "Duplicate field in QA receipt")
+        return data
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def verify_native_drag(record):
+    # Q-10(b) requires one physical cross-OS direction. A matrix gate covers
+    # every direction for that OS, so check implementation status only here.
+    require(isinstance(record, dict), "Missing GF-DRAG record")
+    evidence = record.get("evidence")
+    require(record.get("result") == "pass" and isinstance(evidence, str) and evidence.strip(),
+            "Missing passing GF-DRAG evidence")
+    direction = record.get("direction")
+    route = record.get("route")
+    match = isinstance(direction, str) and re.fullmatch(r"X-DRAG-(macos|windows|linux)-(macos|windows|linux)", direction)
+    require(match and match[1] != match[2] and route in ("lan", "tailscale", "ble"),
+            "GF-DRAG requires a cross-OS direction and route")
+    matrix = read_json(Path(__file__).resolve().parents[1] / "support-matrix.json")
+    for endpoint in match.groups():
+        rows = [row for row in matrix if row["os"] == endpoint and row["role"] == "both"
+                and row["feature"] == "drag_native" and row["route"] == route]
+        require(len(rows) == 1 and rows[0].get("code_status") in
+                ("verified-locally", "app-compiled", "adapter-compiled", "not-compiled"),
+                f"GF-DRAG implementation missing or ambiguous: {endpoint}/{route}")
+
+
 def verify_qa(qa, sha, version, run_id, hashes, platforms):
     require(qa["sha"] == sha and qa["version"] == version and qa["candidate_run"] == run_id
             and qa["files"] == hashes and set(qa["targets"]) == set(TARGETS), "QA receipt identity mismatch")
@@ -223,6 +252,7 @@ def verify_qa(qa, sha, version, run_id, hashes, platforms):
         for name, result in results.items():
             require(result["result"] == "pass" and isinstance(result["evidence"], str)
                     and result["evidence"].strip(), f"Missing passing QA evidence: {target}/{name}")
+    verify_native_drag(qa.get("native_drag"))
 
 
 if __name__ == "__main__":
@@ -253,7 +283,7 @@ if __name__ == "__main__":
             hashes["latest.json"] = digest(directory / "latest.json")
             qa_bytes = base64.b64decode(os.environ["QA_RECEIPT_B64"], validate=True)
             require(hashlib.sha256(qa_bytes).hexdigest() == os.environ["QA_DIGEST"], "QA digest mismatch")
-            verify_qa(json.loads(qa_bytes), sha, version, run_id, hashes, manifest["platforms"])
+            verify_qa(parse_qa(qa_bytes), sha, version, run_id, hashes, manifest["platforms"])
             write_json(Path("promotion.json"), {"tag": "v" + version, "sha": sha, "files": hashes,
                        "qa_digest": os.environ["QA_DIGEST"], "reviewer": reviewer,
                        "asset_ids": {asset["name"]: asset["id"] for asset in release["assets"]},

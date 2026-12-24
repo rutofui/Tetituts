@@ -239,6 +239,10 @@ impl ClipPart {
         for (p, rec) in self.peers.iter_mut() {
             if let Some((m, t)) = cx.perms(*p) {
                 if (m, t) != (rec.mine, rec.theirs) {
+                    if !(m.clip_read && t.clip_write && m.files_send && t.files_receive) {
+                        // An old file request must not become valid again after a regrant.
+                        self.announced.remove(p);
+                    }
                     rec.mine = m;
                     rec.theirs = t;
                     changed.push((*p, m, t));
@@ -480,7 +484,7 @@ impl ClipPart {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_PERMITTED,
                 message: format!(
-                    "Clipboard {kind}: {}. Check permissions in Workspace → Devices.",
+                    "Clipboard {kind}: {}. Check permissions in Workspace → Devices, then copy again.",
                     issue.reason
                 ),
             });
@@ -653,6 +657,18 @@ impl ClipPart {
         self.drive(cx, |c, env| c.peer_up(peer, info, env))
     }
 
+    pub(super) fn update_caps_k2(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        caps: Caps,
+    ) -> Vec<ClipReqK2> {
+        if !caps.contains(Caps::CLIP_FILES) {
+            self.forget_files(peer);
+        }
+        self.drive(cx, |sync, env| sync.update_peer_caps(peer, caps, env))
+    }
+
     pub fn session_down_k2(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReqK2> {
         self.peers.remove(&peer);
         self.forget_files(peer);
@@ -792,6 +808,9 @@ impl ClipPart {
         self.paused = on;
         if on {
             self.announced.clear();
+            self.status = ClipboardStatus::Idle;
+            self.origin = None;
+            self.recipient = None;
         }
         let reqs = self.drive(cx, |s, env| s.set_paused(on, env));
         if resumed {
@@ -843,7 +862,9 @@ impl ClipPart {
         }
         reqs.extend(self.run(cx, expired));
         reqs.extend(self.retry_reads(cx, now));
-        let outs = self.sync().tick(env);
+        let outs = self
+            .sync()
+            .tick_with_progress(env, |peer, version| cx.last_clip_part(peer, version));
         reqs.extend(self.run(cx, outs));
         if self
             .last_poll
@@ -865,6 +886,11 @@ impl ClipPart {
         now: Instant,
         observation: ClipboardObservation,
     ) -> io::Result<Vec<ClipReqK2>> {
+        // Paused content stays local. On resume set_paused records a
+        // fresh token so it can only be sent by an explicit user action.
+        if self.paused {
+            return Ok(Vec::new());
+        }
         let mut meta = cx.clipboard().peek()?;
         let held = self.initial_token == Some(meta.token);
         if self.seen_token == Some(meta.token)

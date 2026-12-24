@@ -1,6 +1,8 @@
+import { element, liveStatus } from "../lib/dom.js";
 // Panel "onboarding": status izin OS, panduan macOS terarah, dan tombol minta izin. Semua lewat ctx.ipc.
+import { waitForRead } from "../lib/ipc.js";
 import { availableBackends, localOs } from "../lib/support.js";
-import { macInputNeeds, macInputRoles } from "../lib/control.js";
+import { macInputNeeds, macInputRoles, WAYLAND_REMOTE_UNAVAILABLE } from "../lib/control.js";
 
 const PERMS = [
   ["post_events", "Mouse and keyboard control", "Lets other devices use their mouse and keyboard on this computer."],
@@ -22,6 +24,30 @@ const LABEL = {
 const BTN = { denied: "Allow", not_determined: "Request permission" };
 const POLL_MS = 2500;
 
+// The permission probe reports whether a portal exists. Only a live session
+// can tell us if the user granted access or needs to request it again.
+function linuxAccess(state) {
+  const session = state?.backends?.session;
+  if (state?.session_blocked && ["x11", "wayland"].includes(session)) {
+    return { post_events: "paused", listen_events: "paused" };
+  }
+  if (session !== "wayland" || !state.backends.wayland) return null;
+  return { post_events: state.remote_input, listen_events: state.capture };
+}
+
+function accessStatus(status) {
+  switch (status) {
+    case "ready":
+    case "running": return { text: "Granted for this session", state: "granted" };
+    case "starting": return { text: "Waiting for the desktop", state: "pending" };
+    case "unsupported": return { text: "Unavailable on this desktop", state: "not_applicable" };
+    case "paused": return { text: "Paused", state: "paused" };
+    case "permission_denied": return { text: "Permission needed", state: "denied", retry: true };
+    case "failed": return { text: "Session stopped", state: "failed", retry: true };
+    default: return null;
+  }
+}
+
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const os = ctx.os ?? localOs();
@@ -36,10 +62,12 @@ export function mount(root, ctx) {
   let recheck_base = null; // isi os_permissions di state saat Periksa ulang
   let pollTimer = null;
   let statusBusy = false;
+  let access;
+  const requesting = new Set();
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
   const el = (tag, attrs = {}, text) => {
-    const e = doc.createElement(tag);
+    const e = element(doc, tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v === true ? "" : v);
     }
@@ -49,7 +77,7 @@ export function mount(root, ctx) {
 
   const heading = el("h2", {}, "System permissions");
   const summary = el("p", { "data-role": "summary", "aria-live": "polite" });
-  const message = el("p", { role: "status", "aria-live": "polite", "data-role": "message" });
+  const message = el("p", { ...liveStatus, "data-role": "message" });
   const guide = el("section", { class: "onb-macos-guide panel-group", "data-macos-guide": true, hidden: true });
   const network = el("section", { class: "onb-network panel-group", "aria-labelledby": "onb-network-title", hidden: true });
   const networkTitle = el("h3", { id: "onb-network-title", class: "group-title", "data-icon": "network" });
@@ -65,9 +93,11 @@ export function mount(root, ctx) {
     el("p", {}, "If the Local Network settings show a + button, use it to select Tetituts from the Applications folder."),
   );
   let openedNetworkSettings = false;
-  const networkMessage = el("p", { role: "status", "data-role": "network-message" });
+  const networkMessage = el("p", { ...liveStatus, "data-role": "network-message" });
   network.append(networkTitle, networkDesc, networkActions, networkMessage, networkHelp);
-  networkSettings.addEventListener("click", async () => {
+  networkSettings.addEventListener("click", () => runOnce("local_network", networkSettings, async () => {
+    if (network.hidden) return;
+    networkMessage.textContent = "";
     try {
       await call("os_permissions_request", { which: "local_network" });
       if (dead) return;
@@ -77,7 +107,7 @@ export function mount(root, ctx) {
     } catch {
       if (!dead) networkMessage.textContent = "Open System Settings → Privacy & Security → Local Network and turn on Tetituts.";
     }
-  });
+  }));
   networkDevices.addEventListener("click", () => ctx.show("connect"));
   const otherTitle = el("div", { class: "onb-actions onb-other", hidden: true });
   otherTitle.append(el("h3", {}, "Other permissions"));
@@ -112,21 +142,38 @@ export function mount(root, ctx) {
     message.textContent = (e && typeof e.message === "string" && e.message) || "Something went wrong.";
   }
 
-  function request(k, name) {
-    message.textContent = "";
-    call("os_permissions_request", { which: k }).then(
-      () => { if (!dead) message.textContent = `Requested permission for ${name}.`; },
-      fail,
-    );
+  async function runOnce(key, button, action) {
+    if (dead || requesting.has(key) || button.hidden || !root.contains(button)) return;
+    requesting.add(key);
+    button.setAttribute("aria-busy", "true");
+    button.setAttribute("aria-disabled", "true");
+    try {
+      await action();
+    } catch (error) {
+      fail(error);
+    } finally {
+      requesting.delete(key);
+      button.removeAttribute("aria-busy");
+      button.removeAttribute("aria-disabled");
+    }
+  }
+
+  function request(k, name, button) {
+    return runOnce(k, button, async () => {
+      message.textContent = "";
+      await call("os_permissions_request", { which: k });
+      if (!dead && stateOf(k) !== "granted") message.textContent = `Requested permission for ${name}.`;
+    });
   }
 
   function refreshStatus(silent) {
     if (dead || statusBusy) return;
     statusBusy = true;
+    recheckBtn.setAttribute("aria-busy", "true");
+    recheckBtn.setAttribute("aria-disabled", "true");
     const base = last_state;
-    call("os_permissions_status").then((r) => {
-      statusBusy = false;
-      if (dead) return;
+    waitForRead(call("os_permissions_status")).then((r) => {
+      if (dead || !same(last_state, base)) return;
       if (r && typeof r === "object") {
         recheck_result = r;
         recheck_base = base;
@@ -136,8 +183,11 @@ export function mount(root, ctx) {
         }
       }
     }, (e) => {
+      if (!silent && same(last_state, base)) fail(e);
+    }).finally(() => {
       statusBusy = false;
-      if (!silent) fail(e);
+      recheckBtn.removeAttribute("aria-busy");
+      recheckBtn.removeAttribute("aria-disabled");
     });
   }
 
@@ -178,32 +228,30 @@ export function mount(root, ctx) {
       el("p", {}, roles.target && !roles.source
         ? "To receive mouse and keyboard input, turn on Tetituts in System Settings → Privacy & Security → Accessibility."
         : "To control another computer, turn on Tetituts under Accessibility and Input Monitoring in System Settings → Privacy & Security. If Tetituts is missing, use the + button to add it from the Applications folder."),
-      el("p", {}, "If control still fails after you change input permissions, restart Tetituts."),
+      el("p", {}, "After changing permissions, choose Retry input capture in Settings if available. Restart Tetituts if macOS asks you to."),
     );
     const inputActions = el("div", { class: "onb-macos-actions" });
     if (accMissing) {
       const b = el("button", { type: "button", "data-action": "guide-accessibility" }, "Open Accessibility");
-      b.addEventListener("click", () => request(isMissing(stateOf("accessibility")) ? "accessibility" : "post_events", "Accessibility"));
+      b.addEventListener("click", () => request(isMissing(stateOf("accessibility")) ? "accessibility" : "post_events", "Accessibility", b));
       inputActions.append(b);
     }
     if (listenMissing) {
       const b = el("button", { type: "button", "data-action": "guide-listen" }, "Open Input Monitoring");
-      b.addEventListener("click", () => request("listen_events", "Input Monitoring"));
+      b.addEventListener("click", () => request("listen_events", "Input Monitoring", b));
       inputActions.append(b);
     }
     const revealBtn = el("button", { type: "button", "data-action": "reveal-app" }, "Show app in Finder");
-    revealBtn.addEventListener("click", () => {
+    revealBtn.addEventListener("click", () => runOnce("reveal", revealBtn, async () => {
       message.textContent = "";
-      call("app_reveal_location").then(
-        (p) => { if (!dead) message.textContent = p ? `Opened app location: ${p}` : "Opened the app location."; },
-        fail,
-      );
-    });
+      const p = await call("app_reveal_location");
+      if (!dead) message.textContent = p ? `Opened app location: ${p}` : "Opened the app location.";
+    }));
     const relaunchBtn = el("button", { type: "button", "data-action": "relaunch-app" }, "Restart app");
-    relaunchBtn.addEventListener("click", () => {
+    relaunchBtn.addEventListener("click", () => runOnce("relaunch", relaunchBtn, () => {
       message.textContent = "";
-      call("app_relaunch").then(() => {}, fail);
-    });
+      return call("app_relaunch");
+    }));
     const helpActions = el("div", { class: "onb-macos-actions" });
     helpActions.append(revealBtn, relaunchBtn);
     help.append(helpActions);
@@ -227,6 +275,7 @@ export function mount(root, ctx) {
     if (ready) networkDesc.textContent = "Open Settings → Network to see available computers and choose a target device.";
     else if (openedNetworkSettings) networkDesc.textContent = "In Privacy & Security → Local Network, turn on Tetituts. Then select “View devices in Network” to find the target computer.";
     else networkDesc.textContent = "Turn on Tetituts in Local Network settings. If it’s already on, select “View devices in Network”.";
+    if (ready && networkSettings === doc.activeElement) networkDevices.focus?.({ preventScroll: true });
     networkSettings.hidden = ready;
     networkHelp.hidden = ready;
     networkMessage.hidden = ready;
@@ -268,19 +317,25 @@ export function mount(root, ctx) {
       // Hanya saat urutan berubah, agar fokus tidak lepas pada setiap pemeriksaan berkala.
       guideFirst = first;
       root.replaceChildren(actions, summary, ...(first ? [guide, network, otherTitle] : [network, otherTitle, guide]), message, list);
-      if (act && root.contains(act)) act.focus?.();
+      if (act && root.contains(act)) {
+        (act === networkSettings && networkSettings.hidden ? networkDevices : act).focus?.();
+      }
     }
     otherTitle.hidden = !isMac;
     summary.hidden = isMac;
 
-    let need = 0, unknown = 0, granted = 0;
+    let need = 0, unknown = 0, granted = 0, retry = 0, waiting = 0, paused = 0;
     const rows = PERMS.filter(([k]) => (network.hidden || k !== "local_network") && (bleAvailable || k !== "bluetooth")).map(([k, name, why]) => {
       const s = stateOf(k);
-      const portal = os === "linux" && (k === "post_events" || k === "listen_events") && s === "not_determined";
-      const btnText = portal ? null : btnTextFor(k, s);
-      if (!portal && isMissing(s)) need++;
-      if (s === "unknown") unknown++;
-      if (s === "granted") granted++;
+      const live = accessStatus(access?.[k]);
+      const portal = !live && os === "linux" && (k === "post_events" || k === "listen_events") && s === "not_determined";
+      const btnText = portal || live ? null : btnTextFor(k, s);
+      if (live?.retry) retry++;
+      else if (live?.state === "pending") waiting++;
+      else if (live?.state === "paused") paused++;
+      else if (live?.state === "granted" || (!live && s === "granted")) granted++;
+      else if (!live && !portal && isMissing(s)) need++;
+      else if (!live && s === "unknown") unknown++;
       const li = el("li", { class: "onb-row panel-group", "data-perm": k });
       const info = el("div");
       info.append(
@@ -289,14 +344,22 @@ export function mount(root, ctx) {
       );
       const optional = isMac && isMissing(s) && ((k === "listen_events" && !inputRoles().source) ||
         (k === "post_events" && !inputRoles().target) || (k === "accessibility" && !inputRoles().source && !inputRoles().target));
-      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "When a session starts" : optional ? "Optional" : LABEL[s]));
-      if (btnText) {
+      li.append(info, el("span", { class: "onb-state", "data-state": live?.state ?? s, "data-role": "state" },
+        live?.text ?? (portal ? "When a session starts" : optional ? "Optional" : LABEL[s])));
+      if (live?.retry) {
+        const b = el("button", { type: "button", "data-action": "input-settings" },
+          k === "post_events" ? "Open Wayland settings" : "Open input settings");
+        b.addEventListener("click", () => {
+          if (!dead && root.contains(b)) ctx.show("settings", k === "post_events" ? { wayland: true, remoteInput: true } : { capture: true });
+        });
+        li.append(b);
+      } else if (btnText) {
         const b = el("button", {
           type: "button",
           "data-action": "request",
           "aria-label": `${btnText} ${name}`,
         }, btnText);
-        b.addEventListener("click", () => request(k, name));
+        b.addEventListener("click", () => request(k, name, b));
         li.append(b);
       }
       return li;
@@ -312,7 +375,11 @@ export function mount(root, ctx) {
     const notes = [];
     if (need) notes.push(`${need} permission${need === 1 ? "" : "s"} still needed.`);
     if (unknown) notes.push(`Check ${unknown} permission${unknown === 1 ? "" : "s"} in system settings.`);
-    const sessionPermission = os === "linux" && ["listen_events", "post_events"].some(k => stateOf(k) === "not_determined");
+    if (paused) notes.push("Return to your desktop and unlock it. If input stays paused, check that the system login service (logind) is running. Tetituts will retry automatically.");
+    if (access?.post_events === "unsupported") notes.push(WAYLAND_REMOTE_UNAVAILABLE);
+    if (retry) notes.push("Open the input settings below to try again.");
+    if (waiting) notes.push("Check for a Wayland permission prompt.");
+    const sessionPermission = os === "linux" && ["listen_events", "post_events"].some(k => !accessStatus(access?.[k]) && stateOf(k) === "not_determined");
     summary.textContent = notes.join(" ") || (sessionPermission ? "Input permissions are requested when a control session starts." : granted ? `${granted} permission${granted === 1 ? "" : "s"} granted.` : "This system requires no additional permissions.");
     updatePoll();
   }
@@ -347,6 +414,7 @@ export function mount(root, ctx) {
       || !!state?.peers?.some((p) => p.online && p.route?.kind === "lan");
   }
   const initial = ctx.state?.get?.();
+  access = linuxAccess(initial);
   lanVisible = hasLanDevice(initial);
   bleAvailable = availableBackends(initial?.support, os, initial?.backends).ble;
   perms = last_state = initial?.os_permissions ?? null;
@@ -360,7 +428,9 @@ export function mount(root, ctx) {
     },
     update(state) {
       const roles = macInputRoles(state);
-      const changed = isMac && !requestedRoles && !same(roles, configuredRoles);
+      const input = linuxAccess(state);
+      const changed = (isMac && !requestedRoles && !same(roles, configuredRoles)) || !same(access, input);
+      access = input;
       configuredRoles = roles;
       const detected = hasLanDevice(state);
       if (lanVisible !== detected) {

@@ -865,11 +865,101 @@ mod tests {
         assert_eq!(k(0x1d, LLKHF_EXTENDED, 0).usage, Some(0xe4)); // Ctrl kanan
         assert_eq!(k(0x45, LLKHF_EXTENDED, 0).usage, Some(0x53)); // NumLock bergaya extended
         assert_eq!(k(0x21d, 0, 0).usage, None); // Ctrl palsu AltGr
-        assert_eq!(k(0x7e, 0, 0).usage, None);
+        assert_eq!(k(0x7f, 0, 0).usage, None);
         assert!(k(0x1e, 0, TAG).tagged);
         assert!(!k(0x1e, 0, 0).tagged);
         for scan in [0x37, 0x54] {
             assert_eq!(translate_key(0x2c, scan, 0, 0, TAG).usage, Some(0x46));
+        }
+    }
+
+    #[test]
+    fn extended_layout_pause_and_control_break_are_never_num_lock() {
+        let (mut core, rx, _, now) = core(12);
+        core.enter_suppress(now, (0, 0));
+        for (vk, scan, flags, usage) in [
+            (0x13, 0x45, 0, 0x48),              // Pause
+            (0x03, 0x46, LLKHF_EXTENDED, 0x48), // Ctrl+Pause reports VK_CANCEL
+            (0x90, 0x45, 0, 0x53),              // Num Lock
+            (0x90, 0x45, LLKHF_EXTENDED, 0x53),
+            (0x91, 0x46, 0, 0x47), // Scroll Lock
+            (0x87, 0x76, 0, 0x73), // F24
+        ] {
+            for edge in [0, LLKHF_UP] {
+                let ev = translate_key(vk, scan, flags | edge, 0, TAG);
+                assert_eq!(ev.usage, Some(usage), "{vk:#x}");
+                assert!(core.key(ev, now));
+            }
+            let control = Control::Key(usage);
+            assert_eq!(
+                inputs(&drain(&rx)),
+                [Input::Down(control), Input::Up(control)]
+            );
+        }
+    }
+
+    #[test]
+    fn extended_layout_f24_requires_the_virtual_key() {
+        // A language-mode key can produce the same scan code as F24.
+        assert_eq!(translate_key(0, 0x76, 0, 0, TAG).usage, None);
+        assert_eq!(translate_key(0x87, 0x76, 0, 0, TAG).usage, Some(0x73));
+    }
+
+    #[test]
+    fn extended_layout_pause_chord_handles_both_keyboard_encodings() {
+        for (vk, scan, flags) in [(0x13, 0x45, 0), (0x03, 0x46, LLKHF_EXTENDED)] {
+            let (mut c, rx, state, now) = core(32);
+            state
+                .lock()
+                .unwrap()
+                .settings
+                .set_chord(&Chord {
+                    key: "Pause".into(),
+                    ..Chord::default()
+                })
+                .unwrap();
+            c.enter_suppress(now, (0, 0));
+            for usage in [CTRL, ALT, SHIFT] {
+                assert!(c.key(kev(usage, true), now));
+            }
+            for edge in [0, LLKHF_UP] {
+                assert!(c.key(translate_key(vk, scan, flags | edge, 0, TAG), now));
+            }
+            assert_eq!(c.mode(), CaptureMode::Observe);
+            assert!(c.take_restore());
+            for usage in [SHIFT, ALT, CTRL] {
+                assert!(c.key(kev(usage, false), now));
+            }
+            let got = drain(&rx);
+            assert_eq!(
+                inputs(&got),
+                [CTRL, ALT, SHIFT].map(|usage| Input::Down(Control::Key(usage)))
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(|event| matches!(event, Captured::Chord(_)))
+                    .collect::<Vec<_>>(),
+                [&Captured::Chord(ChordAction::ReturnLocal)]
+            );
+        }
+    }
+
+    #[test]
+    fn extended_layout_keypad_and_physical_international_keys_round_trip() {
+        for (scan, usage) in [
+            (0x7e, 0x85),
+            (0x73, 0x87),
+            (0x70, 0x88),
+            (0x7d, 0x89),
+            (0x79, 0x8a),
+            (0x7b, 0x8b),
+            (0x5c, 0x8c),
+            (0x78, 0x92),
+            (0x77, 0x93),
+        ] {
+            assert_eq!(translate_key(0, scan, 0, 0, TAG).usage, Some(usage));
+            assert_eq!(crate::keymap::scan_code(usage), Some(scan as u16));
+            assert_eq!(translate_key(VK_PACKET, scan, 0, 0, TAG).usage, None);
         }
     }
 
@@ -905,7 +995,7 @@ mod tests {
             assert!(local_only_key(vk, ev(vk, 0, LLKHF_UP, 0)), "{vk:#x}");
             assert!(!local_only_key(vk, ev(vk, 0, 0, TAG)), "{vk:#x}"); // injeksi sendiri
         }
-        // Ctrl palsu AltGr (VK_LCONTROL, scan 0x21d), Pause, dan tetangga rentang: tetap ditelan.
+        // Ctrl palsu AltGr, Pause dan tetangga rentang bukan tuts media lokal.
         for (vk, scan) in [(0xa2, 0x21d), (0x13, 0x45), (0xa5, 0), (0xb8, 0)] {
             assert!(!local_only_key(vk, ev(vk, scan, 0, 0)), "{vk:#x}");
         }

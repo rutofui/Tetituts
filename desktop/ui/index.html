@@ -13,8 +13,8 @@
   <link rel="stylesheet" href="style/settings.css">
   <link rel="stylesheet" href="style/home.css">
 </head>
-<body>
-  <aside class="shell-sidebar" data-sidebar>
+<body data-starting>
+  <aside class="shell-sidebar" data-sidebar inert>
     <div class="shell-brand"><img src="tetituts.png" width="30" height="30" alt="">Tetituts</div>
     <nav class="shell-nav" aria-label="Main navigation">
       <button type="button" data-nav="home" aria-current="page">Workspace</button>
@@ -28,11 +28,23 @@
       <span data-local-status></span>
     </div>
   </aside>
-  <header class="shell-toolbar" data-toolbar></header>
+  <header class="shell-toolbar" data-toolbar inert></header>
   <main class="shell-main">
+    <div class="shell-start" data-startup>
+      <img src="tetituts.png" width="48" height="48" alt="">
+      <h1 aria-live="polite" aria-atomic="true" data-startup-status>Opening your workspace…</h1>
+      <details>
+        <summary>Taking longer than expected?</summary>
+        <p>To stop remote input, use the return shortcut on the controlling computer. You can also use the Tetituts menu if available.</p>
+        <a href="index.html">Reload workspace</a>
+      </details>
+    </div>
+    <p data-restart-pending aria-live="polite" aria-atomic="true" hidden>Preparing to restart Tetituts. Editing is paused until the restart finishes.</p>
     <div data-state-recovery hidden>
-      <span role="status">Current device state is unavailable. Retry to resume sharing. Use the Tetituts tray menu to return control.</span>
+      <p data-state-status aria-live="polite" aria-atomic="true">Device status is unavailable. You can still request control of this computer.</p>
       <button type="button" data-retry-state>Retry connection</button>
+      <button type="button" data-recover-control>Return control here</button>
+      <p data-recover-status aria-live="polite" aria-atomic="true"></p>
     </div>
     <section data-panel="home" aria-label="Workspace"></section>
     <section data-panel="devices" aria-label="Devices" hidden></section>
@@ -43,7 +55,7 @@
     <section data-panel="onboarding" aria-label="System permissions" hidden></section>
     <section data-panel="settings" aria-label="Settings" hidden></section>
   </main>
-  <div class="shell-notice" role="status" aria-live="polite" data-notice></div>
+  <div class="shell-notice" aria-live="polite" aria-atomic="true" data-notice></div>
   <script type="module" src="app.js"></script>
 </body>
 </html>

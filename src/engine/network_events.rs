@@ -9,6 +9,27 @@ impl Engine {
     /// `Diagnosis`, `LocalAddresses`, `ListenFailed`.
     pub(super) fn handle_net(&mut self, ev: NetEvent) {
         let now = self.now();
+        if let NetEvent::Dialed { peer, attempt, .. } | NetEvent::DialFailed { peer, attempt, .. } =
+            &ev
+        {
+            let Some(entry) = self.core.peers.get_mut(peer) else {
+                return;
+            };
+            // A peer can be forgotten and paired again while a worker is
+            // finishing. Never clear a newer attempt or report its errors.
+            if entry
+                .dial
+                .inflight
+                .take_if(|current| current.same_as(attempt))
+                .is_none()
+            {
+                return;
+            }
+            self.core.snapshot.mark();
+            if attempt.stopped() && matches!(ev, NetEvent::DialFailed { .. }) {
+                return;
+            }
+        }
         match ev {
             NetEvent::Incoming { .. } | NetEvent::DataConn { .. } if self.lifecycle.fenced() => {}
             NetEvent::Incoming { remote, .. } if !self.core.net.current_incoming(remote) => {}
@@ -16,13 +37,10 @@ impl Engine {
                 peer, ref target, ..
             } if self.lifecycle.fenced()
                 || (matches!(target, RouteTarget::Ble(_))
-                    && !self.core.net.current_ble_dial(peer)) =>
-            {
-                if let Some(e) = self.core.peers.get_mut(&peer) {
-                    e.dial.inflight = false;
-                }
-            }
-            NetEvent::ListenFailed { error, detail } => {
+                    && !self.core.net.current_ble_dial(peer)) => {}
+            NetEvent::ListenFailed { listener, .. } | NetEvent::LocalAddresses { listener, .. }
+                if !self.core.net.current_listener(&listener) => {}
+            NetEvent::ListenFailed { error, detail, .. } => {
                 self.notice(
                     notice::LISTEN_FAILED,
                     format!("The connection listener failed ({error:?}): {detail}"),
@@ -39,8 +57,9 @@ impl Engine {
                 conn,
                 first,
                 remote,
-            } => self.on_dialed(peer, target, conn, first, remote),
-            NetEvent::DialFailed { peer, errors } => self.on_dial_failed(peer, errors),
+                ..
+            } => self.on_dialed(peer, target, conn, *first, remote),
+            NetEvent::DialFailed { peer, errors, .. } => self.on_dial_failed(peer, errors),
             NetEvent::DataConn { peer, offer, conn } => self.on_data_conn(peer, offer, conn),
             NetEvent::Pair(
                 PairNetEvent::Inbound { link, .. } | PairNetEvent::Outbound { link, .. },
@@ -49,7 +68,10 @@ impl Engine {
                 let outs = self.core.pairing.on_net(p, now);
                 self.apply_pairing(outs);
             }
-            NetEvent::Lan(change) => {
+            NetEvent::Lan(token, change) => {
+                if !self.core.net.current_lan(&token) {
+                    return;
+                }
                 let ids = self.trusted_id8();
                 // Discovery is a routing hint only. Keep the authenticated
                 // connection's retry budget across advertisement updates.
@@ -57,11 +79,10 @@ impl Engine {
                     self.dirty();
                 }
             }
-            NetEvent::LanStopped => {
-                // Langganan mDNS berakhir: bersihkan agar `BrowseLan(true)` berikutnya
-                // memulai ulang alih-alih dianggap masih berjalan.
-                let _ = self.core.net.browse_lan(false);
-                self.dirty();
+            NetEvent::LanStopped(token) => {
+                if self.core.net.lan_stopped(&token) {
+                    self.dirty();
+                }
             }
             NetEvent::Tailscale(status) => {
                 self.core.ts_misses = if status.state == api::TailscaleState::Running {
@@ -76,14 +97,43 @@ impl Engine {
                 self.core.net.apply_tailscale(status);
                 self.dirty();
             }
-            NetEvent::Diagnosis { endpoint, steps } => {
-                let _ = self
-                    .core
-                    .out
-                    .send(EngineEvent::Diagnosis { endpoint, steps });
+            NetEvent::Diagnosis {
+                endpoint,
+                request_id,
+                steps,
+            } => {
+                let _ = self.core.out.send(EngineEvent::Diagnosis {
+                    endpoint,
+                    request_id,
+                    steps,
+                });
             }
-            NetEvent::LocalAddresses(addresses) => {
-                self.core.local_addresses = addresses;
+            NetEvent::LocalAddresses {
+                listener,
+                addresses,
+            } => {
+                if self.core.net.update_addresses(&listener, addresses, now) {
+                    // Only clear the wait for an eligible LAN connection. Normal
+                    // dial policy still owns manual disconnects and permissions.
+                    let net = &self.core.net;
+                    for e in self.core.peers.values_mut() {
+                        if e.live.is_none()
+                            && !e.dial.hold
+                            && net.has_lan_route(e.id)
+                            && self
+                                .core
+                                .trust
+                                .get(&e.id)
+                                .is_some_and(|p| p.options.auto_connect)
+                        {
+                            self.core.cfg.diagnostics.record(Diagnostic::Connection {
+                                peer: e.id,
+                                event: ConnectionEvent::LanRestored,
+                            });
+                            e.dial.backoff.lan_restored(now);
+                        }
+                    }
+                }
                 self.dirty();
             }
             NetEvent::BleFound(scan, found) => {
@@ -111,6 +161,8 @@ impl Engine {
             return;
         }
         self.core.ts_next = Some(now + every * (1 << self.core.ts_misses.min(4)));
-        self.core.net.probe_tailscale();
+        if self.core.net.probe_tailscale().is_ok() {
+            self.dirty();
+        }
     }
 }

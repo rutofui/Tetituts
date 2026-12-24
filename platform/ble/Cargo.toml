@@ -39,3 +39,6 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust D-Bus access to BlueZ avoids the C libdbus dependency of other bindings.
 zbus = "5"
+# Cancel BlueZ signal streams when a subscription ends, even on an idle bus.
+async-channel = "2"
+futures-lite = "2"

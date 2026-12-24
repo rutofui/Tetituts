@@ -54,6 +54,8 @@ jobs:
 
           $appDir = Join-Path $env:LOCALAPPDATA 'Tetituts'
           $app = Join-Path $appDir 'tetituts-desktop.exe'
+          python -B desktop/packaging/verify_ui_assets.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed the UI asset check' }
           $release = Start-Process -FilePath $app -ArgumentList '--self-test', 'ui' -Wait -PassThru -WindowStyle Hidden
           if ($release.ExitCode -ne 2) { throw "The distribution build should reject --self-test with exit code 2. Got $($release.ExitCode)" }
           if ($env:TETITUTS_RECORD_QA_HASH -eq 'true') {

@@ -142,6 +142,7 @@ const KEYS: &[(u16, u32)] = &[
     (0x89, 124),
     (0x8A, 92),
     (0x8B, 94),
+    (0x8C, 95), // KEY_KPJPCOMMA
     (0x90, 122),
     (0x91, 123),
     (0x92, 90),
@@ -157,9 +158,8 @@ const KEYS: &[(u16, u32)] = &[
     (0xE7, 126),
 ];
 
-/// Tombol K-1 -> `BTN_*`. K-1 hanya mendefinisikan 1/2/3 (src/lease.rs, x11 `logical_button`),
-/// jadi BTN_SIDE/BTN_EXTRA tidak dipetakan.
-const BUTTONS: &[(u16, u32)] = &[(1, 0x110), (2, 0x111), (3, 0x112)];
+/// Left, right, middle and the two side buttons (BTN_SIDE / BTN_EXTRA).
+const BUTTONS: &[(u16, u32)] = &[(1, 0x110), (2, 0x111), (3, 0x112), (4, 0x113), (5, 0x114)];
 
 /// HID usage halaman Keyboard (0x07) -> kode evdev (`KEY_*`), `None` bila tak terpetakan.
 pub fn usage_to_evdev(usage: u16) -> Option<u32> {
@@ -323,11 +323,13 @@ mod tests {
         assert_eq!(button_to_evdev(2), Some(0x111));
         assert_eq!(button_to_evdev(3), Some(0x112));
         assert_eq!(button_to_evdev(0), None);
-        assert_eq!(button_to_evdev(4), None);
-        for b in 1..=3 {
+        assert_eq!(button_to_evdev(4), Some(0x113));
+        assert_eq!(button_to_evdev(5), Some(0x114));
+        assert_eq!(button_to_evdev(6), None);
+        for b in 1..=5 {
             assert_eq!(evdev_to_button(button_to_evdev(b).unwrap()), Some(b));
         }
-        assert_eq!(evdev_to_button(0x113), None);
+        assert_eq!(evdev_to_button(0x115), None);
     }
 
     #[test]

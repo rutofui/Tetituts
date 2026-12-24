@@ -1,9 +1,9 @@
 //! Dispatch incoming control messages and apply replies on the appropriate leg.
 
 use super::{
-    answer, done_from, reject_text, CancelReason, CleanupReason, DeviceId, Effect, EntryOutcome,
-    EntryResult, Instant, Message, OfferId, Phase, Purpose, ReceivedOffer, RejectReason, Role,
-    RouteClass, TransferMgr, TransferState,
+    answer, done_from, rejection_state, CancelReason, CleanupReason, DeviceId, Effect,
+    EntryOutcome, EntryResult, Instant, Message, OfferId, Phase, Purpose, ReceivedOffer,
+    RejectReason, Role, RouteClass, TransferMgr, TransferState,
 };
 
 fn cancel_text(why: CancelReason) -> &'static str {
@@ -14,6 +14,8 @@ fn cancel_text(why: CancelReason) -> &'static str {
         CancelReason::Timeout => "peer_timeout",
         CancelReason::VerifyFailed => "verify_failed",
         CancelReason::Error => "peer_error",
+        CancelReason::NoSpace => "no_space",
+        CancelReason::SourceChanged => "source_changed",
     }
 }
 
@@ -25,7 +27,8 @@ impl TransferMgr {
         }
         // A reply and the timer may be ready on the same actor turn. Do not
         // let a late reply advance the phase and clear an expired deadline.
-        if let Message::TransferAnswer { offer, .. }
+        if let Message::TransferPreparing { offer, .. }
+        | Message::TransferAnswer { offer, .. }
         | Message::TransferVerified { offer }
         | Message::TransferDone { offer, .. } = msg
         {
@@ -39,6 +42,21 @@ impl TransferMgr {
         }
         let mut out = Vec::new();
         match msg {
+            Message::TransferPreparing { offer, prepared } => {
+                let Some(x) = self.xfers.get_mut(offer) else {
+                    return out;
+                };
+                if x.role == Role::In
+                    || x.peer2.unwrap_or(x.peer) != peer
+                    || !matches!(x.phase, Phase::Offered | Phase::Preparing)
+                {
+                    return out;
+                }
+                let first = x.phase == Phase::Offered;
+                if x.prepare_destination(now, *prepared, &mut out) {
+                    self.emit(now, *offer, first, &mut out);
+                }
+            }
             Message::TransferAnswer {
                 offer,
                 accept,
@@ -79,19 +97,12 @@ impl TransferMgr {
             Role::Relay => (Role::Relay, x.peer2 == Some(peer)),
             Role::In => return,
         };
-        if !from_ok || x.phase != Phase::Offered {
+        if !from_ok || !matches!(x.phase, Phase::Offered | Phase::Preparing) {
             return;
         }
         let first = x.peer;
         if !accept {
-            let why = why.unwrap_or(RejectReason::Declined);
-            let term = if why == RejectReason::Declined {
-                TransferState::Cancelled
-            } else {
-                TransferState::Failed {
-                    why: reject_text(why).into(),
-                }
-            };
+            let term = rejection_state(why.unwrap_or(RejectReason::Declined));
             if role == Role::Relay {
                 out.push(Effect::Send {
                     peer: first,
@@ -129,6 +140,8 @@ impl TransferMgr {
         };
         let x = self.xfers.get_mut(&offer).expect("ada");
         x.done = done;
+        x.setup = None;
+        x.data_accepted = true;
         x.phase = Phase::Accepted;
         x.deadline = x.clipboard_deadline(now);
         let flags = x.flags.clone();
@@ -177,7 +190,26 @@ impl TransferMgr {
         if x.is_terminal() || !x.involves(peer) {
             return;
         }
-        let term = if why == CancelReason::User {
+        // A relay receives from its first peer and sends to its second.
+        // Accept a specific explanation only from the endpoint it describes.
+        let from_source = x.role == Role::In || (x.role == Role::Relay && peer == x.peer);
+        let why = match why {
+            CancelReason::NoSpace if from_source => CancelReason::Error,
+            CancelReason::SourceChanged if !from_source => CancelReason::Error,
+            _ => why,
+        };
+        // The first offer timer to fire decides the result on both legs.
+        let unanswered =
+            why == CancelReason::Timeout && matches!(x.phase, Phase::AwaitUser | Phase::Offered);
+        let term = if unanswered {
+            TransferState::Failed {
+                why: "no_answer".into(),
+            }
+        } else if why == CancelReason::Timeout && x.phase == Phase::Preparing && x.setup.is_some() {
+            TransferState::Failed {
+                why: "setup_timeout".into(),
+            }
+        } else if why == CancelReason::User {
             TransferState::Cancelled
         } else {
             TransferState::Failed {
@@ -190,8 +222,12 @@ impl TransferMgr {
             now,
             offer,
             term,
-            CleanupReason::Cancelled,
-            relay_forward.then_some(why),
+            if unanswered {
+                CleanupReason::Expired
+            } else {
+                CleanupReason::Cancelled
+            },
+            (relay_forward || unanswered).then_some(why),
             Some(peer),
             out,
         );
@@ -208,10 +244,11 @@ impl TransferMgr {
         let Some(x) = self.xfers.get_mut(&offer) else {
             return;
         };
-        let live = matches!(
-            x.phase,
-            Phase::Offered | Phase::Accepted | Phase::Running | Phase::Suspended
-        );
+        let live = x.data_accepted
+            && matches!(
+                x.phase,
+                Phase::Offered | Phase::Accepted | Phase::Running | Phase::Suspended
+            );
         match x.role {
             Role::Out if x.peer == peer && live => {}
             Role::Relay if x.peer2 == Some(peer) && live => {
@@ -242,6 +279,7 @@ impl TransferMgr {
         };
         // A receiver may have committed a previous attempt before the link failed.
         let resumed = x.role == Role::Out
+            && x.data_accepted
             && x.phase == Phase::Offered
             && x.flags.attempt > 1
             && matches!(x.purpose, Purpose::Drop | Purpose::Drag);

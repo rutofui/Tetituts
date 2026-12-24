@@ -169,8 +169,10 @@ fn private_bluez_discovers_updates_and_restarts_gatt() {
         active: Mutex::new(None),
     };
     let dest = peripheral.conn.unique_name().unwrap().as_str();
-    // Reusing the same object paths must work after BlueZ removes an ad.
-    for seq in 1..=2u8 {
+    // A powered-off adapter or a vanished daemon does not have to call
+    // Release. All three interruptions must still allow immediate reuse.
+    for seq in 1..=5u8 {
+        radio.powered.store(true, Ordering::SeqCst);
         let (tx, incoming) = channel();
         peripheral.advertise(true, tx).unwrap();
         assert!(radio.registered.load(Ordering::SeqCst));
@@ -227,12 +229,46 @@ fn private_bluez_discovers_updates_and_restarts_gatt() {
             received.recv_timeout(WAIT).unwrap(),
             (CHAR.to_owned(), vec![seq; 185])
         );
-        ad.call::<_, _, ()>("Release", &()).unwrap();
+        match seq {
+            2 => {
+                radio.powered.store(false, Ordering::SeqCst);
+                service
+                    .emit_signal(
+                        None::<&str>,
+                        HCI,
+                        "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged",
+                        &(
+                            ADAPTER,
+                            HashMap::from([("Powered", Value::new(false))]),
+                            Vec::<String>::new(),
+                        ),
+                    )
+                    .unwrap();
+            }
+            3 => service
+                .emit_signal(
+                    None::<&str>,
+                    "/",
+                    "org.freedesktop.DBus.ObjectManager",
+                    "InterfacesRemoved",
+                    &(ObjectPath::from_static_str_unchecked(HCI), vec![ADAPTER]),
+                )
+                .unwrap(),
+            4 => assert!(service.release_name(BLUEZ).unwrap()),
+            _ => ad.call::<_, _, ()>("Release", &()).unwrap(),
+        }
+        assert!(
+            matches!(
+                incoming.recv_timeout(WAIT),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "incoming subscription survived interruption {seq}"
+        );
         assert!(end.try_recv().is_err());
-        assert!(matches!(
-            incoming.recv_timeout(WAIT),
-            Err(RecvTimeoutError::Disconnected)
-        ));
+        if seq == 4 {
+            service.request_name(BLUEZ).unwrap();
+        }
         peripheral.advertise(false, channel().0).unwrap();
         assert!(!radio.registered.load(Ordering::SeqCst));
         assert!(!radio.advertising.load(Ordering::SeqCst));

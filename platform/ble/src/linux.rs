@@ -38,13 +38,13 @@ use zbus::message::Type as MsgType;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{DBusError, MatchRule};
 
-use crate::pipe::{pipe, spawn_drain, PipeDriver};
+use crate::pipe::{radio_pipe, spawn_drain, PipeDriver};
 use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
+
+mod watch;
 
 /// Batas `connect` (hubung + resolusi layanan + subscribe).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Kedalaman antrean pipa per arah (pesan).
-const PIPE_DEPTH: usize = 256;
 /// mtu cadangan (payload ATT default 23 - 3).
 const FALLBACK_MTU: usize = 20;
 /// Nama lokal di iklan.
@@ -106,7 +106,7 @@ fn classify(name: &str, detail: &str) -> io::Error {
             (ConnectionRefused, format!("Connection failed: {detail}"))
         }
         "org.bluez.Error.InProgress" | "org.bluez.Error.AlreadyExists" => {
-            (Other, format!("sedang berjalan: {detail}"))
+            (Other, format!("Bluetooth is already busy: {detail}"))
         }
         _ => (Other, format!("{name} {detail}").trim().to_string()),
     };
@@ -338,7 +338,7 @@ impl Central {
             // Pipa yang terlambat jadi di-drop oleh pengirim hasil => penguras memutus tautan.
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "ble: connect melewati tenggat",
+                "ble: the connection timed out",
             )),
         }
     }
@@ -420,8 +420,8 @@ fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
             .find_map(|p| p.get("MTU").and_then(|v| u16::try_from(&**v).ok()))
             .map(usize::from);
         let mtu = payload_mtu(att);
-        let (end, drv) = pipe(mtu, PIPE_DEPTH);
-        spawn_signals(conn, &dev, tx_path.clone(), drv.clone())?;
+        let (end, drv) = radio_pipe(mtu);
+        let watch = watch::notifications(conn, &dev, tx_path.clone(), drv.clone())?;
         proxy(conn, &tx_path, CHAR)?
             .call::<_, _, ()>("StartNotify", &())
             .map_err(zb)?;
@@ -431,14 +431,23 @@ fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
             {
                 let conn = conn.clone();
                 move |msg| {
-                    let p = proxy(&conn, &rx_path, CHAR)?;
                     let mut o: HashMap<&str, Value> = HashMap::new();
                     o.insert("type", Value::new("command"));
-                    p.call::<_, _, ()>("WriteValue", &(msg.as_slice(), o))
-                        .map_err(zb)
+                    // Avoid constructing a fresh property-caching proxy for
+                    // every individual fragment of the same characteristic.
+                    conn.call_method(
+                        Some(BLUEZ),
+                        rx_path.as_str(),
+                        Some(CHAR),
+                        "WriteValue",
+                        &(msg.as_slice(), o),
+                    )
+                    .map(|_| ())
+                    .map_err(zb)
                 }
             },
             move || {
+                drop(watch);
                 if let Ok(p) = proxy(&c2, &d2, DEVICE) {
                     let _ = p.call::<_, _, ()>("Disconnect", &());
                 }
@@ -458,53 +467,6 @@ fn payload_mtu(att: Option<usize>) -> usize {
         Some(m) if m > 3 => m - 3,
         _ => FALLBACK_MTU,
     }
-}
-
-/// Benang sinyal: `PropertiesChanged` di bawah path perangkat. `Value` TX -> pipa; `Connected`
-/// false -> tutup. Berakhir (dan menutup pipa) saat perangkat putus.
-fn spawn_signals(conn: &Connection, dev: &str, tx_path: String, drv: PipeDriver) -> io::Result<()> {
-    let rule = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .sender(BLUEZ)
-        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-        .and_then(|b| b.member("PropertiesChanged"))
-        .and_then(|b| b.path_namespace(dev.to_string()))
-        .map_err(zb)?
-        .build();
-    let it = MessageIterator::for_match_rule(rule, conn, None).map_err(zb)?;
-    let dev = dev.to_string();
-    thread::spawn(move || {
-        for msg in it {
-            let Ok(msg) = msg else { break };
-            let Some(path) = msg.header().path().map(|p| p.to_string()) else {
-                continue;
-            };
-            let Ok((iface, changed, _)) = msg.body().deserialize::<(String, Props, Vec<String>)>()
-            else {
-                continue;
-            };
-            if iface == CHAR && path == tx_path {
-                if let Some(v) = changed.get("Value").and_then(bytes) {
-                    if !drv.deliver(v) {
-                        break;
-                    }
-                }
-            } else if iface == DEVICE
-                && path == dev
-                && changed
-                    .get("Connected")
-                    .and_then(|v| bool::try_from(&**v).ok())
-                    == Some(false)
-            {
-                break;
-            }
-            if drv.is_closed() {
-                break;
-            }
-        }
-        drv.close();
-    });
-    Ok(())
 }
 
 // ---------------------------------------------------------------- peripheral
@@ -530,14 +492,14 @@ impl PState {
 }
 
 fn stop_advertising(state: &Shared) {
-    let pipe = {
+    let (incoming, pipe) = {
         let mut st = lock(state);
-        st.incoming = None;
-        st.pipe.clone()
+        (st.incoming.take(), st.pipe.clone())
     };
     if let Some(d) = pipe {
         d.close();
     }
+    drop(incoming);
 }
 
 struct Service;
@@ -584,7 +546,7 @@ impl TxChar {
             let Some(incoming) = st.incoming.clone() else {
                 return Err(fdo::Error::Failed("Advertising is not active".into()));
             };
-            let (end, drv) = pipe(FALLBACK_MTU, PIPE_DEPTH);
+            let (end, drv) = radio_pipe(FALLBACK_MTU);
             st.pipe = Some(drv.clone());
             st.device = None;
             (end, drv, incoming)
@@ -729,6 +691,7 @@ impl Advert {
 struct Active {
     adapter: String,
     st: Shared,
+    _watch: watch::Watch,
 }
 
 /// Sisi peripheral: mengekspor aplikasi GATT + iklan ke BlueZ.
@@ -762,7 +725,12 @@ impl Peripheral {
             incoming: Some(incoming),
             ..Default::default()
         }));
-        let a = Active { adapter, st };
+        let watch = watch::advertising(&self.conn, &adapter, st.clone())?;
+        let a = Active {
+            adapter,
+            st,
+            _watch: watch,
+        };
         match self.register(&a) {
             Ok(()) => {
                 *active = Some(a);
@@ -986,7 +954,7 @@ mod tests {
 
     #[test]
     fn peripheral_binds_the_first_writer_and_a_late_drain_cannot_retire_a_new_pipe() {
-        let (mut end, first) = pipe(FALLBACK_MTU, 2);
+        let (mut end, first) = crate::pipe::pipe(FALLBACK_MTU, 2);
         let st = Shared::default();
         lock(&st).pipe = Some(first.clone());
         let rx = RxChar { st: st.clone() };
@@ -1008,7 +976,7 @@ mod tests {
         assert_eq!(end.try_recv().unwrap(), Some(vec![7]));
         assert_eq!(end.try_recv().unwrap(), None);
         assert_eq!(lock(&st).retire(&first).as_deref(), Some(a));
-        let (mut new, next) = pipe(FALLBACK_MTU, 2);
+        let (mut new, next) = crate::pipe::pipe(FALLBACK_MTU, 2);
         lock(&st).pipe = Some(next.clone());
         rx.write_value(vec![9], options(b)).unwrap();
         assert!(lock(&st).retire(&first).is_none());

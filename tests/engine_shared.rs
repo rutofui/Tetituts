@@ -22,6 +22,10 @@ use tetituts::proto::{Caps, DeviceId, Perms, LEASE_FAST_DEFAULT};
 use tetituts::testkit::net::*;
 use tetituts::testkit::SinkHandle;
 
+#[cfg(not(target_os = "linux"))]
+#[path = "engine_shared/traffic.rs"]
+mod traffic;
+
 const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
@@ -421,6 +425,50 @@ fn startup_keeps_every_cursor_until_physical_motion_picks_the_holder() {
     assert!(a.sink.inputs().is_empty());
     assert!(a.state().controlled_by.is_none());
     assert!(b.source.parks().is_empty());
+    m.clean();
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn a_failed_capture_releases_followers_and_withdraws_shared_pointer() {
+    let m = mesh(2);
+    let (a, b) = (&m.p[A], &m.p[B]);
+    m.settle_on_a();
+    type_on(b, key(CTRL));
+    assert!(wait_got(&a.sink, key(CTRL)));
+
+    // The adapter still reports its static capabilities after its worker dies.
+    a.source
+        .emit(Captured::Stopped(tetituts::ports::StopReason::Fatal));
+    assert!(
+        poll_until(TWO_SECONDS, || visible(b) && visible(a)),
+        "restore both cursors"
+    );
+    assert!(
+        wait_got(&a.sink, key_up(CTRL)),
+        "release the follower's modifier"
+    );
+    b.expect_state("no pointer handoff to a stopped source", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == a.id && p.online && !p.caps.contains(Caps::SHARED_POINTER))
+    });
+    assert!(never(QUIET, || suppressed(b)));
+    assert!(a.take_events().iter().any(|e| matches!(
+        e,
+        EngineEvent::Notice {
+            code: "capture_berhenti",
+            ..
+        }
+    )));
+    a.call_ok(Cmd::RetryCapture);
+    b.expect_state("capture ready again", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == a.id && p.online && p.caps.contains(Caps::SHARED_POINTER))
+    });
+    assert!(a.call(Cmd::RetryCapture).is_err(), "no retry while running");
+    m.settle_on_a();
     m.clean();
 }
 

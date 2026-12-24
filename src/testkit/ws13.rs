@@ -56,6 +56,7 @@ pub const BUTTON_1: Control = Control::Button(1);
 pub fn peer_params(connection: u64) -> PeerParams {
     PeerParams {
         connection,
+        input_ready: true,
         pointer_absolute: true,
         grant_timeout: GRANT,
         lease_lifetime: LIFETIME,
@@ -1730,7 +1731,9 @@ mod router {
         assert!(bars[0].0 > first);
         assert_eq!(bars[0].1.len(), 1, "A hanya punya rute ke B");
         let b = bars[0].1[0];
-        assert_eq!((b.x1, b.x2), (OS_X + 1919, OS_X + 1919));
+        // Right barrier at the outer boundary, one past the last visible
+        // pixel. Endpoints along the edge remain inclusive.
+        assert_eq!((b.x1, b.x2), (OS_X + 1920, OS_X + 1920));
         assert_eq!((b.y1, b.y2), (OS_Y, OS_Y + 1079));
         // B offline: himpunan berubah, rev naik, penghalang kosong; online lagi: kembali.
         let out = rig.offline(DEV_B);

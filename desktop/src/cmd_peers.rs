@@ -9,7 +9,7 @@
 
 use crate::app_rt::Rt;
 use crate::hex_arg::PeerArg;
-use tetituts::engine::api::{EngineCommand, EngineError};
+use tetituts::engine::api::{EngineCommand, EngineError, FileOptions, PeerEdit, SettingEdit};
 use tetituts::proto::Perms;
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -38,11 +38,27 @@ pub fn peer_set_perms(
     rt: tauri::State<'_, Rt>,
     peer: PeerArg,
     perms: Perms,
+    before: Perms,
 ) -> Result<(), EngineError> {
-    rt.done(EngineCommand::SetPerms {
+    rt.done(EngineCommand::EditPeer {
         peer: peer.device_id(),
-        perms,
+        edit: PeerEdit::Permissions(SettingEdit {
+            before,
+            after: perms,
+        }),
     })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ReviewedOptions {
+    Connection {
+        auto_connect: bool,
+        swap_ctrl_cmd: bool,
+    },
+    Files {
+        files: FileOptions,
+    },
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -51,19 +67,37 @@ pub fn peer_set_options(
     peer: PeerArg,
     auto_connect: Option<bool>,
     swap_ctrl_cmd: Option<bool>,
-    files: Option<tetituts::engine::api::FileOptions>,
+    files: Option<FileOptions>,
+    before: ReviewedOptions,
 ) -> Result<(), EngineError> {
-    let peer = peer.device_id();
-    let cmd = match (auto_connect, swap_ctrl_cmd, files) {
-        (Some(auto_connect), Some(swap_ctrl_cmd), None) => EngineCommand::SetPeerOptions {
-            peer,
-            auto_connect,
-            swap_ctrl_cmd,
+    let edit = match (before, auto_connect, swap_ctrl_cmd, files) {
+        (
+            ReviewedOptions::Connection {
+                auto_connect: auto,
+                swap_ctrl_cmd: swap,
+            },
+            Some(auto_connect),
+            Some(swap_ctrl_cmd),
+            None,
+        ) => PeerEdit::Connection {
+            auto_connect: SettingEdit {
+                before: auto,
+                after: auto_connect,
+            },
+            swap_ctrl_cmd: SettingEdit {
+                before: swap,
+                after: swap_ctrl_cmd,
+            },
         },
-        (None, None, Some(files)) => EngineCommand::SetFileOptions { peer, files },
+        (ReviewedOptions::Files { files: before }, None, None, Some(after)) => {
+            PeerEdit::Files(SettingEdit { before, after })
+        }
         _ => return Err(crate::ipc::invalid("Choose one group of device options.")),
     };
-    rt.done(cmd)
+    rt.done(EngineCommand::EditPeer {
+        peer: peer.device_id(),
+        edit,
+    })
 }
 
 #[cfg(test)]
@@ -79,8 +113,24 @@ mod tests {
         peer_connect(h.rt(), P).unwrap();
         peer_disconnect(h.rt(), P).unwrap();
         peer_forget(h.rt(), P).unwrap();
-        peer_set_perms(h.rt(), P, Perms::default()).unwrap();
-        peer_set_options(h.rt(), P, Some(true), Some(false), None).unwrap();
+        let previous = Perms {
+            control: true,
+            ..Perms::default()
+        };
+        peer_set_perms(h.rt(), P, Perms::default(), previous).unwrap();
+        let reviewed = ReviewedOptions::Connection {
+            auto_connect: false,
+            swap_ctrl_cmd: false,
+        };
+        peer_set_options(h.rt(), P, Some(true), Some(false), None, reviewed).unwrap();
+        let reviewed = ReviewedOptions::Files {
+            files: FileOptions::default(),
+        };
+        let files = FileOptions {
+            allow_drop: true,
+            ..FileOptions::default()
+        };
+        peer_set_options(h.rt(), P, None, None, Some(files), reviewed).unwrap();
         let id = [0x11; 32];
         assert_eq!(
             h.sent(),
@@ -88,17 +138,54 @@ mod tests {
                 EngineCommand::Connect { peer: id },
                 EngineCommand::Disconnect { peer: id },
                 EngineCommand::Forget { peer: id },
-                EngineCommand::SetPerms {
+                EngineCommand::EditPeer {
                     peer: id,
-                    perms: Perms::default()
+                    edit: PeerEdit::Permissions(SettingEdit {
+                        before: previous,
+                        after: Perms::default()
+                    })
                 },
-                EngineCommand::SetPeerOptions {
+                EngineCommand::EditPeer {
                     peer: id,
-                    auto_connect: true,
-                    swap_ctrl_cmd: false
+                    edit: PeerEdit::Connection {
+                        auto_connect: SettingEdit {
+                            before: false,
+                            after: true
+                        },
+                        swap_ctrl_cmd: SettingEdit {
+                            before: false,
+                            after: false
+                        }
+                    }
+                },
+                EngineCommand::EditPeer {
+                    peer: id,
+                    edit: PeerEdit::Files(SettingEdit {
+                        before: FileOptions::default(),
+                        after: files
+                    })
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reviewed_options_reject_incomplete_and_mixed_groups() {
+        use serde_json::{from_value, json};
+        for invalid in [
+            json!({}),
+            json!({"auto_connect": false}),
+            json!({"auto_connect": false, "swap_ctrl_cmd": true, "files": {}}),
+        ] {
+            assert!(from_value::<ReviewedOptions>(invalid).is_err());
+        }
+        let h = Harness::new();
+        let reviewed = from_value(json!({"auto_connect": false, "swap_ctrl_cmd": true})).unwrap();
+        let files = Some(FileOptions::default());
+        assert!(peer_set_options(h.rt(), P, None, None, files, reviewed).is_err());
+        let reviewed = from_value(json!({"files": files})).unwrap();
+        assert!(peer_set_options(h.rt(), P, Some(true), Some(false), None, reviewed).is_err());
+        assert!(h.sent().is_empty());
     }
 
     #[test]

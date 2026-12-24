@@ -1,11 +1,15 @@
 import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
-import { availableBackends, localOs } from "./lib/support.js";
+import { availableBackends, localOs, sessionOs } from "./lib/support.js";
 
 import { controlRequests, macInputNeeds, macInputRoles } from "./lib/control.js";
-import { mountNavigation, parentMenu } from "./lib/navigation.js";
+import { mountNavigation } from "./lib/navigation.js";
 import { deviceLabel } from "./lib/device-label.js";
+import { watchPairing } from "./lib/pairing.js";
+import { preventRepeatedEnter } from "./lib/dom.js";
 import { mountFeedback } from "./lib/feedback.js";
+import { mountNotices } from "./lib/notices.js";
+import { guardRestarts } from "./lib/restart.js";
 
 export { MENUS } from "./lib/navigation.js";
 export const PANELS = ["home", "devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
@@ -15,7 +19,6 @@ export async function start(doc = globalThis.document) {
   const feedback = mountFeedback(doc);
   const sections = {};
   for (const s of doc.querySelectorAll("[data-panel]")) sections[s.getAttribute("data-panel")] = s;
-  const noticeEl = doc.querySelector("[data-notice]");
   const main = doc.querySelector("main");
   const local = doc.querySelector("[data-local]");
   const localName = doc.querySelector("[data-local-name]");
@@ -39,38 +42,90 @@ export async function start(doc = globalThis.document) {
   const transferNav = doc.querySelector('[data-nav="transfer"]');
   const settingsNav = doc.querySelector('[data-nav="settings"]');
   const pairingDialog = () => sections.devices?.querySelector('[role="dialog"]');
-  let noticeTimer = null;
-  let noticeSeq = 0; // identitas pemberitahuan yang sedang tampil
-  let noticeOffer = null;
-  let noticePanel = null;
+  const notices = mountNotices(doc, sections, show, () => sections[currentPanel]);
+  const mounted = {};
+  const restarts = guardRestarts(doc, mounted, sections, notices.notify);
+  let captureNotice;
+  let bluetoothNotice;
   let listenNotice = 0;
+  let loginNotice = 0;
   const listenerMismatch = s => s?.settings?.listening && s.me && (!s.me.listening || s.me.port !== s.settings.port);
-  const clearNotice = () => {
-    clearTimeout(noticeTimer);
-    noticeTimer = null;
-    noticeOffer = null;
-    noticePanel = null;
-    if (noticeEl) noticeEl.textContent = "";
-  };
 
   let currentKnown = false;
+  const startup = doc.querySelector("[data-startup]");
+  function focusWorkspace() {
+    const target = sections[currentPanel] ?? main;
+    target?.setAttribute("tabindex", "-1");
+    target?.focus?.({ preventScroll: true });
+  }
+  function revealWorkspace() {
+    if (!startup || startup.hidden) return;
+    const restoreFocus = startup.contains(doc.activeElement);
+    startup.hidden = true;
+    doc.querySelector("body").removeAttribute("data-starting");
+    for (const selector of ["[data-sidebar]", "[data-toolbar]"]) {
+      doc.querySelector(selector)?.removeAttribute("inert");
+    }
+    if (restoreFocus) focusWorkspace();
+  }
   let retrying = false;
   const recovery = doc.querySelector("[data-state-recovery]");
+  const stateStatus = doc.querySelector("[data-state-status]");
   const retryState = doc.querySelector("[data-retry-state]");
+  const recoverControl = doc.querySelector("[data-recover-control]");
+  const recoverStatus = doc.querySelector("[data-recover-status]");
+  // Preserve keyboard focus while waiting. Native disabled buttons drop
+  // focus to the document before the user can read a failure or retry.
+  function waiting(button, busy) {
+    for (const attr of ["aria-disabled", "aria-busy"]) {
+      if (busy) button?.setAttribute(attr, "true");
+      else button?.removeAttribute(attr);
+    }
+  }
+  let stopped = false;
+  async function recoverWithoutState() {
+    if (stopped || currentKnown || recoverControl.hasAttribute("aria-busy")) return;
+    waiting(recoverControl, true);
+    // Keep the fallback visible even if the request never settles. Retrying a
+    // status read is safe while a control request may still take effect.
+    recoverStatus.textContent = "Requesting control… You can also use the return shortcut on the controlling computer.";
+    try {
+      const requested = await ipc.invoke("recover_control");
+      if (stopped || currentKnown) return;
+      recoverStatus.textContent = requested ? "Return requested." : "No active control session was found.";
+      await connectState();
+    } catch {
+      if (!stopped && !currentKnown) {
+        recoverStatus.textContent = "Could not request control. Use the return shortcut on the controlling computer.";
+      }
+    } finally {
+      waiting(recoverControl, false);
+    }
+  }
+  for (const action of [retryState, recoverControl]) action?.addEventListener("keydown", preventRepeatedEnter);
+  recoverControl?.addEventListener("click", recoverWithoutState);
   async function connectState() {
-    if (retrying) return;
+    if (stopped || currentKnown || retrying) return;
     retrying = true;
-    main?.setAttribute("aria-busy", "true");
-    if (retryState) retryState.disabled = true;
+    const retry = recovery && !recovery.hidden;
+    // Mark only the button busy on a retry. The live messages inside main
+    // must stay readable while either request is pending.
+    if (!retry) main?.setAttribute("aria-busy", "true");
+    if (retry && stateStatus) stateStatus.textContent = "Checking device status…";
+    waiting(retryState, true);
     try {
       await state.start(() => {
         currentKnown = false;
+        revealWorkspace();
         if (recovery) recovery.hidden = false;
+        if (retry && stateStatus) {
+          stateStatus.textContent = "Device status is still unavailable. Retry the connection or check the Tetituts menu.";
+        }
       });
     } finally {
       retrying = false;
-      main?.removeAttribute("aria-busy");
-      if (retryState) retryState.disabled = false;
+      if (!retry) main?.removeAttribute("aria-busy");
+      waiting(retryState, false);
     }
   }
   retryState?.addEventListener("click", connectState);
@@ -79,17 +134,26 @@ export async function start(doc = globalThis.document) {
   const ctx = {
     os: localOs(doc.defaultView?.navigator) ?? localOs(),
     firstState,
+    idleOnLaunch: restarts.idle,
     ipc: { ...ipc, invoke(cmd, args) {
       if (!currentKnown && (["app_update_install", "files_send", "transfer_drag", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
         || (cmd === "focus_set" && args?.target?.type !== "local")
         || (cmd === "transfer_answer" && args?.accept))) {
         return Promise.reject(new Error("Current device state is unavailable. Retry the connection before sharing."));
       }
+      if (cmd === "app_relaunch" || cmd === "app_update_install") {
+        return restarts.run(() => ipc.invoke(cmd, args));
+      }
       return ipc.invoke(cmd, args);
     } },
     state,
     toast: feedback.toast,
     show(name, opts) { return show(name, true, opts); },
+    canComparePairing: () => !!mounted.devices && !!sections.devices?.querySelector('[data-slot="dialog"]'),
+    showPairing() {
+      revealWorkspace();
+      show("devices", true);
+    },
     back() {
       const previous = history.at(-1);
       if (!previous || !show(previous.name, false, { back: true })) return;
@@ -103,81 +167,66 @@ export async function start(doc = globalThis.document) {
       if (!target || doc.activeElement !== target) section.focus?.({ preventScroll: true });
     },
     chooseFiles() {
+      if (restarts.pending()) return ctx.notify("Wait for the restart to finish before choosing files.");
       if (show("transfer", true)) mounted.transfer?.showPicker();
     },
     toggleClipboard() { return mounted.transfer?.toggleClipboard(); },
     clipboardPending() { return !!mounted.transfer?.clipboardPending(); },
+    clipboardRecovery() { return mounted.transfer?.clipboardRecovery(); },
+    checkClipboard() { return mounted.transfer?.checkClipboard(); },
     refreshClipboard() { mounted.home?.refreshClipboard(); },
     on_file_drop(fn, onDrag, onMove) {
       drops.set(fn, { onDrag, onMove });
       return () => drops.delete(fn);
     },
-    // Kembalikan identitas pemberitahuan; dismiss_notice(id) hanya menutupnya bila masih tampil.
-    dismiss_notice(id) {
-      if (id && id === noticeSeq) clearNotice();
-    },
+    notify: notices.notify,
+    dismiss_notice: notices.dismiss,
     update_available(version) {
       updateVersion = version;
       settingsAttention();
       navigation.sync();
     },
-    notify(text, opts) {
-      if (!noticeEl || (opts?.ifIdle && noticeEl.textContent)) return 0;
-      const id = ++noticeSeq;
-      clearTimeout(noticeTimer);
-      noticeTimer = null;
-      noticePanel = opts?.panel ?? null;
-      noticeOffer = opts?.offer ?? null;
-      const msg = String(text ?? "");
-      noticeEl.textContent = msg;
-      if (!msg) return id;
-      const target = opts?.panel;
-      if (typeof target === "string" && sections[target]) {
-        const b = doc.createElement("button");
-        b.setAttribute("type", "button");
-        b.setAttribute("data-action", "notice-open");
-        b.textContent = opts?.label || "Open";
-        b.addEventListener("click", () => {
-          show(target, true, opts);
-        });
-        noticeEl.append(b);
-      } else {
-        noticeTimer = setTimeout(() => {
-          noticeTimer = null;
-          noticeEl.textContent = "";
-        }, Math.max(6000, msg.length * 70)); // pesan panjang butuh waktu baca lebih lama
-        noticeTimer?.unref?.();
-      }
-      const x = doc.createElement("button");
-      x.setAttribute("type", "button");
-      x.setAttribute("data-action", "notice-dismiss");
-      x.setAttribute("aria-label", "Dismiss notification");
-      x.setAttribute("data-tooltip", "Dismiss notification");
-      x.textContent = "×";
-      x.addEventListener("click", clearNotice);
-      noticeEl.append(x);
-      return id;
-    },
   };
 
-  const mounted = {};
   const requests = controlRequests(ctx, () => {
     navigation.updateSession();
     mounted.home?.update(state.get());
     mounted.devices?.updateControl();
   });
   const { controlPeer, recover, recheck, pendingControl } = requests;
-  Object.assign(ctx, { controlPeer, recover, recheck, pendingControl });
+  // The toolbar and the panel share one Stop, including a cancellation
+  // sent before the first active snapshot. Keep recovery available even
+  // if the Broadcast panel failed to load.
+  Object.assign(ctx, {
+    controlPeer, recheck,
+    recover: () => mounted.broadcast?.stopActive() ?? recover(),
+    pendingControl: () => pendingControl() ?? mounted.broadcast?.pendingStop(),
+    updateBroadcastStop: () => navigation.updateSession(),
+  });
   const navigation = mountNavigation(doc, show, ctx);
   const onboardingNav = doc.querySelector('[data-view="onboarding"]');
-  for (const name of PANELS) {
+  const pairing = watchPairing(ctx);
+  // Fetch the panel graphs together but mount them in a stable order. The
+  // navigation and the first device snapshot must see all mounted panels.
+  const names = PANELS.filter(name => sections[name]);
+  const modules = await Promise.allSettled(names.map(name =>
+    ipc.waitForRead(import(`./panels/${name}.js`), 15000)));
+  for (const [i, name] of names.entries()) {
     const root = sections[name];
-    if (!root) continue;
+    const result = modules[i];
     try {
-      const mod = await import(`./panels/${name}.js`);
-      mounted[name] = mod.mount(root, ctx);
-    } catch (e) {
-      ctx.notify(`Could not open ${root.getAttribute("aria-label") ?? name}. ${e?.message ?? e}`);
+      if (result.status === "rejected") throw result.reason;
+      mounted[name] = result.value.mount(root, ctx);
+    } catch {
+      const error = doc.createElement("p");
+      error.setAttribute("aria-live", "assertive");
+      error.setAttribute("aria-atomic", "true");
+      error.textContent = `Could not open ${root.getAttribute("aria-label") ?? name}. Save any drafts in other views before reloading.`;
+      const reload = doc.createElement("a");
+      reload.setAttribute("href", "index.html");
+      reload.setAttribute("data-reload-panel", "");
+      reload.textContent = "Reload workspace";
+      root.replaceChildren(error, reload);
     }
   }
 
@@ -198,7 +247,7 @@ export async function start(doc = globalThis.document) {
     }
     if (currentPanel !== name) feedback.hide();
     currentPanel = name;
-    if (name === noticePanel) clearNotice();
+    notices.opened(name, opts);
     const changed = sections[name].hidden;
     for (const [n, el] of Object.entries(sections)) {
       if (n === name) el.removeAttribute("hidden");
@@ -216,10 +265,12 @@ export async function start(doc = globalThis.document) {
         dest = mounted.layout?.showDevice(opts.device) ?? dest;
       } else if (name === "connect" && opts.manual) {
         dest = mounted.connect?.showManual() ?? dest;
+      } else if (name === "connect" && opts.bluetooth) {
+        dest = mounted.connect?.showBluetooth() ?? dest;
       } else if (name === "devices" && opts.add) {
         dest = mounted.devices?.showAddDevice() ?? dest;
       } else if (name === "devices" && opts.device) {
-        dest = mounted.devices?.showDevice(opts.device) ?? dest;
+        dest = mounted.devices?.showDevice(opts.device, opts.permission) ?? dest;
       } else if (name === "devices" && opts.clipboardFor) {
         dest = mounted.devices?.showClipboardPermission(opts.clipboardFor, opts.direction) ?? dest;
       } else if (name === "devices" && opts.filesFor) {
@@ -240,6 +291,16 @@ export async function start(doc = globalThis.document) {
           dest = opts.pending ? item || dest : accept || item?.querySelector("input") || item || dest;
           if (currentKnown && opts.offer && !item?.hasAttribute("data-awaiting")) ctx.notify("This offer is no longer pending.");
         }
+      } else if (name === "settings" && opts.destination) {
+        dest = dest.querySelector('[data-action="pick-dir"]') ?? dest;
+      } else if (name === "settings" && opts.login) {
+        const retry = dest.querySelector('[data-action="retry-autostart"]');
+        dest = retry && !retry.hidden && !retry.disabled ? retry : dest.querySelector('[data-field="autostart"]') ?? dest;
+      } else if (name === "settings" && opts.shortcut) {
+        const key = dest.querySelector('[data-field="chord_key"]');
+        const details = key?.closest("details");
+        if (details) details.open = true;
+        dest = key ?? dest;
       } else if (name === "settings" && opts.network) {
         dest = dest.querySelector('[data-field="port"]') ?? dest;
         const editor = dest.closest("details");
@@ -250,15 +311,19 @@ export async function start(doc = globalThis.document) {
         const help = dest.querySelector('[data-role="shared-pointer-note"]')?.closest("details");
         if (help) help.open = true;
         dest = dest.querySelector('[data-field="shared_pointer"]') ?? dest;
-      } else if (name === "settings" && opts.control) {
-        dest = dest.querySelector('[data-field="controller"]') ?? dest;
-      } else if (name === "settings" && opts.wayland) {
-        const wayland = dest.querySelector('[data-field="exp_wayland"]');
-        const unavailable = wayland?.closest("details");
-        if (unavailable) {
+      } else if (name === "settings" && (opts.control || opts.capture)) {
+        const retry = dest.querySelector('[data-action="retry-capture"]');
+        dest = opts.capture && retry && !retry.closest("[hidden]") ? retry : dest.querySelector('[data-field="controller"]') ?? dest;
+      } else if (name === "settings" && (opts.wayland || opts.bluetooth || opts.drag)) {
+        const field = opts.wayland ? "wayland" : opts.bluetooth ? "ble" : "drag_native";
+        const toggle = dest.querySelector(`[data-field="exp_${field}"]`);
+        const retry = opts.remoteInput && dest.querySelector('[data-action="retry-remote-input"]');
+        const unavailable = toggle?.closest("details");
+        if (retry && !retry.disabled && !retry.closest("[hidden]")) dest = retry;
+        else if (unavailable) {
           unavailable.open = true;
           dest = unavailable.querySelector("summary") ?? dest;
-        } else if (wayland && !wayland.disabled) dest = wayland;
+        } else if (toggle && !toggle.disabled) dest = toggle;
       } else if (name === "settings" && opts.update) {
         const updates = dest.querySelector("[data-app-updates]");
         if (updates && !updates.hidden) dest = updates;
@@ -269,12 +334,22 @@ export async function start(doc = globalThis.document) {
     return true;
   }
   show(sections.home ? "home" : "devices");
+  pairing.ready();
 
   const push = (s) => {
     currentKnown = !!s;
-    if (currentKnown) ready();
+    pairing.update(s);
+    if (currentKnown) {
+      revealWorkspace();
+      ready();
+    }
     requests.reconcile(s);
-    if (recovery) recovery.hidden = currentKnown;
+    if (recovery) {
+      const restoreFocus = currentKnown && !recovery.hidden && recovery.contains(doc.activeElement);
+      recovery.hidden = currentKnown;
+      if (currentKnown && recoverStatus) recoverStatus.textContent = "";
+      if (restoreFocus) focusWorkspace();
+    }
     if (listenNotice && s?.me && s.settings && !listenerMismatch(s)) {
       ctx.dismiss_notice(listenNotice);
       listenNotice = 0;
@@ -294,18 +369,25 @@ export async function start(doc = globalThis.document) {
       }
       local.hidden = !name;
     }
+    if (bluetoothNotice && s && (!s.settings?.experimental?.ble || s.backends?.radio)) {
+      ctx.dismiss_notice(bluetoothNotice);
+      bluetoothNotice = null;
+    }
+    if (captureNotice && (s?.capture === "running" || (!s?.settings?.shared_pointer && !s?.me?.controller))) {
+      ctx.dismiss_notice(captureNotice);
+      captureNotice = null;
+    }
     if (onboardingNav) {
-      const isMac = (ctx.os ?? localOs()) === "macos";
+      const isMac = sessionOs(s?.backends, ctx.os) === "macos";
       const p = s?.os_permissions;
       const needPerm = isMac && macInputNeeds(p, macInputRoles(s)).label;
       // Di Windows/Linux tanpa izin yang perlu ditindaklanjuti, menu ini hanya berisi
       // "Tidak berlaku": sembunyikan agar navigasi tidak menambah pilihan kosong.
       const { ble } = availableBackends(s?.support, ctx.os, s?.backends);
-      const nothingToDo = !isMac && p && Object.entries(p).every(([key, v]) =>
+      const portalIssue = s?.backends?.wayland && [s.remote_input, s.capture].some(v => v === "permission_denied" || v === "failed");
+      const nothingToDo = !isMac && !portalIssue && p && Object.entries(p).every(([key, v]) =>
         (key === "bluetooth" && !ble) || v === "granted" || v === "not_applicable");
-      if (nothingToDo) onboardingNav.setAttribute("data-unavailable", "");
-      else onboardingNav.removeAttribute("data-unavailable");
-      onboardingNav.hidden = !!nothingToDo || parentMenu(currentPanel) !== "settings";
+      navigation.setPermissionAvailability(!nothingToDo);
       permissionsNeeded = !!needPerm;
       settingsAttention();
       if (needPerm) {
@@ -317,8 +399,8 @@ export async function start(doc = globalThis.document) {
       }
     }
     const pending = (s?.transfers ?? []).filter(t => t.direction === "receive" && ["offered", "conflict"].includes(t.state?.type));
+    if (currentKnown) notices.reconcile(pending);
     if (transferNav) {
-      if (noticeOffer && !pending.some(t => t.offer === noticeOffer)) clearNotice();
       const count = pending.length;
       if (count) {
         transferNav.setAttribute("data-pending", String(count));
@@ -345,24 +427,16 @@ export async function start(doc = globalThis.document) {
   };
   const stopState = state.subscribe(push);
   const stopDrop = ipc.onFileDrop((paths, position) => {
+    restarts.markActive();
+    if (restarts.pending()) return ctx.notify("Wait for the restart to finish, then drop the files again.");
     for (const fn of [...drops.keys()]) fn(paths, currentKnown ? position : undefined);
   }, (active) => {
+    if (active) restarts.markActive();
     for (const { onDrag } of [...drops.values()]) onDrag?.(active);
   }, (position) => {
     for (const { onMove } of [...drops.values()]) onMove?.(currentKnown ? position : undefined);
   });
 
-  // Dialog baru bisa menerima fokus setelah panelnya terlihat.
-  const focusDialog = () => {
-    const d = sections.devices?.querySelector('[role="dialog"]');
-    d?.focus?.();
-    return !!d;
-  };
-  const stopPairing = ipc.listen(ipc.EVENTS.pairing, (ev) => {
-    if (ev?.type !== "pairing_prompt") return;
-    show("devices", true);
-    if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
-  });
   const stopOpenTransfers = ipc.listen("tetituts://open-transfers", (offer) => {
     if (!show("transfer", true, {offer})) ctx.notify("Finish pairing to view the transfer.", { panel: "transfer", label: "View transfer", offer });
   });
@@ -371,6 +445,25 @@ export async function start(doc = globalThis.document) {
     if (ev?.code === "shortcut_restored") return navigation.shortcutRestored();
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (!msg) return;
+    if (ev?.code === "profile_devices" || ev?.code === "peers_rusak") {
+      return ctx.notify(msg, { panel: "devices", label: "Review devices" });
+    }
+    if (ev?.code === "profile_settings") return ctx.notify(msg, { panel: "settings", label: "Review settings" });
+    if (ev?.code === "profile_layout") return ctx.notify(msg, { panel: "layout", label: "Review layout" });
+    if (ev?.code === "folder_penerimaan") {
+      return ctx.notify(msg, { panel: "settings", destination: true, label: "Review destination" });
+    }
+    if (ev?.code === "autostart_failed" || ev?.code === "autostart_restored") {
+      const failed = ev.code === "autostart_failed";
+      mounted.settings?.loginIssue(failed ? msg : "");
+      if (loginNotice) ctx.dismiss_notice(loginNotice);
+      loginNotice = failed && sections.settings.hidden
+        ? ctx.notify(msg, { panel: "settings", login: true, label: "Review sign-in" }) : 0;
+      return;
+    }
+    if (ev?.code === "shortcut_reset") {
+      return ctx.notify(msg, { panel: "settings", shortcut: true, label: "Review shortcut" });
+    }
     if (ev?.code === "edge_send") return ctx.notify(msg, { panel: "transfer", label: "Open Sharing" });
     if (ev?.code === "shortcut_failed") return navigation.shortcutFailed(msg);
     if (ev?.code === "listen_gagal" && mounted.settings) {
@@ -380,8 +473,22 @@ export async function start(doc = globalThis.document) {
       }
       return;
     }
-    if (typeof ev === "object" && ev?.code === "capture_berhenti") ctx.notify(msg, { panel: "onboarding" });
-    else ctx.notify(msg);
+    if (ev?.code === "ble") {
+      const s = state.get();
+      if (!s?.backends?.radio) {
+        bluetoothNotice = ctx.notify(msg, { panel: "connect", bluetooth: true, label: "Open Bluetooth" });
+      }
+      return;
+    }
+    if (ev?.code === "capture_berhenti") {
+      const s = state.get();
+      const needsPermission = sessionOs(s?.backends, ctx.os) === "macos" && macInputNeeds(s?.os_permissions, { source: true }).label;
+      const previous = captureNotice;
+      captureNotice = ctx.notify(msg, needsPermission
+        ? { panel: "onboarding", inputRoles: { source: true }, label: "System permissions" }
+        : { panel: "settings", capture: true, label: "Input settings" });
+      if (previous !== captureNotice) ctx.dismiss_notice(previous);
+    } else ctx.notify(msg);
   });
   // Register before app_state emits startup notices, but an optional notice
   // listener must never leave the workspace waiting indefinitely.
@@ -393,16 +500,19 @@ export async function start(doc = globalThis.document) {
     show,
     mounted,
     stop() {
-      clearTimeout(noticeTimer);
-      noticeTimer = null;
+      restarts.stop();
+      notices.stop();
+      stopped = true;
+      for (const action of [retryState, recoverControl]) action?.removeEventListener("keydown", preventRepeatedEnter);
       retryState?.removeEventListener("click", connectState);
+      recoverControl?.removeEventListener("click", recoverWithoutState);
       feedback.stop();
       navigation.stop();
       requests.stop();
       stopState();
       state.reset();
       stopDrop();
-      stopPairing();
+      pairing.stop();
       stopNotice();
       stopOpenTransfers();
       for (const p of Object.values(mounted)) p.unmount();
@@ -411,5 +521,10 @@ export async function start(doc = globalThis.document) {
 }
 
 if (globalThis.document?.querySelector?.("[data-panel]")) {
-  start().catch((e) => console.error(e)); // eslint-disable-line no-console
+  start().catch(() => {
+    const status = document.querySelector("[data-startup-status]");
+    if (status) status.textContent = "Could not open your workspace.";
+    const help = document.querySelector("[data-startup] details");
+    if (help) help.open = true;
+  });
 }

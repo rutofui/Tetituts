@@ -409,6 +409,7 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
 
 /// Folder penerimaan untuk `start`: sama dengan engine, `settings.json` tersimpan menang
 /// atas bawaan profil. Lihat [`receive_or_notice`].
+#[cfg(test)]
 pub fn receive_from_store(store: &FileStore, default: &Path) -> (PathBuf, Option<String>) {
     receive_or_notice(
         saved_receive_dir(store.load().ok().and_then(|p| p.settings)),
@@ -421,24 +422,12 @@ pub const NOTICE_RECEIVE_DIR: &str = "folder_penerimaan";
 
 /// Pesan dialog fatal saat start gagal (identitas di keyring, folder profil, engine).
 pub fn fatal_message(detail: &str) -> String {
-    format!(
-        "Tetituts could not start.\n\n{detail}\n\nIf the system asks for access to the Keychain \
-         (credential store), grant access and reopen Tetituts. Make sure the application \
-         configuration folder is writable."
-    )
-}
-
-/// Potong ke paling banyak `max` byte pada batas karakter.
-fn clip(mut s: String, max: usize) -> String {
-    while s.len() > max {
-        s.pop();
-    }
-    s
+    format!("Tetituts could not start.\n\n{detail}")
 }
 
 /// `EngineConfig` dari profil. `host` = nama komputer; direktori sudah disiapkan pemanggil.
 pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> EngineConfig {
-    let name = clip(profile.device_name(host), tetituts::proto::MAX_NAME_BYTES);
+    let name = profile.device_name(host);
     let mut cfg = EngineConfig::new(
         name,
         profile.port,
@@ -473,12 +462,11 @@ pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result
     Ok(adapters)
 }
 
-/// Backend Wayland eksperimental Linux: hanya bila `experimental.wayland` true di
-/// `settings.json` tersimpan; absen = mati. Fitur Cargo `wayland` digerbangi platform_linux sendiri.
-/// Berlaku setelah aplikasi dimulai ulang.
+/// Assemble Wayland portals on restart only after the user opts in.
+/// The platform also checks the build feature and the active session.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn want_wayland(settings: Option<&Settings>) -> bool {
-    settings.is_some_and(|s| s.experimental.wayland)
+    settings.is_some_and(|s| s.integrations.wayland)
 }
 
 fn desktop_backend(settings: Option<&Settings>) -> DesktopBackend {
@@ -509,7 +497,7 @@ pub const NOTICE_BLE: &str = "ble";
 /// Saat peluncuran, gunakan BLE hanya bila tersedia di build dan diaktifkan
 /// di profil. Perubahan berikutnya diterapkan oleh engine lewat `ble_factory`.
 pub fn want_ble(settings: Option<&Settings>) -> bool {
-    cfg!(feature = "ble") && settings.is_some_and(|s| s.experimental.ble)
+    cfg!(feature = "ble") && settings.is_some_and(|s| s.integrations.ble)
 }
 
 /// Bangun transport BLE bila [`want_ble`]; `make` tidak dipanggil bila gerbang tertutup
@@ -524,7 +512,7 @@ pub fn ble_transport(
     }
     make()
         .map(Some)
-        .map_err(|e| format!("Could not start Bluetooth: {e}"))
+        .map_err(|_| tetituts::engine::api::EngineError::bluetooth_unavailable().message)
 }
 
 /// Titik masuk nyata: direktori profil dari Tauri, identitas dari keyring, adaptor OS
@@ -543,9 +531,17 @@ pub fn start<R: tauri::Runtime>(
     );
     crate::profile::private_directory(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
     let store = FileStore::new(&dirs.config).map_err(|e| format!("Storage: {:?}", e.kind()))?;
-    let identity = crate::store::keyring_identity(&profile.keyring_account(), &store)?;
-    let (receive, receive_notice) = receive_from_store(&store, &dirs.receive);
-    let saved_settings = store.load().ok().and_then(|p| p.settings);
+    let identity = crate::store::keyring_identity(
+        &app.config().identifier,
+        &profile.keyring_account(),
+        &store,
+    )?;
+    let startup = store.prepare_startup(profile.port).map_err(|e| {
+        format!("Could not load or back up this profile. Check the configuration folder and free disk space, then reopen Tetituts.\n\n{e}")
+    })?;
+    let saved_settings = startup.settings;
+    let (receive, receive_notice) =
+        receive_or_notice(saved_receive_dir(saved_settings.clone()), &dirs.receive);
     let dirs = ProfileDirs { receive, ..dirs };
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     cfg.desktop = Some(desktop_backend(saved_settings.as_ref()));
@@ -558,6 +554,10 @@ pub fn start<R: tauri::Runtime>(
     #[cfg(feature = "ble")]
     {
         cfg.ble_factory = Some(platform_ble::transport);
+    }
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    if want_wayland(saved_settings.as_ref()) && platform_linux::wayland::available() {
+        crate::startup::wayland::attach_input_dialogs(app);
     }
     #[allow(unused_mut)]
     let mut adapters = os_adapters(profile, saved_settings.as_ref())
@@ -602,6 +602,10 @@ pub fn start<R: tauri::Runtime>(
         on_state,
     })
     .map_err(|e| format!("Could not start the engine: {e}"))?;
+    rt.startup_notices
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(startup.notices);
     if saved_settings.as_ref().is_some_and(|s| {
         !desktop_backend(Some(s))
             .session
@@ -646,24 +650,24 @@ pub fn start<R: tauri::Runtime>(
     bridge
         .on_pairing_prompt(crate::tray::main_prompt_hook(app))
         .on_notice(Box::new(move |kind, message| {
-            if matches!(
-                kind,
-                "edge_failed" | "fokus_tidak_tersedia" | "lease_berakhir"
-            ) {
+            if is_pointer_notice(kind) {
                 use tauri_plugin_notification::NotificationExt;
+                let interrupted = kind == "remote_button_interrupted";
                 let visible = notice_app
                     .get_webview_window(crate::tray::MAIN_LABEL)
                     .is_some_and(|w| {
                         w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                            && (!interrupted || w.is_focused().unwrap_or(false))
                     });
-                // Each edge_failed has already passed its per-segment cooldown
-                // (including success resets). Only legacy notices share a timer.
-                let mut edge_alert = None;
+                // Each interrupted drag ends a lease. An earlier alert about
+                // that connection must not hide the local recovery step.
+                // Edge failures already have a per-segment cooldown.
+                let mut independent_alert = None;
                 if pointer_alert(
                     kind,
                     visible,
-                    if kind == "edge_failed" {
-                        &mut edge_alert
+                    if interrupted || kind == "edge_failed" {
+                        &mut independent_alert
                     } else {
                         &mut last_pointer_alert
                     },
@@ -673,6 +677,9 @@ pub fn start<R: tauri::Runtime>(
                     // Other notice payloads must never be echoed to the lock screen.
                     let body = match kind {
                         "edge_failed" => message,
+                        "remote_button_interrupted" => {
+                            "If a drag is stuck, release the mouse buttons and move the pointer on this computer."
+                        }
                         "lease_berakhir" => {
                             "Device control ended. Open Tetituts to check the connection."
                         }
@@ -714,6 +721,13 @@ pub fn start<R: tauri::Runtime>(
     Ok(())
 }
 
+fn is_pointer_notice(code: &str) -> bool {
+    matches!(
+        code,
+        "edge_failed" | "fokus_tidak_tersedia" | "lease_berakhir" | "remote_button_interrupted"
+    )
+}
+
 fn pointer_alert(
     code: &str,
     visible: bool,
@@ -721,10 +735,7 @@ fn pointer_alert(
     now: std::time::Instant,
 ) -> bool {
     if visible
-        || !matches!(
-            code,
-            "edge_failed" | "fokus_tidak_tersedia" | "lease_berakhir"
-        )
+        || !is_pointer_notice(code)
         || last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(4))
     {
         return false;
@@ -740,7 +751,12 @@ mod tests {
     #[test]
     fn pointer_alerts_only_when_hidden_and_rate_limited() {
         let now = std::time::Instant::now();
-        for code in ["edge_failed", "fokus_tidak_tersedia", "lease_berakhir"] {
+        for code in [
+            "edge_failed",
+            "fokus_tidak_tersedia",
+            "lease_berakhir",
+            "remote_button_interrupted",
+        ] {
             let mut last = None;
             assert!(!pointer_alert(code, true, &mut last, now));
             assert!(!pointer_alert("identify", false, &mut last, now));
@@ -795,6 +811,9 @@ mod tests {
         let long = "x".repeat(200);
         let cfg = engine_config(&Profile::default(), &long, &dirs());
         assert_eq!(cfg.name.len(), tetituts::proto::MAX_NAME_BYTES);
+        let profile = crate::profile::parse_args(["--profile".into(), "uji".into()]).unwrap();
+        let cfg = engine_config(&profile, &"室".repeat(100), &dirs());
+        assert_eq!(cfg.name, format!("{} (uji)", "室".repeat(19)));
     }
 
     #[test]
@@ -1072,9 +1091,12 @@ mod tests {
     }
 
     #[test]
-    fn fatal_message_names_the_cause_and_the_remedy() {
-        let m = fatal_message("The credential store is locked");
-        assert!(m.contains("The credential store is locked") && m.contains("Keychain"));
+    fn startup_error_keeps_the_specific_remedy_without_unrelated_credential_advice() {
+        let detail = "This profile is already open. Quit the other instance and try again.";
+        assert_eq!(
+            fatal_message(detail),
+            format!("Tetituts could not start.\n\n{detail}")
+        );
     }
 
     /// Nama perangkat macOS = nama komputer pilihan pengguna, lewat jalur absolut (bukan PATH).
@@ -1103,13 +1125,13 @@ mod tests {
     fn wayland_follows_the_saved_flag() {
         let mut s = Settings::default();
         assert!(!want_wayland(None) && !want_wayland(Some(&s)));
-        s.experimental.wayland = true;
+        s.integrations.wayland = true;
         assert!(want_wayland(Some(&s)));
     }
 
     fn settings(ble: bool) -> Settings {
         let mut s = Settings::default();
-        s.experimental.ble = ble;
+        s.integrations.ble = ble;
         s
     }
 
@@ -1135,10 +1157,9 @@ mod tests {
         if cfg!(feature = "ble") {
             assert!(want_ble(Some(&settings(true))));
             assert_eq!(called.get(), 1);
-            assert!(
-                on.err().expect("galat").contains("tiruan"),
-                "galat jadi pesan, bukan fatal"
-            );
+            let message = on.err().expect("galat");
+            assert!(message.contains("Find devices"));
+            assert!(!message.contains("tiruan"));
         } else {
             assert!(!want_ble(Some(&settings(true))), "fitur mati: selalu None");
             assert!(on.unwrap().is_none());

@@ -9,17 +9,20 @@
 //! - `tetituts-wl-ei`: handshake lalu pompa libei dengan poll bertenggat ([`ei_io`]) -> `Core`.
 //! - `tetituts-wl-tick`: backlog, watchdog, antrean macet (`Core::tick`) tiap 25 ms.
 //!
-//! Penghentian: `Cmd::Stop` -> portal `Disable` + `Close`; soket ei di-shutdown agar pompa libei
-//! berakhir. Utas tick dan ei di-join; utas portal ditunggu paling lama [`CALL_TIMEOUT`] lalu
-//! dilepas (portal/compositor macet tidak boleh menahan engine).
+//! Cancellation drops the pending portal future and shuts down the EIS socket.
+//! Disable and Close have short, independent deadlines. All workers are joined.
 
 use super::machine::{self, Core, Mailbox, ReleaseOp};
 use crate::wayland::ei_io;
+use crate::wayland::portal_wait::{
+    bounded, broker_loss, cancellable, cleanup, consent, parent_window, session_path, STARTUP,
+};
 use ashpd::desktop::input_capture::{
-    ActivatedBarrier, Barrier as PBarrier, Capabilities, CreateSessionOptions, InputCapture,
-    ReleaseOptions, StartOptions,
+    Barrier as PBarrier, Capabilities, CreateSessionOptions, InputCapture, ReleaseOptions,
+    StartOptions, Zones,
 };
 use ashpd::desktop::Session;
+use futures_lite::StreamExt;
 use reis::{ei, event::DeviceCapability, event::EiEvent, event::EiEventConverter};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -33,13 +36,18 @@ use std::time::{Duration, Instant};
 use tetituts::ports::{Barrier, Captured};
 use zbus::export::futures_core::Stream;
 
+mod edges;
+#[cfg(test)]
+mod portal_tests;
+
 const TICK: Duration = Duration::from_millis(25);
 /// Handshake libei yang tak dijawab compositor selama ini -> `start` gagal (dialog portal sudah
 /// selesai saat itu, jadi ini bukan menunggu pengguna).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Batas tunggu engine atas satu panggilan portal (SetPointerBarriers/Release) dan atas utas portal
-/// saat berhenti. zbus tak memberi tenggat bawaan; tanpa ini portal macet = utas engine macet.
-const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Do not leave a change pending in the portal after reporting failure.
+const CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const REPLY_TIMEOUT: Duration = Duration::from_millis(1250);
+type Ready = Sender<io::Result<()>>;
 
 type Reply = Sender<io::Result<()>>;
 
@@ -61,7 +69,7 @@ pub(super) struct Link {
     core: Arc<Mutex<Core>>,
     mailbox: Arc<Mailbox<Cmd>>,
     portal: JoinHandle<()>,
-    ei: JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
     tick: JoinHandle<()>,
     tick_stop: Arc<AtomicBool>,
 }
@@ -77,7 +85,16 @@ impl Link {
     fn call(&self, make: impl FnOnce(Reply) -> Cmd) -> io::Result<()> {
         let (tx, rx) = channel();
         self.mailbox.send(make(tx)).map_err(|_| gone())?;
-        wait_reply(&rx, CALL_TIMEOUT)
+        let result = wait_reply(&rx, REPLY_TIMEOUT);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        {
+            self.cancel.store(true, Ordering::Release);
+            let _ = self.mailbox.send(Cmd::Stop);
+            lock(&self.core).fatal(Instant::now());
+        }
+        result
     }
 
     pub(super) fn set_barriers(&self, rev: u32, barriers: Vec<Barrier>) -> io::Result<()> {
@@ -100,21 +117,12 @@ impl Link {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .begin_stop();
+        self.cancel.store(true, Ordering::Release);
         let _ = self.mailbox.send(Cmd::Stop);
         self.tick_stop.store(true, Ordering::SeqCst);
         self.tick.thread().unpark();
         let _ = self.tick.join();
-        // Utas portal yang macet (D-Bus tak menjawab Disable/Close) dilepas, bukan ditunggu. Utas
-        // ei berakhir saat portal melepas soket (`EiSock`), jadi ikut dilepas bila portal macet.
-        // ponytail: utas + sesi yang macet bocor sampai proses keluar; cukup untuk eksperimental.
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        while !self.portal.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        if self.portal.is_finished() {
-            let _ = self.portal.join();
-            let _ = self.ei.join();
-        }
+        let _ = self.portal.join();
     }
 }
 
@@ -134,49 +142,25 @@ fn wait_reply(rx: &Receiver<io::Result<()>>, timeout: Duration) -> io::Result<()
 
 // ---------------------------------------------------------------- galat
 
-fn zbus_unsupported(e: &zbus::Error) -> bool {
-    use zbus::fdo::Error as F;
-    match e {
-        zbus::Error::InterfaceNotFound => true,
-        zbus::Error::FDO(f) => matches!(
-            **f,
-            F::ServiceUnknown(_)
-                | F::UnknownMethod(_)
-                | F::UnknownInterface(_)
-                | F::UnknownObject(_)
-                | F::UnknownProperty(_)
-                | F::NotSupported(_)
-        ),
-        zbus::Error::MethodError(name, ..) => {
-            let n = name.as_str();
-            n.ends_with("ServiceUnknown")
-                || n.ends_with("UnknownMethod")
-                || n.ends_with("UnknownInterface")
-                || n.ends_with("UnknownObject")
-                || n.ends_with("UnknownProperty")
-                || n.ends_with("NotSupported")
-        }
-        _ => false,
-    }
-}
-
-/// Pemetaan galat ashpd -> konvensi galat port.
 fn io_err(e: ashpd::Error) -> io::Error {
-    use io::ErrorKind as K;
-    let kind = match &e {
-        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => K::PermissionDenied,
-        ashpd::Error::Portal(
-            ashpd::PortalError::NotAllowed(_) | ashpd::PortalError::Cancelled(_),
-        ) => K::PermissionDenied,
-        ashpd::Error::Portal(ashpd::PortalError::InvalidArgument(_)) => K::InvalidInput,
-        ashpd::Error::PortalNotFound(_) | ashpd::Error::RequiresVersion(..) => K::Unsupported,
-        ashpd::Error::Zbus(z) if zbus_unsupported(z) => K::Unsupported,
-        _ => K::Other,
-    };
-    io::Error::new(kind, format!("wayland::capture: {e}"))
+    io::Error::new(
+        crate::wayland::portal_wait::error_kind(&e),
+        format!("wayland::capture: {e}"),
+    )
 }
 
 // ---------------------------------------------------------------- probe
+
+async fn supports_input(ic: &InputCapture) -> io::Result<bool> {
+    // Portal yang lebih baru bisa menawarkan bit tambahan yang belum dikenal ashpd.
+    // Tetap wajibkan kedua perangkat yang akan diminta, tanpa meminta kemampuan lain.
+    let available = ic
+        .get_property::<u32>("SupportedCapabilities")
+        .await
+        .map_err(io::Error::other)?;
+    let required = (Capabilities::Keyboard | Capabilities::Pointer).bits();
+    Ok(available & required == required)
+}
 
 /// Probe murah: antarmuka ada dan mengiklankan Keyboard+Pointer. Hasil dikirim lewat kanal;
 /// `Source::caps` menunggu paling lama `PROBE_TIMEOUT`.
@@ -185,14 +169,11 @@ pub(super) fn spawn_probe() -> Option<Receiver<bool>> {
     thread::Builder::new()
         .name("tetituts-wl-probe".into())
         .spawn(move || {
-            let ok = zbus::block_on(async {
-                let Ok(ic) = InputCapture::new().await else {
-                    return false;
-                };
-                ic.supported_capabilities()
-                    .await
-                    .is_ok_and(|c| c.contains(Capabilities::Keyboard | Capabilities::Pointer))
-            });
+            let ok = zbus::block_on(bounded(STARTUP, async {
+                let ic = InputCapture::new().await.map_err(io_err)?;
+                supports_input(&ic).await
+            }))
+            .unwrap_or(false);
             let _ = tx.send(ok);
         })
         .ok()?;
@@ -201,7 +182,10 @@ pub(super) fn spawn_probe() -> Option<Receiver<bool>> {
 
 // ---------------------------------------------------------------- start
 
-pub(super) fn start(events: SyncSender<Captured>) -> io::Result<(Arc<Mutex<Core>>, Link)> {
+pub(super) fn start(
+    events: SyncSender<Captured>,
+    cancel: Arc<AtomicBool>,
+) -> io::Result<(Arc<Mutex<Core>>, Link)> {
     let core = Arc::new(Mutex::new(Core::new(events)));
     let mailbox = Arc::new(Mailbox::new());
     let (ready_tx, ready_rx) = channel();
@@ -209,14 +193,15 @@ pub(super) fn start(events: SyncSender<Captured>) -> io::Result<(Arc<Mutex<Core>
         .name("tetituts-wl-portal".into())
         .spawn({
             let (core, mailbox) = (core.clone(), mailbox.clone());
+            let cancel = cancel.clone();
             move || {
-                zbus::block_on(run(core, mailbox.clone(), ready_tx));
+                zbus::block_on(run(core, mailbox.clone(), ready_tx, &cancel));
                 mailbox.close();
             }
         })?;
     // Dialog izin portal dapat memakan waktu pengguna: tanpa tenggat (U-3(h)).
-    let ei = match ready_rx.recv() {
-        Ok(Ok(h)) => h,
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
         Ok(Err(e)) => {
             let _ = portal.join();
             return Err(e);
@@ -234,12 +219,21 @@ pub(super) fn start(events: SyncSender<Captured>) -> io::Result<(Arc<Mutex<Core>
         .spawn({
             let (core, mailbox, stop) = (core.clone(), mailbox.clone(), tick_stop.clone());
             move || tick_main(core, mailbox, stop)
-        })?;
+        });
+    let tick = match tick {
+        Ok(tick) => tick,
+        Err(error) => {
+            cancel.store(true, Ordering::Release);
+            let _ = mailbox.send(Cmd::Stop);
+            let _ = portal.join();
+            return Err(error);
+        }
+    };
     let link = Link {
         core: core.clone(),
         mailbox,
         portal,
-        ei,
+        cancel,
         tick,
         tick_stop,
     };
@@ -271,11 +265,17 @@ fn tick_main(core: Arc<Mutex<Core>>, mailbox: Arc<Mailbox<Cmd>>, stop: Arc<Atomi
 // ---------------------------------------------------------------- libei
 
 /// Menutup soket ei saat dilepas, supaya pompa libei (poll) bangun dengan EOF dan berakhir.
-struct EiSock(UnixStream);
+struct EiSock {
+    socket: UnixStream,
+    worker: Option<JoinHandle<()>>,
+}
 
 impl Drop for EiSock {
     fn drop(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Both);
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -336,6 +336,10 @@ fn handle_ei(
             let _ = ctx.flush();
             None
         }
+        EiEvent::DeviceStartEmulating(start) => {
+            lock(core).emulating(now, start.sequence);
+            None
+        }
         EiEvent::PointerMotion(m) => {
             lock(core).motion(now, m.dx, m.dy);
             None
@@ -372,61 +376,96 @@ fn handle_ei(
 async fn run(
     core: Arc<Mutex<Core>>,
     mailbox: Arc<Mailbox<Cmd>>,
-    ready: Sender<io::Result<JoinHandle<()>>>,
+    ready: Ready,
+    cancel: &AtomicBool,
 ) {
     let mut ready = Some(ready);
     let res = async {
-        let ic = InputCapture::new().await.map_err(io_err)?;
-        let wanted = Capabilities::Keyboard | Capabilities::Pointer;
-        let (session, caps) = if ic.version() >= 2 {
-            let session = ic
-                .create_session2(Default::default())
-                .await
-                .map_err(io_err)?;
-            let started = ic
-                .start(
-                    &session,
-                    None,
-                    StartOptions::default().set_capabilities(wanted),
-                )
-                .await
-                .and_then(|r| r.response());
-            match started {
-                Ok(response) => (session, response.capabilities()),
-                Err(error) => {
-                    let _ = session.close().await;
-                    return Err(io_err(error));
-                }
-            }
-        } else {
-            ic.create_session(
-                None,
-                CreateSessionOptions::default().set_capabilities(wanted),
-            )
-            .await
-            .map_err(io_err)?
-        };
-        let r = serve(
-            &ic,
-            &session,
-            caps.contains(wanted),
-            &core,
-            &mailbox,
-            &mut ready,
+        // Own the bus connection so cancelling a v1 CreateSession also
+        // disconnects the requester, even before it has a session handle.
+        let ic = cancellable(
+            cancel,
+            bounded(STARTUP, async {
+                let conn = zbus::Connection::session()
+                    .await
+                    .map_err(io::Error::other)?;
+                InputCapture::with_connection(conn).await.map_err(io_err)
+            }),
         )
-        .await;
-        let _ = session.close().await; // upaya terbaik; aman bila sudah ditutup
-        r
+        .await?;
+        let lost = cancellable(cancel, bounded(STARTUP, broker_loss(ic.connection()))).await?;
+        futures_lite::future::or(
+            async { Err(lost.await) },
+            run_session(&ic, &core, &mailbox, &mut ready, cancel),
+        )
+        .await
     }
     .await;
     match (res, ready.take()) {
         (Err(e), Some(r)) => {
-            let _ = r.send(Err(e)); // gagal sebelum siap: `start` yang melapor
+            let _ = r.send(Err(e));
         }
         (Err(_), None) => lock(&core).fatal(Instant::now()),
         (Ok(()), _) => {}
     }
     lock(&core).begin_stop();
+}
+
+async fn run_session(
+    ic: &InputCapture,
+    core: &Arc<Mutex<Core>>,
+    mailbox: &Arc<Mailbox<Cmd>>,
+    ready: &mut Option<Ready>,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let wanted = Capabilities::Keyboard | Capabilities::Pointer;
+    let (session, caps) = if ic.version() >= 2 {
+        let session = cancellable(
+            cancel,
+            bounded(STARTUP, async {
+                ic.create_session2(Default::default()).await.map_err(io_err)
+            }),
+        )
+        .await?;
+        let started = consent(cancel, async {
+            ic.start(
+                &session,
+                parent_window().as_ref(),
+                StartOptions::default().set_capabilities(wanted),
+            )
+            .await
+            .and_then(|r| r.response())
+            .map_err(io_err)
+        })
+        .await;
+        match started {
+            Ok(response) => (session, response.capabilities()),
+            Err(error) => {
+                cleanup(session.close()).await;
+                return Err(error);
+            }
+        }
+    } else {
+        consent(cancel, async {
+            ic.create_session(
+                parent_window().as_ref(),
+                CreateSessionOptions::default().set_capabilities(wanted),
+            )
+            .await
+            .map_err(io_err)
+        })
+        .await?
+    };
+    let r = cancellable(
+        cancel,
+        serve(ic, &session, caps.contains(wanted), core, mailbox, ready),
+    )
+    .await;
+    if ready.is_none() {
+        cleanup(ic.disable(&session, Default::default())).await;
+    }
+    cleanup(session.close()).await;
+    r
 }
 
 /// Penghalang ke portal; `Err(InvalidInput)` memuat id yang ditolak compositor. Bila ada yang
@@ -457,14 +496,79 @@ async fn apply_barriers(
     Err(machine::failed_barriers_error(&failed))
 }
 
-async fn fetch_zone_set(ic: &InputCapture, session: &Session<InputCapture>) -> io::Result<u32> {
-    let zones = ic
-        .zones(session, Default::default())
+async fn fetch_zones(ic: &InputCapture, session: &Session<InputCapture>) -> io::Result<Zones> {
+    ic.zones(session, Default::default())
         .await
         .map_err(io_err)?
         .response()
-        .map_err(io_err)?;
-    Ok(zones.zone_set())
+        .map_err(io_err)
+}
+
+/// Replace the complete set while capture is disabled. GNOME refuses
+/// changes to an enabled session. SetPointerBarriers also suspends
+/// capture on other backends, so always re-enable after a successful update.
+async fn replace_barriers(
+    ic: &InputCapture,
+    session: &Session<InputCapture>,
+    core: &Mutex<Core>,
+    armed: &mut Option<edges::Armed>,
+    barriers: &[Barrier],
+) -> io::Result<()> {
+    if armed.is_some() {
+        ic.disable(session, Default::default())
+            .await
+            .map_err(io_err)?;
+        *armed = None;
+        // Explicit Disable does not send Deactivated.
+        lock(core).disabled(Instant::now());
+    }
+    let zones = fetch_zones(ic, session).await?;
+    apply_barriers(ic, session, zones.zone_set(), barriers).await?;
+    if !barriers.is_empty() {
+        ic.enable(session, Default::default())
+            .await
+            .map_err(io_err)?;
+        *armed = Some(edges::Armed::new(&zones, barriers));
+    }
+    Ok(())
+}
+
+async fn update_barriers(
+    ic: &InputCapture,
+    session: &Session<InputCapture>,
+    core: &Mutex<Core>,
+    armed: &mut Option<edges::Armed>,
+    legacy: bool,
+    rev: u32,
+    next: &[Barrier],
+) -> io::Result<()> {
+    if let Some(set) = armed {
+        if legacy {
+            // Mutter 46–48 cannot reattach the EIS seat. Keep its physical
+            // edges when a peer disconnects, but never route a stale ID.
+            machine::to_portal(next)?;
+            if !set.covers(next) {
+                return Err(fresh_session_required());
+            }
+            let release = lock(core).retain_activation(Instant::now(), rev, next);
+            if let Some(op) = release {
+                do_release(ic, session, op).await?;
+            }
+            return Ok(());
+        }
+        if set.matches(next) {
+            return Ok(());
+        }
+    } else if next.is_empty() {
+        return Ok(());
+    }
+    replace_barriers(ic, session, core, armed, next).await
+}
+
+fn fresh_session_required() -> io::Error {
+    io::Error::other(
+        "GNOME needs a new input capture session after the display configuration changed",
+    )
 }
 
 async fn do_release(
@@ -497,7 +601,7 @@ async fn serve(
     caps_ok: bool,
     core: &Arc<Mutex<Core>>,
     mailbox: &Arc<Mailbox<Cmd>>,
-    ready: &mut Option<Sender<io::Result<JoinHandle<()>>>>,
+    ready: &mut Option<Ready>,
 ) -> io::Result<()> {
     if !caps_ok {
         return Err(io::Error::new(
@@ -506,18 +610,31 @@ async fn serve(
         ));
     }
     // Langganan sinyal SEBELUM enable agar tak ada yang terlewat.
-    let mut activated = pin!(ic.receive_activated().await.map_err(io_err)?);
-    let mut deactivated = pin!(ic.receive_deactivated().await.map_err(io_err)?);
-    let mut disabled = pin!(ic.receive_disabled().await.map_err(io_err)?);
-    let mut zones_changed = pin!(ic.receive_zones_changed().await.map_err(io_err)?);
-    let mut closed = pin!(session.receive_closed().await.map_err(io_err)?);
-
-    let fd = ic
-        .connect_to_eis(session, Default::default())
-        .await
-        .map_err(io_err)?;
+    let (activated, deactivated, disabled, zones_changed, closed, fd) = bounded(STARTUP, async {
+        Ok((
+            ic.receive_activated().await.map_err(io_err)?,
+            ic.receive_deactivated().await.map_err(io_err)?,
+            ic.receive_disabled().await.map_err(io_err)?,
+            ic.receive_zones_changed().await.map_err(io_err)?,
+            session.receive_closed().await.map_err(io_err)?,
+            ic.connect_to_eis(session, Default::default())
+                .await
+                .map_err(io_err)?,
+        ))
+    })
+    .await?;
+    // Other remote desktops may share this bus. Never activate, disable
+    // or reconfigure our barriers based on another session's signals.
+    let path = session_path(session)?;
+    let mut activated = pin!(activated.filter(|s| s.session_handle().as_str() == path.as_str()));
+    let mut deactivated =
+        pin!(deactivated.filter(|s| s.session_handle().as_str() == path.as_str()));
+    let mut disabled = pin!(disabled.filter(|s| s.session_handle().as_str() == path.as_str()));
+    let mut zones_changed =
+        pin!(zones_changed.filter(|s| s.session_handle().as_str() == path.as_str()));
+    let mut closed = pin!(closed);
     let stream = UnixStream::from(fd);
-    let _sock = EiSock(stream.try_clone()?);
+    let socket = stream.try_clone()?;
     let (hs_tx, hs_rx) = channel();
     let ei = thread::Builder::new()
         .name("tetituts-wl-ei".into())
@@ -525,28 +642,38 @@ async fn serve(
             let (core, mailbox) = (core.clone(), mailbox.clone());
             move || ei_main(stream, core, mailbox, hs_tx)
         })?;
-    match hs_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "wayland::capture: the compositor did not respond to the libei handshake",
-            ))
+    let _sock = EiSock {
+        socket,
+        worker: Some(ei),
+    };
+    bounded(HANDSHAKE_TIMEOUT, async {
+        loop {
+            match hs_rx.try_recv() {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(gone()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    async_io::Timer::after(Duration::from_millis(10)).await;
+                }
+            }
         }
-    }
+    })
+    .await?;
 
-    let mut zone_set = fetch_zone_set(ic, session).await?;
-    ic.enable(session, Default::default())
-        .await
-        .map_err(io_err)?;
+    // The router sends the layout after startup. Until then an armed
+    // session has no valid triggers and prevents the first registration.
+    let mut armed: Option<edges::Armed> = None;
+    let desktop = edges::Desktop::detect(ic).await;
+    let legacy = desktop == edges::Desktop::LegacyMutter;
     match ready.take() {
-        Some(r) if r.send(Ok(ei)).is_ok() => {}
+        Some(r) if r.send(Ok(())).is_ok() => {}
         _ => return Ok(()), // `start` sudah menyerah
     }
 
     loop {
         let ev = std::future::poll_fn(|cx| {
+            if let Poll::Ready(v) = closed.as_mut().poll_next(cx) {
+                return Poll::Ready(Ev::Closed(v.is_some()));
+            }
             if let Poll::Ready(c) = mailbox.poll_recv(cx) {
                 return Poll::Ready(Ev::Cmd(c));
             }
@@ -562,16 +689,12 @@ async fn serve(
             if let Poll::Ready(v) = zones_changed.as_mut().poll_next(cx) {
                 return Poll::Ready(Ev::Zones(v));
             }
-            if let Poll::Ready(v) = closed.as_mut().poll_next(cx) {
-                return Poll::Ready(Ev::Closed(v.is_some()));
-            }
             Poll::Pending
         })
         .await;
         let now = Instant::now();
         match ev {
             Ev::Cmd(None) | Ev::Cmd(Some(Cmd::Stop)) => {
-                let _ = ic.disable(session, Default::default()).await;
                 return Ok(());
             }
             Ev::Cmd(Some(Cmd::SetBarriers {
@@ -579,50 +702,89 @@ async fn serve(
                 barriers,
                 reply,
             })) => {
-                let r = apply_barriers(ic, session, zone_set, &barriers).await;
+                let r = bounded(
+                    CALL_TIMEOUT,
+                    update_barriers(ic, session, core, &mut armed, legacy, rev, &barriers),
+                )
+                .await;
                 match &r {
                     Ok(()) => lock(core).commit_barriers(rev, &barriers),
                     Err(_) => lock(core).clear_barriers(),
                 }
+                let failed = r.is_err();
                 let _ = reply.send(r);
+                // A partially applied layout is unsafe. Stop the worker and
+                // surface recovery instead of claiming that capture is ready.
+                if failed {
+                    return Err(io::Error::other(
+                        "The desktop could not set up screen edges",
+                    ));
+                }
             }
             Ev::Cmd(Some(Cmd::Release { op, reply })) => {
-                let r = do_release(ic, session, op).await;
+                let r = bounded(CALL_TIMEOUT, do_release(ic, session, op)).await;
                 if let Some(reply) = reply {
                     let _ = reply.send(r);
+                } else {
+                    // A failed automatic release cannot leave capture active.
+                    r?;
                 }
             }
             Ev::Activated(Some(a)) => {
-                let barrier = match a.barrier_id() {
-                    Some(ActivatedBarrier::Barrier(id)) => Some(id.get()),
-                    _ => None,
+                let pos = a
+                    .cursor_position()
+                    .filter(|(x, y)| x.is_finite() && y.is_finite());
+                let barrier = armed
+                    .as_ref()
+                    .and_then(|map| map.resolve(a.barrier_id(), pos, desktop));
+                let op = {
+                    let mut state = lock(core);
+                    let barrier = if legacy {
+                        barrier.and_then(|id| armed.as_ref()?.current_id(id, state.barriers()))
+                    } else {
+                        barrier
+                    };
+                    if legacy && barrier.is_none() {
+                        // A paused or removed edge must not warp the local
+                        // pointer to an off-screen position.
+                        Some(ReleaseOp {
+                            activation: a.activation_id(),
+                            at: None,
+                        })
+                    } else {
+                        state.activated(now, a.activation_id(), pos, barrier)
+                    }
                 };
-                let op = lock(core).activated(now, a.activation_id(), a.cursor_position(), barrier);
                 if let Some(op) = op {
-                    let _ = do_release(ic, session, op).await; // aktivasi tak dikenal: lepas
+                    bounded(CALL_TIMEOUT, do_release(ic, session, op)).await?;
                 }
             }
             Ev::Deactivated(Some(d)) => lock(core).deactivated(now, d.activation_id()),
             Ev::Disabled(true) => {
                 lock(core).disabled(now);
-                ic.enable(session, Default::default())
-                    .await
-                    .map_err(io_err)?; // I4: Enable ulang
+                if legacy && armed.is_some() {
+                    return Err(fresh_session_required());
+                }
+                if armed.is_some() {
+                    bounded(CALL_TIMEOUT, async {
+                        ic.enable(session, Default::default()).await.map_err(io_err)
+                    })
+                    .await?;
+                }
             }
-            Ev::Zones(Some(z)) => {
-                zone_set = match z.zone_set() {
-                    Some(v) => v,
-                    None => fetch_zone_set(ic, session).await?,
-                };
-                // Pasang ulang himpunan terkini (rev sama) ke zona baru; gagal -> batal.
+            Ev::Zones(Some(_)) => {
+                // ZonesChanged invalidates the previous ID. Fetch fresh
+                // zones even when the signal itself contains a zone_set.
+                if legacy && armed.is_some() {
+                    return Err(fresh_session_required());
+                }
                 let current = lock(core).installed();
                 if let Some((_, barriers)) = current {
-                    if apply_barriers(ic, session, zone_set, &barriers)
-                        .await
-                        .is_err()
-                    {
-                        lock(core).clear_barriers();
-                    }
+                    bounded(
+                        CALL_TIMEOUT,
+                        replace_barriers(ic, session, core, &mut armed, &barriers),
+                    )
+                    .await?;
                 }
             }
             Ev::Closed(true) => {

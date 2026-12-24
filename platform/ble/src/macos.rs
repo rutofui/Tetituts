@@ -39,7 +39,7 @@ use objc2_foundation::{
 };
 use tetituts::ports::{BleCandidate, MessagePipe};
 
-use crate::pipe::{pipe, PipeDriver};
+use crate::pipe::{radio_pipe, PipeDriver};
 use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
 
 /// Batas menunggu status adaptor awal (termasuk dialog izin yang sedang dijawab pengguna).
@@ -48,8 +48,6 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Batas menunggu `addService` / `startAdvertising`.
 const ADV_TIMEOUT: Duration = Duration::from_secs(5);
-/// Kedalaman antrean pipa per arah (pesan).
-const PIPE_DEPTH: usize = 256;
 /// mtu cadangan bila OS melaporkan 0.
 const FALLBACK_MTU: usize = 20;
 /// Nama lokal di iklan.
@@ -277,7 +275,7 @@ impl CShared {
             (c.peripheral.clone(), c.rx.clone(), d)
         };
         if drv.is_closed() {
-            self.fail(id, reset("pipa ditutup"));
+            self.fail(id, reset("The connection was closed"));
             return;
         }
         let Some(rx) = rx else { return };
@@ -396,7 +394,7 @@ impl CShared {
             0 => FALLBACK_MTU,
             n => n,
         };
-        let (end, drv) = pipe(mtu, PIPE_DEPTH);
+        let (end, drv) = radio_pipe(mtu);
         let ready = {
             let mut st = lock(&self.st);
             let Some(c) = st.conns.get_mut(&id) else {
@@ -692,7 +690,7 @@ impl Central {
                 });
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "ble: connect melewati tenggat 15 detik",
+                    "ble: the connection timed out after 15 seconds",
                 ))
             }
         }
@@ -714,7 +712,7 @@ impl Drop for Central {
                 d.close();
             }
             if let Some(r) = c.ready {
-                let _ = r.send(Err(reset("transport ditutup")));
+                let _ = r.send(Err(reset("Bluetooth was stopped")));
             }
             peers.push(c.peripheral);
         }
@@ -858,7 +856,7 @@ impl PShared {
             0 => FALLBACK_MTU,
             n => n,
         };
-        let (end, drv) = pipe(mtu, PIPE_DEPTH);
+        let (end, drv) = radio_pipe(mtu);
         let old = lock(&self.st).subs.insert(
             id.clone(),
             Sub {

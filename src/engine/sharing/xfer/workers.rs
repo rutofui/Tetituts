@@ -4,12 +4,10 @@ use super::jobs::{Job, ReceiveDir};
 use super::recovery::sweep_batch;
 use super::{nfc, Bridge, Start, XferPart};
 use crate::engine::api::HookCtx;
-use crate::proto::{DeviceId, EntryWire, OfferId, Purpose};
+use crate::proto::{DeviceId, EntryWire, FolderGesture, Message, OfferId, Purpose};
 use crate::transfer_channel;
-use crate::transfer_manifest::{
-    self, ManifestEntry, SourceSet, ValidatedManifest, MAX_TOTAL_BYTES,
-};
-use crate::transfer_mgr::{JobFlags, SetupError};
+use crate::transfer_manifest::{self, SourceSet, ValidatedManifest, MAX_TOTAL_BYTES};
+use crate::transfer_mgr::{FileLimitError, JobFlags, SetupError, PROGRESS_INTERVAL};
 use crate::transfer_storage::{prepare_receive_dir, Cache, PublishAction, Receiver};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,36 +15,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// `build_manifest` + normalisasi NFC nama entri (sisi PENGIRIM, WS-21 TIKET).
-/// Urutan entri tetap, jadi `SourceSet` (indeks -> jalur asli) dan `hashes` tetap
-/// cocok; manifest divalidasi ulang (tabrakan setelah NFC = `InvalidInput`).
+/// Validate canonical names before hashing file content. SourceSet still
+/// opens each file by its original native path and index.
 #[cfg(test)]
 pub(super) fn build_nfc(
     paths: &[PathBuf],
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
-    build_nfc_checked(paths, &mut |_, _| Ok(()))
+    build_nfc_checked(paths, &mut |_, _| Ok(()), |_| Ok(()))
 }
 
-fn build_nfc_checked(
+pub(super) fn build_nfc_checked(
     paths: &[PathBuf],
     check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+    check_manifest: impl FnOnce(&ValidatedManifest) -> io::Result<()>,
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
-    let (manifest, hashes, source) = transfer_manifest::build_manifest_checked(paths, check)?;
-    if manifest.entries().iter().all(|e| e.path.is_ascii()) {
-        return Ok((manifest, hashes, source));
-    }
-    let entries = manifest
-        .entries()
-        .iter()
-        .map(|e| ManifestEntry {
-            path: nfc(&e.path),
-            kind: e.kind,
-            size: e.size,
-        })
-        .collect();
-    let manifest = transfer_manifest::validate(entries)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
-    Ok((manifest, hashes, source))
+    transfer_manifest::build_manifest_checked(paths, check, Some(nfc), check_manifest)
 }
 
 // ------------------------------------------------------------------ pembantu
@@ -134,30 +117,57 @@ impl XferPart {
             self.manifest_queue.push_back((offer, paths, cancel));
             return;
         }
-        let counters = Arc::new(Mutex::new((0u32, 0u64)));
+        let counters = Arc::new(Mutex::new(super::PreparationProgress::default()));
         self.workers.insert(offer, counters.clone());
         let clipboard = m.purpose == Purpose::Clipboard;
+        let file_limit = cx
+            .route_class(m.peer)
+            .map(|route| (route, self.limits.max_file_bytes(route)));
         let quota = self.cache_quota.min(MAX_TOTAL_BYTES);
         cx.spawn(
             "xfer-manifest",
             Box::new(move |tx| {
-                let res = build_nfc_checked(&paths, &mut |entries, bytes| {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(cancelled());
-                    }
-                    if clipboard && (entries != 0 || bytes != 0) {
-                        let mut p = counters.lock().unwrap_or_else(|e| e.into_inner());
-                        p.0 += entries;
-                        p.1 += bytes;
-                        if p.0 as usize > transfer_manifest::MAX_ENTRIES || p.1 > quota {
+                let res = build_nfc_checked(
+                    &paths,
+                    &mut |entries, bytes| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(cancelled());
+                        }
+                        if entries != 0 || bytes != 0 {
+                            let mut p = counters.lock().unwrap_or_else(|e| e.into_inner());
+                            p.entries += entries;
+                            p.checked += bytes;
+                            if clipboard
+                                && (p.entries as usize > transfer_manifest::MAX_ENTRIES
+                                    || p.checked > quota)
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "manifest limit",
+                                ));
+                            }
+                        }
+                        Ok(())
+                    },
+                    |manifest| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(cancelled());
+                        }
+                        if let Some((route, limit)) = file_limit {
+                            FileLimitError::check(manifest, route, limit)
+                                .map_err(|e| io::Error::new(io::ErrorKind::FileTooLarge, e))?;
+                        }
+                        let total = manifest.total_file_bytes();
+                        if clipboard && total > quota {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 "manifest limit",
                             ));
                         }
-                    }
-                    Ok(())
-                });
+                        counters.lock().unwrap_or_else(|e| e.into_inner()).total = Some(total);
+                        Ok(())
+                    },
+                );
                 tx.send(Box::new(Job::Manifest { offer, gen, res }));
             }),
         );
@@ -309,6 +319,30 @@ impl XferPart {
                         return Err(cancelled());
                     }
                     let manifest = manifest_of(&entries)?;
+                    let mut last = Instant::now();
+                    let mut reported = 0;
+                    let progress = |prepared| {
+                        if flags.is_cancelled() {
+                            return Err(cancelled());
+                        }
+                        if purpose != Purpose::Clipboard
+                            && prepared > reported
+                            && last.elapsed() >= PROGRESS_INTERVAL
+                        {
+                            if !tx.send(Box::new(Job::Preparing {
+                                offer,
+                                peer,
+                                gen,
+                                attempt,
+                                prepared,
+                            })) {
+                                return Err(cancelled());
+                            }
+                            last = Instant::now();
+                            reported = prepared;
+                        }
+                        Ok(())
+                    };
                     if purpose == Purpose::Clipboard {
                         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.is_none() {
@@ -317,7 +351,14 @@ impl XferPart {
                         let c = guard.as_mut().expect("dibuka di atas");
                         let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
                         drop(guard);
-                        match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
+                        match Receiver::begin_with_progress(
+                            &dest,
+                            manifest,
+                            hashes,
+                            MAX_TOTAL_BYTES,
+                            |_, _| Ok(()),
+                            progress,
+                        ) {
                             Ok(r) => Ok((r, ReceiveDir::Clipboard(dest))),
                             Err(e) => {
                                 if let Some(c) =
@@ -331,17 +372,21 @@ impl XferPart {
                     } else {
                         let (dir, batches) = ledger.activate(&dir, me)?;
                         for batch in batches {
+                            if flags.is_cancelled() {
+                                return Err(cancelled());
+                            }
                             let _ = sweep_batch(&dir, &batch);
                         }
                         let dest = prepare_receive_dir(&dir)?;
                         let need = volume_need(&dest, manifest.total_file_bytes(), &others);
                         check_free_space(&dest, need)?;
-                        let r = Receiver::begin_recorded(
+                        let r = Receiver::begin_with_progress(
                             &dest,
                             manifest,
                             hashes,
                             MAX_TOTAL_BYTES,
                             |name, id| ledger.note(&dir, me, &dest, name, id()?),
+                            progress,
                         )?;
                         Ok((r, ReceiveDir::Files(dest)))
                     }
@@ -365,6 +410,14 @@ impl XferPart {
         let Some(pos) = run.receiver.as_ref().map(|r| r.position()) else {
             return;
         };
+        let Some(start) = run.start.as_mut().filter(|s| s.attempt == attempt) else {
+            return;
+        };
+        if run.answered || start.flags.is_cancelled() {
+            return;
+        }
+        // The peer cannot initiate data I/O before receiving our answer.
+        start.at = cx.now();
         run.answered = true;
         let wire = transfer_channel::resume_to_wire(pos);
         let eff = self.mgr.receiver_ready(cx.now(), offer, attempt, Ok(wire));
@@ -396,16 +449,25 @@ impl XferPart {
             .as_ref()
             .map(|s| s.flags.cancel.clone())
             .unwrap_or_default();
+        // Initial publication has one action per top-level entry. A conflict
+        // retry includes only the decisions submitted in this round.
+        let saving = Arc::new(super::SaveRound::new(actions.len() as u32));
+        run.saving = Some(saving.clone());
+        self.watch.remove(&offer);
         cx.spawn(
             "xfer-publish",
             Box::new(move |tx| {
-                let res = receiver.publish_entries(&actions, || {
-                    if cancel.load(Ordering::SeqCst) {
-                        Err(cancelled())
-                    } else {
-                        Ok(())
-                    }
-                });
+                let res = receiver.publish_with_progress(
+                    &actions,
+                    || {
+                        if cancel.load(Ordering::SeqCst) {
+                            Err(cancelled())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |n| saving.processed.store(n, Ordering::Relaxed),
+                );
                 tx.send(Box::new(Job::Published {
                     cancel,
                     generation,
@@ -427,10 +489,25 @@ impl XferPart {
         reason: crate::transfer_mgr::CleanupReason,
     ) {
         use crate::transfer_mgr::CleanupReason::Completed;
+        self.watch.remove(&offer);
         self.parked.retain(|p| p.offer != offer);
         // Manifest relay tidak dibutuhkan lagi; Meta tetap hidup selama tampilan (prune).
         if let Some(m) = self.meta.get_mut(&offer) {
             m.entries = None;
+            // A scan failure or cancellation before TransferOffer leaves no
+            // transfer to cancel at the destination, only a reserved folder.
+            if m.pending_placement
+                .take()
+                .is_some_and(|session| cx.binding(peer).is_some_and(|b| b.generation() == session))
+            {
+                let _ = cx.send(
+                    peer,
+                    Message::FolderDrag {
+                        offer,
+                        event: FolderGesture::Cancel,
+                    },
+                );
+            }
         }
         let purpose = self.meta.get(&offer).map(|m| m.purpose);
         if let Some(mut run) = self.run.remove(&offer) {

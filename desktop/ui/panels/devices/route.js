@@ -1,7 +1,12 @@
-// The engine chooses the lease timing. A conservative slow classification
-// alone does not establish that a Tailscale relay is in use.
+// Control uses a longer lease on all Tailscale connections so a relay
+// change can be tolerated. Only the path reported for this socket can
+// distinguish a relay from a direct connection.
+function slowerPath(route) {
+  return route?.class === "slow" && (route.kind !== "tailscale" || route.direct === false);
+}
+
 export function routeLabel(route) {
-  const slow = route.class === "slow";
+  const slow = slowerPath(route);
   const kind = route.kind;
   let label;
   if (kind === "lan") label = "Direct on local network (LAN)";
@@ -12,7 +17,7 @@ export function routeLabel(route) {
       route.direct === false ? "Relayed via Tailscale" : "Tailscale";
   } else label = "Connected";
   if (slow) label += " · slow route";
-  else if (route.class === "fast" || route.class === "cepat") label += " · fast";
+  else if (kind !== "tailscale" && (route.class === "fast" || route.class === "cepat")) label += " · fast";
   if (Number.isInteger(route.rtt_ms) && route.rtt_ms > 0) label += ` · round trip ≤ ${route.rtt_ms} ms`;
   return label;
 }
@@ -22,7 +27,7 @@ export function slowRouteNotice(notify, now = Date.now) {
   let next = 0;
   let pending = false;
   return peers => {
-    const slow = new Set((peers ?? []).filter(p => p.online && !p.pending_pair && p.route?.class === "slow").map(p => p.id));
+    const slow = new Set((peers ?? []).filter(p => p.online && !p.pending_pair && slowerPath(p.route)).map(p => p.id));
     const at = now();
     if (!slow.size) pending = false;
     else if (at >= next && [...slow].some(id => !active.has(id))) pending = true;

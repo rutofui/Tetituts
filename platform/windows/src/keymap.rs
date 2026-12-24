@@ -4,11 +4,13 @@
 /// Awalan byte tinggi untuk scan code extended (`0xe0xx`).
 pub const EXTENDED_PREFIX: u16 = 0xe0;
 
-// Print Screen can report different scan codes depending on held modifiers. F13–F24
-// open shortcuts on extended keyboards even when the hook reports no usable scan code.
+// Print Screen and Pause both change encoding with modifiers. Pause
+// uses an E1 sequence that KEYEVENTF_EXTENDEDKEY cannot represent.
+// https://learn.microsoft.com/windows/win32/inputdev/about-keyboard-input
 #[cfg(any(windows, test))]
 pub(crate) fn virtual_key(usage: u16) -> Option<u16> {
     match usage {
+        0x48 => Some(0x13),                // VK_PAUSE
         0x46 => Some(0x2c),                // VK_SNAPSHOT
         0x68..=0x73 => Some(usage + 0x14), // VK_F13..=VK_F24
         _ => None,
@@ -18,6 +20,8 @@ pub(crate) fn virtual_key(usage: u16) -> Option<u16> {
 pub(crate) fn usage_for_virtual_key(vk: u32) -> Option<u16> {
     match vk {
         0x2c => Some(0x46),
+        0x13 | 0x03 => Some(0x48), // VK_PAUSE or Ctrl+Pause (VK_CANCEL)
+        0x90 => Some(0x53),        // VK_NUMLOCK
         0x7c..=0x87 => Some(vk as u16 - 0x14),
         _ => None,
     }
@@ -50,6 +54,12 @@ pub fn scan_code(usage: u16) -> Option<u16> {
             0x48, 0x49, 0x52, 0x53, 0x56, 0xe05d,
         ][usize::from(usage - 0x53)],
         0x67 => 0x59,
+        0x68..=0x72 => usage - 4, // F13–F23
+        // F24 shares 0x76 with an input-mode key. Only trust VK_F24.
+        0x85 => 0x7e, // Keypad comma
+        0x87..=0x8c => [0x73, 0x70, 0x7d, 0x79, 0x7b, 0x5c][usize::from(usage - 0x87)],
+        0x92 => 0x78, // Katakana
+        0x93 => 0x77, // Hiragana
         0xe0..=0xe7 => {
             [0x1d, 0x2a, 0x38, 0xe05b, 0xe01d, 0x36, 0xe038, 0xe05c][usize::from(usage - 0xe0)]
         }
@@ -60,6 +70,13 @@ pub fn scan_code(usage: u16) -> Option<u16> {
 /// Modifier (halaman keyboard 0xe0..=0xe7) tidak diulang otomatis oleh keyboard.
 pub fn is_modifier(usage: u16) -> bool {
     (0xe0..=0xe7).contains(&usage)
+}
+
+/// Hold letters and navigation keys for repeat. A toggle, screenshot
+/// or input-mode switch must only fire once per physical press.
+#[cfg(any(windows, test))]
+pub(crate) fn repeats(usage: u16) -> bool {
+    !is_modifier(usage) && !matches!(usage,0x39|0x46..=0x48|0x53|0x88|0x8a..=0x8b|0x90..=0x94)
 }
 
 /// Pecah scan code menjadi `(byte rendah, extended)`.
@@ -96,7 +113,7 @@ mod tests {
 
     #[test]
     fn unmapped_keys_return_none() {
-        for usage in [0x00, 0x01, 0x32, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
+        for usage in [0x00, 0x01, 0x32, 0x48, 0x66, 0x73, 0x74, 0xdf, 0xe8, 0xffff] {
             assert_eq!(scan_code(usage), None, "{usage:#x}");
         }
     }
@@ -109,13 +126,25 @@ mod tests {
 
     #[test]
     fn virtual_keys_round_trip_for_screenshot_and_extended_function_keys() {
-        for usage in [0x46].into_iter().chain(0x68..=0x73) {
+        for usage in [0x46, 0x48].into_iter().chain(0x68..=0x73) {
             assert_eq!(
                 usage_for_virtual_key(u32::from(virtual_key(usage).unwrap())),
                 Some(usage)
             );
         }
         assert_eq!(usage_for_virtual_key(0x2a), None);
+    }
+
+    #[test]
+    fn extended_layout_toggle_keys_do_not_repeat() {
+        for usage in [
+            0x39, 0x46, 0x47, 0x48, 0x53, 0x88, 0x8a, 0x8b, 0x92, 0x93, 0xe1,
+        ] {
+            assert!(!repeats(usage));
+        }
+        for usage in [0x4, 0x2a, 0x52, 0x85, 0x87, 0x89] {
+            assert!(repeats(usage));
+        }
     }
 
     #[test]

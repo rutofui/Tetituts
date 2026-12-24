@@ -1,9 +1,9 @@
-import { deviceLabel } from "../lib/device-label.js";
+import { connectionIssue, deviceLabel } from "../lib/device-label.js";
 import { displayIndex } from "../lib/displays.js";
 import { broadcastReceivers, sessionView } from "../lib/session.js";
-import { needsWaylandEdge, waylandCaptureReason } from "../lib/control.js";
+import { captureFailed, captureIssue, missingControlPermission, needsWaylandEdge, waylandCaptureReason } from "../lib/control.js";
 import { matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
-import { preventRepeatedEnter } from "../lib/dom.js";
+import { element } from "../lib/dom.js";
 
 const MODES = [
   ["keyboard", "Keyboard"],
@@ -21,34 +21,37 @@ function lostMonitorText(p) {
 }
 
 export function unavailableReason(p) {
-  if (p.pending_pair) return "Finish pairing first";
-  if (!p.online) return "Disconnected";
+  const issue = connectionIssue(p);
+  if (issue) return issue;
   const missing = [];
   if (!p.their_perms?.control) missing.push("control");
   if (!p.their_perms?.broadcast) missing.push("broadcasting");
-  if (missing.length) return `Allow ${missing.join(" and ")} for this computer on ${p.name}.`;
+  if (missing.length) return `Allow ${missing.join(" and ")} for this computer on ${p.name}. Open Workspace → Devices → Permissions and settings there.`;
+  if (Array.isArray(p.caps) && (!p.caps.includes("control_target") ||
+      (!p.caps.includes("broadcast_target") && (p.session || !p.caps.includes("pointer_absolute")))))
+    return `${p.name} cannot receive Broadcast in this session. Check input access on that computer.`;
   if (!p.monitors?.length) return "No monitor detected";
   return null;
 }
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
-  const el = (tag, text, attrs = {}) => {
-    const e = doc.createElement(tag);
-    if (text !== undefined) e.textContent = text;
-    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-    return e;
-  };
+  const el = (tag, text, attrs) => element(doc, tag, attrs, text);
 
   const labeledState = (s) => s && { ...s, peers: (s.peers ?? []).map((p) => ({ ...p, name: deviceLabel(s, p.id) })) };
   let state = labeledState(ctx.state?.get?.());
-  const chosen = new Map(); // peer -> ID monitor stabil; null bila perlu dipilih kembali
+  // A monitor ID stays meaningful across list reordering within one connection.
+  const chosen = new Map();
+  const choose = (p, monitor) => chosen.set(p.id, { monitor, session: p.session });
+  const needsReview = p => p.online && chosen.get(p.id)?.monitor === null;
+  const reviewHint = p => chosen.get(p.id)?.reconnected && p.monitors?.length
+    ? `${p.name} reconnected. Select a monitor again or deselect the device.`
+    : lostMonitorText(p);
   let mode = "both";
-  // "Dikeluarkan" = peer yang broadcast_start-nya BERHASIL dari panel ini (started) DAN pernah
-  // terlihat di focus.members Broadcast ini (seen), lalu hilang darinya. Ingatan lokal, hanya tampilan.
+  // Mark a device as removed only if it was requested and then seen receiving input.
   let started = new Set();
   const seen = new Set();
-  let busy = false;
+  let busy = null;
   let message = "";
   let lastLost = ""; // pengumuman monitor hilang terakhir
   let lostNotice = 0; // identitas pemberitahuan shell untuk pengumuman itu
@@ -64,29 +67,54 @@ export function mount(root, ctx) {
   let wasActive = active();
   let waiting = null;
   let previousEnd = 0;
-  let cancelling = false;
+  // A successful stop command only queues the stop. Wait for the controller's
+  // completion before another start can reuse the old completion counter.
+  const showStop = () => active() || !!waiting && (!waiting.stopping || !busy || busy.expired);
   const finished = () => (state?.broadcast_finished ?? 0) > previousEnd;
-  let attempt = 0;
+  const ownsStop = () => !dead && active() && sessionView(state, ctx.os).kind === "broadcast";
 
   // Anggota yang bisa dikirim: dipilih DAN masih tersedia.
   const selectedTargets = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p))
-    .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id)) }));
-  const canStart = (targets) => state?.me?.controller === true && !state.session_blocked && !state.controlled_by?.peer && !busy && !waiting && !active()
-    && !needsWaylandEdge(state) && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
+    .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id).monitor) }));
+  function startBlock() {
+    if (state?.session_blocked) return "Broadcast needs an active, unlocked desktop.";
+    if (state?.controlled_by?.peer || state?.shared_controllers?.length) return "Take back control before starting Broadcast.";
+    const issue = captureIssue(state);
+    if (issue) return issue;
+    if (needsWaylandEdge(state)) return waylandCaptureReason(state) ||
+      "Wayland needs an active input session. Cross a connected screen edge before starting Broadcast.";
+    const permission = missingControlPermission(state, ctx.os);
+    if (permission) return `Allow ${permission} on this Mac before starting Broadcast.`;
+    if (Array.isArray(state?.backends?.caps) && !state.backends.caps.includes("control_source"))
+      return "This computer cannot capture input. Check system permissions before starting Broadcast.";
+    return "";
+  }
+  const canStart = (targets) => state?.me?.controller === true && !startBlock() && !busy && !waiting && !active()
+    && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
-  function say(t) {
+  let lastAnnouncement = "";
+  let delayNotice;
+  function clearDelay() {
+    if (delayNotice) ctx.dismiss_notice?.(delayNotice);
+    delayNotice = null;
+  }
+  function say(t, delay = false) {
     if (dead) return;
+    clearDelay();
     message = t;
-    ctx.notify?.(t);
-    msgLive.textContent = msgLive.textContent === t ? `${t}\u00a0` : t;
+    const notice = ctx.notify?.(t);
+    if (delay) delayNotice = notice;
+    // Starting a retry clears the visible error before the next reply.
+    lastAnnouncement = lastAnnouncement === t ? `${t}\u00a0` : t;
+    msgLive.textContent = lastAnnouncement;
     render();
   }
   function forget() {
-    ++attempt;
-    cancelling = false;
-    clearTimeout(waiting);
-    waiting = null;
+    clearDelay();
+    clearTimeout(busy?.timer);
+    clearTimeout(waiting?.timer);
+    busy = waiting = null;
     started.clear();
     seen.clear();
   }
@@ -95,7 +123,7 @@ export function mount(root, ctx) {
   // tombol Mulai: berubah bila monitor terakhir ikut hilang, hilang bila pengguna sudah
   // memilih monitor pengganti atau membatalkan pilihan perangkat.
   function refreshLost() {
-    const lostNow = active() ? "" : peers().filter((p) => p.online && chosen.get(p.id) === null).map(lostMonitorText).join(" ");
+    const lostNow = active() ? "" : peers().filter(needsReview).map(reviewHint).join(" ");
     if (lostNow && lostNow !== lastLost) {
       message = lostNow;
       lostNotice = ctx.notify?.(message) ?? 0;
@@ -108,64 +136,86 @@ export function mount(root, ctx) {
     lastLost = lostNow;
   }
 
-  async function call(cmd, args) {
-    if (dead) return false;
-    busy = true;
-    render();
-    try {
-      await ctx.ipc.invoke(cmd, args);
-      if (dead) return false;
-      busy = false;
-      return true;
-    } catch (e) {
-      if (dead) return false;
-      busy = false;
-      say(`Failed: ${e?.message ?? e?.code ?? "unknown error"}`);
-      return false;
-    }
-  }
-
-  function start() {
+  async function start() {
     const targets = selectedTargets();
     if (dead || !canStart(targets)) return;
     forget();
     previousEnd = state?.broadcast_finished ?? 0;
-    const token = attempt;
-    void call("broadcast_start", { members: targets, mode }).then((ok) => {
-      if (dead || !ok) return;
-      if (token !== attempt) return render();
-      message = "";
-      started = new Set(targets.map((m) => m.peer));
-      // The command only acknowledges the request. Until focus arrives, do
-      // not offer a second start or label anyone as receiving input.
-      if (!active()) {
-        if (finished()) {
-          forget();
-          message = "No active Broadcast.";
-          return render();
-        }
-        waiting = setTimeout(() => {
-          if (dead || token !== attempt) return;
-          forget();
-          say("No active Broadcast was confirmed. Check the devices before trying again.");
-        }, 5000);
-        waiting.unref?.();
-      }
-      render();
+    const members = targets.map(target => {
+      const { session, monitor } = chosen.get(target.peer);
+      return session ? { ...target, review: { session, monitor_id: monitor } } : target;
     });
+    // An IPC acknowledgement can lag behind the first focus change, or
+    // never arrive. Let the user cancel from dispatch until the engine
+    // reports a session or a terminal decision. Never start automatically.
+    const request = waiting = {};
+    started = new Set(targets.map(m => m.peer));
+    message = "";
+    request.timer = setTimeout(() => {
+      if (waiting === request && !busy) {
+        say("Still waiting for confirmation. Choose Cancel Broadcast to stop the request.", true);
+      }
+    }, 5000);
+    request.timer.unref?.();
+    render();
+    try {
+      await ctx.ipc.invoke("broadcast_start", { members, mode });
+    } catch (e) {
+      if (waiting !== request) return;
+      // A validation error never reached the controller, so no completion
+      // counter will follow. Account for either order of the two replies.
+      if (request.stopping) {
+        forget();
+        say("Broadcast cancelled.");
+      } else if (busy && !busy.expired) request.rejected = true;
+      else {
+        forget();
+        say(`Failed: ${e?.message ?? e?.code ?? "unknown error"}`);
+      }
+    }
   }
 
-  function stop() {
-    if (dead || busy) return;
-    const token = attempt;
-    void call("broadcast_stop").then((ok) => {
-      if (dead || !ok) return;
-      if (token !== attempt) return render();
-      forget();
-      cancelling = !active();
-      message = "Stop requested.";
+  async function stop() {
+    if (dead || (!active() && !waiting) || (busy && !busy.expired)) return;
+    clearTimeout(waiting?.timer);
+    clearDelay();
+    const request = busy = {
+      expired: false, finished: state?.broadcast_finished ?? 0, recovering: true, label: "Stopping Broadcast…",
+    };
+    message = request.label;
+    request.timer = setTimeout(() => {
+      if (busy !== request) return;
+      if (waiting?.rejected) {
+        forget();
+        return say("Broadcast cancelled.");
+      }
+      request.expired = true;
+      say("Stop not confirmed. Check the other devices and try stopping Broadcast again.", true);
+      // A terminal snapshot may have been missed. Recheck once without
+      // sending another command. A newer state event wins over this read.
+      ctx.state?.refresh?.().catch(() => {});
+    }, 5000);
+    request.timer.unref?.();
+    render();
+    try {
+      await ctx.ipc.invoke("broadcast_stop");
+      if (busy !== request) return;
+      if (waiting?.rejected) {
+        forget();
+        return say("Broadcast cancelled.");
+      }
+      if (waiting) waiting.stopping = true;
+      started.clear();
+      seen.clear();
+      if (!request.expired) message = "Stop requested. Waiting for Broadcast to end.";
       render();
-    });
+    } catch (e) {
+      if (busy !== request) return;
+      clearTimeout(request.timer);
+      busy = null;
+      if (waiting?.rejected) forget();
+      say(`Failed: ${e?.message ?? e?.code ?? "unknown error"}`);
+    }
   }
 
   function memberStatus(p, member) {
@@ -189,7 +239,8 @@ export function mount(root, ctx) {
     box.checked = active() ? !!member : chosen.has(p.id);
     if ((!ready && !chosen.has(p.id)) || active() || busy || waiting) box.setAttribute("disabled", "");
     box.addEventListener("change", (e) => {
-      if (e.target.checked && ready) chosen.set(p.id, p.monitors[0].id);
+      if (dead || !root.contains(box) || active() || busy || waiting) return;
+      if (e.target.checked && ready) choose(p, p.monitors[0].id);
       else chosen.delete(p.id);
       refreshLost();
       render();
@@ -205,11 +256,12 @@ export function mount(root, ctx) {
       li.append(el("span", detail, { id, class: "member-status" }));
       box.setAttribute("aria-describedby", id);
     }
-    if (member && !Number.isInteger(member.monitor)) return li;
+    // Offline snapshots can carry the previous connection's monitors.
+    if (!p.online || p.pending_pair || (member && !Number.isInteger(member.monitor))) return li;
 
     const sel = el("select", undefined, { "aria-label": `Monitor for ${p.name}`, "data-fk": `b:${p.id}|monitor` });
     const cur = member ? member.monitor : chosen.has(p.id)
-      ? (p.monitors ?? []).findIndex((m) => m.id === chosen.get(p.id)) : 0;
+      ? (p.monitors ?? []).findIndex((m) => m.id === chosen.get(p.id).monitor) : 0;
     if (cur < 0) sel.append(el("option", "Select a monitor…", { value: "", disabled: "", selected: "" }));
     (p.monitors ?? []).forEach((m, i) => {
       // The IPC target is peer-local. The label matches Show monitor numbers.
@@ -222,8 +274,9 @@ export function mount(root, ctx) {
     sel.value = cur < 0 ? "" : String(cur);
     if (!ready || active() || busy || waiting || !chosen.has(p.id)) sel.setAttribute("disabled", "");
     sel.addEventListener("change", (e) => {
+      if (dead || !root.contains(sel) || !ready || active() || busy || waiting || !e.target.value) return;
       const monitor = p.monitors?.[Number(e.target.value)];
-      if (chosen.has(p.id) && monitor) { chosen.set(p.id, monitor.id); refreshLost(); render(); }
+      if (chosen.has(p.id) && monitor) { choose(p, monitor.id); refreshLost(); render(); }
     });
     if (sel.children.length) li.append(sel);
     return li;
@@ -242,7 +295,7 @@ export function mount(root, ctx) {
   const body = el("div");
   const msgLive = el("p", "", { "aria-live": "polite", "data-role": "message" });
   const support = el("span", "", { "data-role": "support", "data-support": "broadcast" });
-  const frame = [el("h2", "Broadcast"), support, stateLive, ctrlHint, body, msgLive];
+  const frame = [support, stateLive, ctrlHint, body, msgLive];
   const setText = (e, t) => { if (e.textContent.replace(/\u00a0$/, "") !== t) e.textContent = t; };
   let lastSig = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang kerangka lagi
@@ -255,11 +308,12 @@ export function mount(root, ctx) {
     // N3-2: fokus di luar panel ini bukan urusan panel ini.
     const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     draw();
+    ctx.updateBroadcastStop?.();
     if (!key) return;
     const all = [...root.querySelectorAll("[data-fk]")];
     let b = all.find((e) => e.getAttribute("data-fk") === key);
     if (!b || b.hidden || b.hasAttribute("disabled")) {
-      b = (active() && sessionReturn()) || all.find((e) => e.getAttribute("data-fk") === (active() || waiting ? "stop" : "start"));
+      b = (active() && sessionReturn()) || all.find((e) => e.getAttribute("data-fk") === (showStop() ? "stop" : "start"));
     }
     if (b && doc.activeElement !== b) b.focus?.({ preventScroll: true });
   }
@@ -279,17 +333,18 @@ export function mount(root, ctx) {
     stateLive.hidden = active() && sessionReturn()?.hidden === false && (!started.size || started.size === count);
     setText(stateLive, active()
       ? [status, inputName, started.size ? `${started.size} requested` : ""].filter(Boolean).join(" · ")
+      : waiting?.stopping ? "Stopping Broadcast…"
       : waiting ? "Waiting for the devices to join Broadcast…"
       : "Send keyboard or mouse input to multiple computers at once.");
     ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
     // Snapshot yang tidak mengubah isi tidak membangun ulang kontrol (dropdown terbuka, klik, fokus aman).
     const displays = displayIndex(state);
-    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.monitors,
+    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.session, unavailableReason(p), p.monitors,
       p.monitors?.map(m => displays.number(p.id, m.id))]),
       state?.me?.controller, state?.controlled_by?.peer, !!state?.session_blocked, !!sessionReturn(),
-      needsWaylandEdge(state), waylandCaptureReason(state),
-      active() ? state.focus : null, [...chosen], mode, busy, !!waiting, [...started], [...seen]]);
+      startBlock(),
+      active() ? state.focus : null, [...chosen], mode, !!busy, !!busy?.expired, !!waiting, !!waiting?.stopping, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
 
@@ -307,7 +362,7 @@ export function mount(root, ctx) {
     const confirmed = new Map(members().filter(m => receivers.has(m.peer)).map(m => [m.peer, m]));
     ps.forEach((p, index) => list.append(row(p, confirmed.get(p.id), index, displays)));
     const targetsCard = el("section", undefined, { class: "panel-group", "aria-labelledby": "bc-targets" });
-    targetsCard.append(el("h3", "Target devices", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
+    targetsCard.append(el("h2", "Target devices", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
     if (ps.length && ps.every(p => !p.online) && !active() && !waiting) {
       const devices = el("button", "Open Devices", { type: "button", "data-fk": "devices" });
       devices.addEventListener("click", () => ctx.show("devices"));
@@ -323,29 +378,30 @@ export function mount(root, ctx) {
     if (!currentMode) modeSel.append(el("option", "Unknown", { value: "" }));
     modeSel.value = currentMode ?? "";
     if (active() || busy || waiting) modeSel.setAttribute("disabled", "");
-    modeSel.addEventListener("change", (e) => { mode = e.target.value; render(); });
+    modeSel.addEventListener("change", (e) => {
+      if (dead || !root.contains(modeSel) || active() || busy || waiting || !MODES.some(([v]) => v === e.target.value)) return;
+      mode = e.target.value;
+      render();
+    });
     const modeField = el("div", undefined, { class: "broadcast-mode" });
     modeField.append(el("label", "Input to broadcast", { for: "bc-mode" }), modeSel);
 
     // aria-disabled, bukan disabled: tombol tetap bisa difokus sehingga fokus keyboard tidak jatuh ke body.
     const off = (b) => b.getAttribute("aria-disabled") === "true";
     const targets = selectedTargets();
-    const startLabel = canStart(targets) || (busy && !active() && !waiting)
+    const startLabel = canStart(targets)
       ? `Start ${inputName.toLowerCase()} broadcast to ${targets.length} device${targets.length === 1 ? "" : "s"}`
       : "Start broadcast";
     const go = el("button", startLabel, { type: "button", "data-action": "start", "data-fk": "start" });
-    go.hidden = active() || !!waiting;
-    if (busy && !go.hidden) go.setAttribute("aria-busy", "true");
+    go.hidden = showStop();
     if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
     // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
-    const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
+    const lostSel = peers().filter(needsReview);
     const unavailable = peers().filter((p) => chosen.has(p.id) && unavailableReason(p));
+    const block = startBlock();
     const why = active() || busy || waiting || state?.me?.controller !== true ? ""
-      : state.session_blocked ? "Wait for this computer to unlock before starting Broadcast."
-      : state?.controlled_by?.peer ? "Take back control before starting Broadcast."
-      : needsWaylandEdge(state) && targets.length ? waylandCaptureReason(state) ||
-        "Wayland needs an active input session. Cross a connected screen edge before starting Broadcast."
-      : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
+      : block && (targets.length || !needsWaylandEdge(state) || captureIssue(state)) ? block
+      : lostSel.length ? lostSel.map(reviewHint).join(" ")
       : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
       : targets.length ? ""
       : !peers().length ? "Pair a device first, then select it here."
@@ -354,14 +410,12 @@ export function mount(root, ctx) {
     const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
     whyEl.hidden = !why;
     if (why) go.setAttribute("aria-describedby", "bc-start-why");
-    go.addEventListener("keydown", preventRepeatedEnter);
-    go.addEventListener("click", () => { if (sig === lastSig && !off(go)) start(); });
+    go.addEventListener("click", () => { if (sig === lastSig && root.contains(go) && !off(go)) start(); });
     const no = el("button", waiting ? "Cancel Broadcast" : "Stop Broadcast", { type: "button", "data-action": "stop", "data-fk": "stop" });
-    no.hidden = !active() && !waiting;
-    if (busy && !no.hidden) no.setAttribute("aria-busy", "true");
-    if (no.hidden || busy) no.setAttribute("aria-disabled", "true");
-    no.addEventListener("keydown", preventRepeatedEnter);
-    no.addEventListener("click", () => { if (sig === lastSig && !off(no)) stop(); });
+    no.hidden = !showStop();
+    if (busy && !busy.expired && !no.hidden) no.setAttribute("aria-busy", "true");
+    if (no.hidden || (busy && !busy.expired)) no.setAttribute("aria-disabled", "true");
+    no.addEventListener("click", () => { if (sig === lastSig && root.contains(no) && !off(no)) stop(); });
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go);
     // The shell's return button is still hidden before the first snapshot.
@@ -384,11 +438,16 @@ export function mount(root, ctx) {
     review.hidden = !destinations.length;
     const title = active() ? `Receiving input (${count})` : `Review selection (${chosen.size})`;
     if (active() && count) controlsCard.setAttribute("data-broadcast-live", "");
-    controlsCard.append(el("h3", title, { id: "bc-review", class: "group-title", "data-icon": "broadcast" }), modeField, review);
+    controlsCard.append(el("h2", title, { id: "bc-review", class: "group-title", "data-icon": "broadcast" }), modeField, review);
     if (destinations.length && currentMode !== "pointer") {
       controlsCard.append(el("p", "Avoid typing passwords while broadcasting.", { class: "broadcast-caution" }));
     }
     controlsCard.append(actions, whyEl);
+    if (why && why === captureIssue(state) && captureFailed(state)) {
+      const retry = el("button", "Open input settings", { type: "button", "data-fk": "capture", "data-action": "capture" });
+      retry.addEventListener("click", () => { if (sig === lastSig && !dead) ctx.show("settings", { capture: true }); });
+      controlsCard.append(retry);
+    }
 
     const grid = el("div", undefined, { class: "broadcast-grid" });
     grid.append(targetsCard, controlsCard);
@@ -397,10 +456,12 @@ export function mount(root, ctx) {
 
   render();
   return {
+    stopActive: () => ownsStop() ? stop() : undefined,
+    pendingStop: () => busy && ownsStop() ? busy : null,
     update(s) {
       if (dead) return;
       state = labeledState(s);
-      for (const [id, mon] of [...chosen]) {
+      for (const [id, selection] of chosen) {
         const p = peers().find((x) => x.id === id);
         // Never start a smaller broadcast silently after a device is forgotten.
         if (!p && !active()) {
@@ -408,23 +469,35 @@ export function mount(root, ctx) {
           message = "A selected device is no longer paired. Select the broadcast targets again.";
           break;
         } else if (!p) chosen.delete(id);
-        else if (p.online && mon != null && !p.monitors?.some((m) => m.id === mon)) {
-          chosen.set(id, null);
+        else if (!p.online || (selection.session && p.session !== selection.session)) {
+          chosen.set(id, { monitor: null, session: p.session, reconnected: true });
+        } else if (selection.monitor !== null) {
+          if (!p.monitors?.some(m => m.id === selection.monitor)) choose(p, null);
+          else if (!selection.session && p.session) choose(p, selection.monitor);
         }
       }
       refreshLost();
       if (active()) {
-        clearTimeout(waiting);
+        // Two broadcasts can appear in consecutive snapshots without
+        // an idle frame. Never apply an earlier stop to the new session.
+        if ((busy && (state.broadcast_finished ?? 0) > busy.finished) || (waiting && finished())) {
+          forget();
+          message = "";
+        }
+        clearTimeout(waiting?.timer);
         waiting = null;
-        if (!wasActive) message = "";
+        if (!wasActive && !busy) {
+          clearDelay();
+          message = "";
+        }
         for (const id of broadcastReceivers(state)) seen.add(id);
       } else if (wasActive) {
         forget();
         chosen.clear();
         message = "Broadcast ended.";
-      } else if ((waiting || cancelling) && finished()) {
+      } else if (waiting && finished()) {
         // A quick denial can start and end between two engine snapshots.
-        message = cancelling ? "Broadcast cancelled." : "No active Broadcast.";
+        message = waiting.stopping || busy ? "Broadcast cancelled." : "No active Broadcast.";
         forget();
       }
       wasActive = active();

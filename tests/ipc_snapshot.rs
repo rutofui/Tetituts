@@ -179,16 +179,20 @@ fn settings() -> Settings {
         PathBuf::from("/Users/ahmad/Tetituts"),
     );
     s.controller = true;
-    s.experimental.ble = true;
+    s.integrations.ble = true;
     s
 }
 
 fn transfers() -> Vec<TransferView> {
     vec![
         TransferView {
+            preparation: None,
+            destination_progress: None,
+            saving: None,
             review: None,
             offer: OFFER_A,
             peer: WIN,
+            counterparty: None,
             direction: TransferDirection::Send,
             label: "report.pdf and 2 other files".into(),
             done: 52_428_800,
@@ -204,9 +208,13 @@ fn transfers() -> Vec<TransferView> {
             can_drag: false,
         },
         TransferView {
+            preparation: None,
+            destination_progress: None,
+            saving: None,
             review: None,
             offer: OFFER_B,
             peer: MAC,
+            counterparty: None,
             direction: TransferDirection::Receive,
             label: "photos".into(),
             done: 0,
@@ -243,6 +251,7 @@ fn app_state() -> AppState {
     let mut st = AppState::new(me, os_permissions(), settings());
     st.peers = vec![
         PeerView {
+            session: None,
             edge_session: None,
             id: WIN,
             name: "Office PC".into(),
@@ -277,6 +286,7 @@ fn app_state() -> AppState {
             connecting: false,
         },
         PeerView {
+            session: None,
             edge_session: None,
             id: MAC,
             name: "Mac Mini".into(),
@@ -363,6 +373,12 @@ fn app_state() -> AppState {
         attempts_left: 2,
         closed_reason: None,
         awaiting_decision: false,
+        incoming_attempt: None,
+        preferred_attempt: None,
+        outgoing_status: None,
+        incoming_result: None,
+        incoming_review: None,
+        outgoing_review: None,
     };
     st.support = vec![
         SupportCell {
@@ -415,7 +431,7 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
                 attempt: 3,
                 name: "Office PC".into(),
                 code: "482913".into(),
-                fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890".into(),
+                fingerprint: "ab12cd34ef567890".repeat(4),
                 initiator: false,
                 supports_requests: false,
             },
@@ -480,6 +496,7 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
             "diagnosis",
             EngineEvent::Diagnosis {
                 endpoint: "192.168.1.20:24832".into(),
+                request_id: None,
                 steps: vec![
                     DiagStep::new("tcp", DiagStatus::Ok, "connected", 3),
                     DiagStep::new("tls", DiagStatus::Failed, "unknown certificate", 41),
@@ -547,13 +564,41 @@ fn snapshot_app_state() {
 }
 
 #[test]
-fn text_result_timeout_roundtrips_as_unconfirmed() {
-    let mut state = app_state();
-    state.clipboard.status = ClipboardStatus::Unconfirmed;
-    let snapshot = to_json(&state);
-    assert_eq!(snapshot["clipboard"]["status"], "unconfirmed");
-    let parsed: AppState = serde_json::from_value(snapshot).unwrap();
-    assert_eq!(parsed.clipboard.status, ClipboardStatus::Unconfirmed);
+fn clipboard_timeouts_distinguish_an_incomplete_fetch_from_an_unconfirmed_send() {
+    for (status, label) in [
+        (ClipboardStatus::Unconfirmed, "unconfirmed"),
+        (ClipboardStatus::TimedOut, "timed_out"),
+    ] {
+        let mut state = app_state();
+        state.clipboard.status = status;
+        let snapshot = to_json(&state);
+        assert_eq!(snapshot["clipboard"]["status"], label);
+        let parsed: AppState = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(parsed.clipboard.status, status);
+    }
+}
+
+#[test]
+fn save_counts_are_local_and_optional() {
+    let mut view = transfers().remove(1);
+    let legacy = to_json(&view);
+    assert!(legacy.get("saving").is_none());
+    let decoded: TransferView = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.saving, None);
+
+    view.state = TransferState::Verified;
+    view.partial = None;
+    view.saving = Some(SaveProgress {
+        processed: 3,
+        total: 8,
+    });
+    let snapshot = to_json(&view);
+    assert_eq!(
+        snapshot["saving"],
+        serde_json::json!({ "processed": 3, "total": 8 })
+    );
+    let decoded: TransferView = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(decoded.saving, view.saving);
 }
 
 #[test]
@@ -569,6 +614,7 @@ fn transfer_phases_and_partial_receipts_preserve_the_private_destination() {
     received.answer_deadline = Some(now + Duration::from_secs(300));
     received.partial = Some(PartialTransfer {
         total: 2,
+        unfinished: Vec::new(),
         entries: vec![EntryResult {
             entry: "a.txt".into(),
             outcome: EntryOutcomeView::Published {
@@ -582,10 +628,20 @@ fn transfer_phases_and_partial_receipts_preserve_the_private_destination() {
     assert!(v.get("answer_deadline").is_none());
     assert!(v.get("saved_dir").is_none());
     assert_eq!(v["partial"]["total"], 2);
+    assert!(v["partial"].get("unfinished").is_none());
     assert_eq!(v["partial"]["entries"][0]["outcome"]["renamed"], "a2.txt");
     let mut back: TransferView = serde_json::from_value(v).unwrap();
     assert_eq!(back.partial, state.transfers[1].partial);
     back.state = TransferState::Cancelled;
+    back.partial
+        .as_mut()
+        .unwrap()
+        .unfinished
+        .push("b.txt".into());
+    let stopped = to_json(&back);
+    assert_eq!(stopped["partial"]["unfinished"][0], "b.txt");
+    assert!(stopped.get("saved_dir").is_none());
+    assert_eq!(back.received_results().unwrap().len(), 1);
     assert_eq!(back.received_results().unwrap()[0].entry, "a.txt");
     back.direction = TransferDirection::Send;
     assert_eq!(back.received_results(), None);
@@ -612,6 +668,26 @@ fn snapshot_app_state_g3() {
 
 /// Bidang aditif G2→G3 bernilai bawaan tidak muncul di JSON, dan JSON lama
 /// (tanpa bidang itu) terurai ke bawaan.
+#[test]
+fn transfer_counterparty_is_optional_and_uses_the_full_device_id() {
+    let mut view = transfers().remove(0);
+    assert!(to_json(&view).get("counterparty").is_none());
+    assert!(serde_json::from_value::<TransferView>(to_json(&view))
+        .unwrap()
+        .counterparty
+        .is_none());
+    view.counterparty = Some(MAC);
+    let json = to_json(&view);
+    assert_eq!(json["counterparty"], hexid::encode(&MAC));
+    assert_eq!(json["peer"], hexid::encode(&WIN));
+    assert_eq!(
+        serde_json::from_value::<TransferView>(json)
+            .unwrap()
+            .counterparty,
+        Some(MAC)
+    );
+}
+
 #[test]
 fn g3_fields_absent_by_default() {
     let v = to_json(&app_state());
@@ -643,6 +719,22 @@ fn snapshot_every_event_variant() {
         check_snapshot(&format!("event_{name}.json"), &render(ev));
     }
     assert_eq!(evs.len(), 8, "satu snapshot per varian EngineEvent");
+}
+
+#[test]
+fn tagged_diagnosis_adds_only_the_request_id() {
+    let (_, mut event) = events()
+        .into_iter()
+        .find(|(name, _)| *name == "diagnosis")
+        .unwrap();
+    let mut expected = to_json(&event);
+    assert!(expected.get("request_id").is_none());
+    let EngineEvent::Diagnosis { request_id, .. } = &mut event else {
+        unreachable!();
+    };
+    *request_id = Some(9_007_199_254_740_991);
+    expected["request_id"] = Value::from(9_007_199_254_740_991_u64);
+    assert_eq!(to_json(&event), expected);
 }
 
 #[test]
@@ -948,6 +1040,7 @@ fn k5_tagged_enums_have_type_field() {
         },
         TransferState::Failed { why: "x".into() },
         TransferState::Cancelled,
+        TransferState::Declined,
     ];
     for s in &states {
         let v = to_json(s);

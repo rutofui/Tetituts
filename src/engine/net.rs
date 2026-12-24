@@ -42,6 +42,7 @@ mod ble_io;
 mod dial;
 mod discovery;
 mod listener;
+mod local;
 mod pair_link;
 mod pairing_flow;
 mod radio;
@@ -55,9 +56,9 @@ use pairing_flow::closed_reason;
 pub(crate) use pairing_flow::{PairedPeer, PairingFlow, PairingOut};
 
 use super::api::{
-    codes, BleStatus, BleView, CandidateSource, CandidateView, DataDialer, DiagStep, Endpoint,
-    EngineError, PairingClosedReason, PairingRequest, PairingView, PeerRoute, TailscaleState,
-    TailscaleView, DEFAULT_PORT,
+    codes, BleStatus, BleView, CandidateSource, CandidateView, DataDialer, DiagStep, DiscoveryView,
+    Endpoint, EngineError, PairingClosedReason, PairingRequest, PairingView, PeerRoute,
+    TailscaleState, TailscaleView, DEFAULT_PORT,
 };
 use super::EvTx;
 use crate::ble_link::{BleLink, LinkOpts, LinkRole};
@@ -87,7 +88,7 @@ use crate::trust::TrustStore;
 use rustls::pki_types::CertificateDer;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -182,7 +183,7 @@ pub(crate) struct NetInit {
     /// Store hidup bersama transport (pencabutan berlaku seketika).
     pub trust: TrustStore,
     pub gate: PairAcceptGate,
-    /// Nama iklan mDNS (nama perangkat + akhiran profil).
+    /// Nama perangkat yang terlihat di pengaturan dan iklan mDNS.
     pub advert_name: String,
     /// 8 hex pertama fingerprint sendiri (`discovery::id8_of`).
     pub own_id8: String,
@@ -204,12 +205,33 @@ pub(crate) struct DialError {
     pub detail: String,
 }
 
+/// One batch of route attempts for one peer. Stop trying more routes when
+/// an incoming session is usable. A handshake already in progress must
+/// finish so both peers can apply the same crossed-dial rule.
+#[derive(Clone, Default)]
+pub(crate) struct DialAttempt(Arc<AtomicBool>);
+
+impl DialAttempt {
+    pub(super) fn stop_retries(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 // ------------------------------------------------------------------ event ke aktor
 
 /// Semua event jaringan ke aktor (`Ev::Net`). Tanpa `Debug` (memuat `Connection`).
 pub(crate) enum NetEvent {
     /// Hasil `Net::set_listening`/pengikatan ulang di thread pendengar (bila terjadi).
     ListenFailed {
+        listener: Arc<AtomicBool>,
         error: io::ErrorKind,
         detail: String,
     },
@@ -223,15 +245,17 @@ pub(crate) enum NetEvent {
     /// Dial kendali berhasil (jabat tangan + pembacaan awal sukses).
     Dialed {
         peer: DeviceId,
+        attempt: DialAttempt,
         target: RouteTarget,
         conn: Connection,
         /// Pesan pertama lawan (`Hello`, atau `Bye` bila ditolak) yang sudah terbaca.
-        first: Message,
+        first: Box<Message>,
         remote: Option<SocketAddr>,
     },
     /// Semua alamat gagal. `errors` urut sesuai urutan coba.
     DialFailed {
         peer: DeviceId,
+        attempt: DialAttempt,
         errors: Vec<(RouteTarget, DialError)>,
     },
     /// Koneksi data MASUK: jabat tangan selesai dan pembuka `offer` sudah dibaca
@@ -243,15 +267,19 @@ pub(crate) enum NetEvent {
     },
     Pair(PairNetEvent),
     /// Perubahan iklan LAN (`LanBrowser::poll`).
-    Lan(DiscoveryChange),
-    LanStopped,
+    Lan(Arc<AtomicBool>, DiscoveryChange),
+    LanStopped(Arc<AtomicBool>),
     Tailscale(TailscaleStatus),
     Diagnosis {
         endpoint: String,
+        request_id: Option<u64>,
         steps: Vec<DiagStep>,
     },
-    /// Alamat lokal (hasil pekerja `local_addresses`).
-    LocalAddresses(Vec<String>),
+    /// Addresses belong to the exact listener that enumerated them.
+    LocalAddresses {
+        listener: Arc<AtomicBool>,
+        addresses: Vec<String>,
+    },
     /// The cancellation token identifies one particular scan or advertisement.
     BleFound(Arc<AtomicBool>, BleCandidate),
     BleStatus(Arc<AtomicBool>, BleStatus),
@@ -266,6 +294,7 @@ pub(crate) struct Backoff {
     cfg: BackoffCfg,
     failures: u32,
     next_at: Option<Instant>,
+    lan_restored: Option<Instant>,
 }
 
 impl Backoff {
@@ -274,12 +303,14 @@ impl Backoff {
             cfg,
             failures: 0,
             next_at: None,
+            lan_restored: None,
         }
     }
 
     /// Catat kegagalan; kembalikan waktu coba berikutnya
     /// (`now + min(max, min * 2^(failures-1))`).
     pub fn on_failure(&mut self, now: Instant) -> Instant {
+        self.lan_restored = None;
         self.failures = self.failures.saturating_add(1);
         let shift = (self.failures - 1).min(16);
         let wait = self
@@ -293,14 +324,73 @@ impl Backoff {
         at
     }
 
+    fn retry_soon(&mut self, now: Instant) {
+        self.reset();
+        self.next_at = Some(
+            now + Duration::from_millis(750)
+                .min(self.cfg.min)
+                .min(self.cfg.max),
+        );
+    }
+
+    pub(super) fn lan_restored(&mut self, now: Instant) {
+        self.reset();
+        self.lan_restored = Some(now);
+    }
+
+    // A link can report UP while the OS still has an unreachable neighbor
+    // cached. Give a transient failure one retry, including when the link
+    // came back in the middle of a dial. Never retry a rejection this way.
+    pub(super) fn after_dial_failure(&mut self, now: Instant, errors: &[(RouteTarget, DialError)]) {
+        use std::io::ErrorKind as K;
+        let recent = self
+            .lan_restored
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5));
+        if recent
+            && !errors.is_empty()
+            && errors.iter().all(|(target, error)| {
+                !error.unknown_ca
+                    && !error.duplicate
+                    && routes::route_kind(target, RouteSource::Manual)
+                        == crate::proto::RouteKind::Lan
+                    && matches!(
+                        error.kind,
+                        K::TimedOut
+                            | K::HostUnreachable
+                            | K::NetworkDown
+                            | K::NetworkUnreachable
+                            | K::AddrNotAvailable
+                    )
+            })
+        {
+            self.retry_soon(now);
+        } else {
+            self.on_failure(now);
+        }
+    }
+
+    /// Sesudah timeout sesi LAN yang sudah menyelesaikan Hello, beri satu
+    /// kesempatan singkat untuk kabel terpasang lagi. Percobaan yang gagal
+    /// tetap memulai urutan tunggu biasa. Penolakan dan sesi yang belum
+    /// terverifikasi tetap tunduk pada jeda penuh agar tidak berulang cepat.
+    pub(super) fn after_session(&mut self, now: Instant, lived: Duration, lan_timeout: bool) {
+        if lived >= Duration::from_secs(10) {
+            self.reset();
+        } else if lan_timeout && lived >= Duration::from_secs(1) {
+            self.retry_soon(now);
+        } else {
+            self.on_failure(now);
+        }
+    }
+
     /// Sambung berhasil atau perintah `Connect` eksplisit: coba segera lagi bila putus.
     pub fn reset(&mut self) {
         self.failures = 0;
         self.next_at = None;
+        self.lan_restored = None;
     }
 
-    #[cfg(test)]
-    pub fn failures(&self) -> u32 {
+    pub(super) fn failures(&self) -> u32 {
         self.failures
     }
 
@@ -309,6 +399,7 @@ impl Backoff {
     }
 
     /// `true` bila boleh dial sekarang.
+    #[cfg(test)]
     pub fn due(&self, now: Instant) -> bool {
         self.next_at.is_none_or(|t| now >= t)
     }
@@ -514,7 +605,7 @@ struct ListenCx {
     limiter: Arc<Mutex<RateLimiter>>,
     slots: Slots,
     active_sources: Mutex<HashMap<IpAddr, usize>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     link_ids: Arc<AtomicU64>,
     /// Tenggat jabat tangan BLE (`NetTuning::ble_handshake_timeout`).
     ble_timeout: Duration,
@@ -618,27 +709,6 @@ impl BleShared {
     }
 }
 
-/// Alamat lokal terbaik-upaya (tanpa dependensi baru): soket UDP "tersambung" ke
-/// alamat dokumentasi tidak mengirim paket, hanya memilih antarmuka keluar.
-fn local_ips() -> Vec<IpAddr> {
-    let mut ips = Vec::new();
-    for (bind, probe) in [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")] {
-        let Ok(socket) = UdpSocket::bind(bind) else {
-            continue;
-        };
-        if socket.connect(probe).is_err() {
-            continue;
-        }
-        if let Ok(addr) = socket.local_addr() {
-            let ip = addr.ip().to_canonical();
-            if !ip.is_unspecified() && !ip.is_loopback() && !routes::is_tailscale_addr(ip) {
-                ips.push(ip);
-            }
-        }
-    }
-    ips
-}
-
 // ------------------------------------------------------------------ Net (fasad sisi aktor)
 
 /// Fasad jaringan di thread aktor. Semua metode TIDAK memblokir pada jaringan
@@ -647,6 +717,8 @@ pub(crate) struct Net {
     init_tuning: NetTuning,
     routes: RouteBook,
     lan: LanCandidates,
+    discovery: DiscoveryView,
+    last_lan_refresh: Option<Instant>,
     lan_retry: BTreeMap<(DeviceId, SocketAddr), Instant>,
     tailscale: Option<TailscaleStatus>,
     /// Putaran sinkron rute Tailscale (rotasi kandidat node yang belum terikat).
@@ -694,6 +766,8 @@ impl Net {
             init_tuning: tuning,
             routes: RouteBook::new(),
             lan: LanCandidates::new(),
+            discovery: DiscoveryView::default(),
+            last_lan_refresh: None,
             lan_retry: BTreeMap::new(),
             tailscale: None,
             ts_round: 0,
@@ -744,20 +818,6 @@ impl Net {
         self.start_ble_advert();
     }
 
-    /// Alamat lokal untuk `AppState.me.addresses` (upaya terbaik, tanpa dependensi
-    /// baru: lihat desain). Dikerjakan pekerja; hasil lewat `NetEvent::LocalAddresses`.
-    pub fn refresh_local_addresses(&mut self) {
-        let port = self.listening_port().unwrap_or(DEFAULT_PORT);
-        let ev = self.ev.clone();
-        let _ = spawn_named("tetituts-local-addrs", move || {
-            let addrs = local_ips()
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port).to_string())
-                .collect();
-            ev.net(NetEvent::LocalAddresses(addrs));
-        });
-    }
-
     /// Tolak koneksi masuk yang belum non-blocking (duplikat/dicabut/versi): pekerja
     /// pendek menulis frame `Msg(Bye { why })` lalu menutup anggun
     /// (alert/`Bye` tidak hilang karena RST).
@@ -784,16 +844,16 @@ impl Net {
 
     // ---- RouteBook (aktor menyuruh, `Net` mencatat) ----
 
-    /// Setelah `Hello` sah pada koneksi kendali: dial -> `RouteBook::mark_ok(peer, target)`;
+    /// Setelah autentikasi koneksi kendali: dial -> `RouteBook::mark_ok(peer, target)`;
     /// masuk -> catat rute aktif dari [`routes::route_kind`] (tidak menambah target).
     pub fn note_connected(
         &mut self,
         peer: DeviceId,
         dialed: Option<&RouteTarget>,
-        inbound: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
     ) {
-        match (dialed, inbound) {
-            (Some(target), _) => {
+        match (dialed, remote) {
+            (Some(target), remote) => {
                 if let RouteTarget::Ip(addr) = target {
                     self.lan_retry.remove(&(peer, *addr));
                 }
@@ -807,8 +867,15 @@ impl Net {
                 } else if let Some(ble) = &self.ble {
                     lock(&ble.live).remove(&peer);
                 }
+                // Keep the hostname for the next control connection. Within
+                // this session use its authenticated endpoint, even if a DNS
+                // answer changes between the review and opening a data stream.
                 self.routes.mark_ok(peer, target);
-                lock(&self.dial_targets).insert(peer, target.clone());
+                let data_target = match (target, remote) {
+                    (RouteTarget::Host { .. }, Some(addr)) => RouteTarget::Ip(addr),
+                    _ => target.clone(),
+                };
+                lock(&self.dial_targets).insert(peer, data_target);
             }
             (None, Some(remote)) if ble_remote_id(remote).is_some() => {
                 // Sesi masuk lewat BLE: tanpa alamat IP; rute aktif `ble` (lambat) tidak
@@ -943,7 +1010,27 @@ impl Net {
         })
     }
 
-    /// Untuk `HookCtx::route_class` dan `MuxConfig::for_route`.
+    /// Classify the actual endpoint. A short DNS name can resolve to a
+    /// tailnet IP, and the first CLI sample may predate authentication.
+    /// Never borrow a direct-path hint from another candidate for this peer.
+    pub(super) fn socket_route(
+        &self,
+        peer: DeviceId,
+        remote: Option<SocketAddr>,
+    ) -> Option<PeerRoute> {
+        use crate::proto::RouteKind;
+        let mut route = self.active_route(peer)?;
+        if route.kind == RouteKind::Tailscale
+            || remote.is_some_and(|r| routes::is_tailscale_addr(r.ip()))
+        {
+            route.kind = RouteKind::Tailscale;
+            route.direct = self.direct_for(remote);
+            route.class = routes::route_class(route.kind, route.direct);
+        }
+        Some(route)
+    }
+
+    #[cfg(test)]
     pub fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
         self.routes.route_class(peer)
     }

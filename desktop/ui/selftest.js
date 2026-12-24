@@ -44,6 +44,13 @@ function safeJson(x) { try { return JSON.stringify(x); } catch { return String(x
 export async function runUiSelfTest(env) {
   const { doc, app, errors } = env;
   const isFocused = env.isFocused ?? ((el) => doc.activeElement === el);
+  // Speech controls need the visible action in the name, including during an async request.
+  const checkActionName = button => {
+    const visible = button?.textContent.trim();
+    if (!visible || !button.getAttribute("aria-label")?.startsWith(visible)) {
+      throw new Error(`Button name does not start with its label: ${visible}`);
+    }
+  };
   const actions = [];
   const add = (name, ok, detail = "") => actions.push({ name, status: ok ? "pass" : "fail", detail: String(detail) });
   const step = async (name, fn) => {
@@ -61,13 +68,17 @@ export async function runUiSelfTest(env) {
   };
 
   let raw, pendingConfirmation;
+  let pairingAttempt = 700;
   await step("fixtures", async () => {
     raw = await ipc.invoke("dev_fixtures"); // sebelum useFake: satu-satunya panggilan nyata
     const ok = !!raw?.state && Object.keys(raw?.events ?? {}).length > 0;
     if (ok) {
       const fake = fixtures.toFake(raw);
+      fake.handlers.pair_with = () => ({ attempt: ++pairingAttempt });
+      fake.handlers.diagnose = () => undefined;
       fake.handlers.pairing_confirm = () => pendingConfirmation;
       fake.handlers.transfer_resolve = () => undefined;
+      fake.handlers.transfer_reveal = () => undefined;
       ipc.useFake(fake);
     }
     return { ok, detail: ok ? `${Object.keys(raw.events).length} events` : "dev_fixtures is incomplete" };
@@ -109,24 +120,25 @@ export async function runUiSelfTest(env) {
   // WebKit receives Tauri's zoom shortcuts as DOM events. WebView2 handles them in the OS.
   const win = doc.defaultView;
   const os = localOs(win?.navigator);
-  if (win && (os === "macos" || os === "linux")) {
+  async function zoom(key, expectedScale, initial) {
+    win.dispatchEvent(new win.KeyboardEvent("keydown", {
+      key, bubbles: true, metaKey: os === "macos", ctrlKey: os === "linux",
+    }));
+    const expectedWidth = initial / expectedScale;
+    const end = Date.now() + 2000;
+    while (Math.abs(win.innerWidth - expectedWidth) > 2) {
+      if (Date.now() >= end) throw new Error(`Zoom ${key} expected width ${expectedWidth}, got ${win.innerWidth}.`);
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+  }
+  const webkit = win && (os === "macos" || os === "linux");
+  if (webkit) {
     await step("webkit-zoom-shortcuts", async () => {
       const button = doc.querySelector('[data-nav="settings"]');
       button.focus();
       const initial = win.innerWidth;
-      async function zoom(key, expectedScale) {
-        button.dispatchEvent(new win.KeyboardEvent("keydown", {
-          key, bubbles: true, metaKey: os === "macos", ctrlKey: os === "linux",
-        }));
-        const expectedWidth = initial / expectedScale;
-        const end = Date.now() + 2000;
-        while (Math.abs(win.innerWidth - expectedWidth) > 2) {
-          if (Date.now() >= end) throw new Error(`Zoom ${key} expected width ${expectedWidth}, got ${win.innerWidth}.`);
-          await new Promise((resolve) => setTimeout(resolve, 16));
-        }
-      }
       for (const [key, scale] of [["=", 1.2], ["+", 1.4], ["+", 1.6], ["+", 1.8], ["+", 2], ["-", 1.8], ["0", 1]]) {
-        await zoom(key, scale);
+        await zoom(key, scale, initial);
         if (scale !== 2) continue;
         const picker = doc.querySelector("[data-panel-picker]");
         const main = doc.querySelector("main");
@@ -154,6 +166,7 @@ export async function runUiSelfTest(env) {
         }
         const pending = doc.querySelector(compact ? "[data-pending-files]" : '[data-nav="transfer"][data-pending]');
         if (!pending?.getClientRects().length) throw new Error("Missing pending transfer indicator");
+        if (compact) checkActionName(pending);
         pending.click();
         await tick();
         // The badge focuses the row so a held Enter cannot accept a file.
@@ -201,21 +214,25 @@ export async function runUiSelfTest(env) {
       const before = calls();
       const review = doc.querySelector("[data-send-review]");
       const cancel = review.querySelector('[data-fk="send|cancel"]');
+      const initial = win.innerWidth;
+      const cases = [["home", 1], ["transfer", 1]];
+      if (webkit) cases.push(["home", 1.2], ["transfer", 1.2]);
       try {
         ipc.emit(ipc.EVENTS.state, s);
-        for (const panel of ["home", "transfer"]) {
+        for (const [panel, factor] of cases) {
+          if (factor > 1 && panel === "home") await zoom("=", factor, initial);
           shell.show(panel);
           await tick();
           const target = doc.querySelector(`[data-panel="${panel}"] ${panel === "home" ? "button" : "div"}[data-file-recipient="${peer.id}"]`);
           target.scrollIntoView({ block: "center", behavior: "instant" });
           await tick();
           const box = target.getBoundingClientRect();
-          const scale = os === "windows" ? win.devicePixelRatio : 1;
+          const scale = os === "windows" ? win.devicePixelRatio : factor;
           const position = { x: (box.left + box.width / 2) * scale, y: (box.top + box.height / 2) * scale };
           const payload = { paths: ["/tmp/Résumé #1.txt"], position };
           ipc.emit("tauri://drag-enter", payload);
           ipc.emit("tauri://drag-over", { position });
-          if (!target.hasAttribute("data-file-hover")) throw new Error(`Drop missed ${panel} recipient`);
+          if (!target.hasAttribute("data-file-hover")) throw new Error(`Drop missed ${panel} recipient at ${factor}x`);
           ipc.emit("tauri://drag-drop", payload);
           await tick();
           if (review.hidden || !review.textContent.includes(peer.name) || !review.textContent.includes("Résumé #1.txt")
@@ -229,6 +246,253 @@ export async function runUiSelfTest(env) {
         ipc.emit("tauri://drag-leave", {});
         if (!review.hidden) cancel.click();
         ipc.emit(ipc.EVENTS.state, structuredClone(raw.state));
+        if (webkit) await zoom("0", 1, initial);
+      }
+    });
+  }
+  if (win && doc.elementFromPoint) {
+    const input = (node, value) => {
+      node.focus();
+      node.value = value;
+      node.dispatchEvent(new win.Event("input", { bubbles: true }));
+    };
+    const restore = () => ipc.emit(ipc.EVENTS.state, structuredClone(raw.state));
+    await step("lan-search-and-paging", async () => {
+      const s = structuredClone(raw.state);
+      s.candidates = Array.from({ length: 31 }, (_, i) => ({
+        source: "lan", name: `Studio ${i + 1}`, paired_hint: false,
+        addresses: [`192.0.2.${i + 1}:24832`, `studio-${i + 1}.local`],
+      }));
+      const lan = doc.querySelector('[data-panel="connect"]');
+      const list = lan.querySelector('[data-role="lan-list"]');
+      const query = lan.querySelector('[data-action="search-lan"]');
+      try {
+        ipc.emit(ipc.EVENTS.state, s);
+        shell.show("connect");
+        await tick();
+        if (list.children.length !== 10) throw new Error("Local device list was not paginated");
+        const first = list.firstElementChild.getAttribute("data-candidate");
+        lan.querySelector('[data-action="next-lan"]').click();
+        if (first === list.firstElementChild.getAttribute("data-candidate")) throw new Error("Page did not advance");
+        input(query, "STUDIO-31.LOCAL");
+        if (!isFocused(query) || list.children.length !== 1 ||
+            list.firstElementChild.getAttribute("data-candidate") !== "Studio 31") {
+          throw new Error("Search by a secondary address did not preserve focus and isolate one match");
+        }
+      } finally {
+        input(query, "");
+        restore();
+      }
+    });
+    await step("layout-keyboard-history", async () => {
+      shell.show("layout");
+      await tick();
+      const layout = doc.querySelector('[data-panel="layout"]');
+      const button = name => layout.querySelector(`[data-action="${name}"]`);
+      const ready = name => button(name).getAttribute("aria-disabled") === "false";
+      const applies = () => ipc.calls().filter(call => call.cmd === "layout_apply").length;
+      const before = applies();
+      try {
+        const card = layout.querySelector(".layout-card");
+        card.focus();
+        const press = (key, options) => doc.activeElement.dispatchEvent(
+          new win.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...options }));
+        press("ArrowUp");
+        if (!ready("undo")) throw new Error("Keyboard movement created no history");
+        const modifier = os === "macos" ? {metaKey: true} : {ctrlKey: true};
+        press("z", modifier);
+        if (ready("undo") || !ready("redo")) throw new Error("Undo did not return to the saved position");
+        press("z", { ...modifier, shiftKey: true });
+        if (!ready("undo") || ready("redo")) throw new Error("Redo did not restore the draft");
+      } finally {
+        button("cancel").click();
+      }
+      if (ready("undo") || ready("redo") || applies() !== before) throw new Error("Cancel did not discard local history");
+    });
+    await step("file-selection-review", async () => {
+      const s = structuredClone(raw.state);
+      s.settings.experimental.drag_native = true;
+      s.backends = { session: os === "linux" ? "x11" : os, ble: false, wayland: false };
+      const peer = s.peers[0];
+      peer.session = "100";
+      const review = doc.querySelector("[data-send-review]");
+      const pick = name => review.querySelector(`[data-fk="send|${name}"]`);
+      const calls = () => ipc.calls().filter(c => c.cmd === "files_send").length;
+      const before = calls();
+      try {
+        ipc.emit(ipc.EVENTS.state, s);
+        shell.show("transfer");
+        const paths = Array.from({ length: 1000 }, (_, i) => `/tmp/File-${i}.txt`);
+        paths.push("/tmp/a/カ\u3099.txt", "/tmp/b/ガ.TXT");
+        ipc.emit("tauri://drag-drop", { paths });
+        await tick();
+        const choose = doc.querySelector(`[data-fk="z:${peer.id}|pick"]`);
+        choose.click();
+        if (review.hidden || review.querySelectorAll("li").length !== 25
+            || !pick("confirm").hasAttribute("aria-disabled")) throw new Error("Unresolved name conflict allowed sending");
+        pick("conflicts").click();
+        if (review.querySelectorAll("[data-name-conflict]").length !== 2) throw new Error("Matching names missing");
+        review.querySelector('[data-action="remove-file"]').click();
+        if (pick("confirm").hasAttribute("aria-disabled")) throw new Error("Removal did not resolve the conflict");
+        input(pick("filter"), "File-999.txt");
+        if (review.querySelectorAll("li").length !== 1 || !isFocused(pick("filter"))) throw new Error("Search lost focus");
+        peer.session = "101";
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        await tick();
+        pick("confirm").click();
+        if (!pick("confirm").hasAttribute("aria-disabled") || review.hidden || calls() !== before ||
+            !review.textContent.includes("File-999.txt")) throw new Error("A new connection reused a reviewed recipient");
+      } finally {
+        pick("cancel").click();
+        restore();
+      }
+    });
+    await step("file-batch-review", async () => {
+      const s = structuredClone(raw.state);
+      const offer = "9".repeat(32);
+      const names = Array.from({ length: 10_000 }, (_, i) => `File-${i}.txt`);
+      const t = { ...s.transfers[0], offer, direction: "receive", state: { type: "offered" },
+        review: { token: "7", entries: names.map(name => [name, 1]) } };
+      s.transfers = [t];
+      const sendState = () => ipc.emit(ipc.EVENTS.state, structuredClone(s));
+      const card = () => doc.querySelector(`[data-transfer="${offer}"]`);
+      const pick = key => card().querySelector(`[data-fk="t:${offer}|${key}"]`);
+      const disabled = key => pick(key).getAttribute("aria-disabled") === "true";
+      try {
+        shell.show("transfer");
+        sendState();
+        card().querySelector("summary").click();
+        input(pick("offer|filter"), "file-9999.");
+        if (card().querySelectorAll("ol li").length !== 1 || !isFocused(pick("offer|filter"))) {
+          throw new Error("Offer search must reach the last item and keep keyboard focus");
+        }
+        delete t.review;
+        t.state = { type: "conflict", entries: names };
+        sendState();
+        input(pick("name|File-0.txt"), "résumé.txt");
+        pick("conflicts|next").click();
+        pick("skip-all").click();
+        if (!disabled("apply")) throw new Error("A bulk action confirmed a hidden draft");
+        pick("undo-bulk").click();
+        pick("unresolved").click();
+        const first = pick("name|File-0.txt");
+        if (first?.value !== "résumé.txt" || !isFocused(first)) throw new Error("Lost draft or focus after paging");
+        pick("rename|File-0.txt").click();
+        pick("skip-all").click();
+        if (disabled("apply") || pick("rename|File-0.txt").getAttribute("aria-pressed") !== "true") {
+          throw new Error("The bulk choice replaced a confirmed rename");
+        }
+        t.can_reveal = true;
+        t.state = { type: "done", entries: names.map((entry, i) => ({ entry, outcome: i === 0
+          ? { type: "published", renamed: "résumé.txt" } : { type: i === 9999 ? "published" : "skipped" } })) };
+        sendState();
+        if (card().querySelectorAll("[data-outcome]").length !== 25) throw new Error("Unbounded results");
+        input(pick("results|filter"), "re\u0301sume\u0301");
+        if (card().querySelectorAll("[data-outcome]").length !== 1 ||
+            !card().querySelector("[data-outcome]").textContent.includes(names[0])) throw new Error("Missing renamed result");
+        const locate = () => card().querySelector("[data-show-entry]");
+        checkActionName(pick("reveal"));
+        checkActionName(locate());
+        locate().focus();
+        locate().click();
+        checkActionName(locate());
+        if (!isFocused(locate()) || !disabled("reveal")) throw new Error("Show in folder lost busy focus");
+        await tick();
+        const revealed = ipc.calls().filter(c => c.cmd === "transfer_reveal");
+        if (revealed.length !== 1 || revealed[0].args.offer !== offer ||
+            revealed[0].args.entry !== "résumé.txt" || !isFocused(locate()) ||
+            card().querySelectorAll("[data-outcome]").length !== 1) {
+          throw new Error("Show in folder lost the rename, filter or keyboard focus");
+        }
+        pick("results|unsaved").click();
+        if (locate() || card().querySelectorAll('[data-outcome="skipped"]').length !== 25) {
+          throw new Error("Wrong unsaved results");
+        }
+      } finally {
+        restore();
+      }
+    });
+    await step("destination-progress", async () => {
+      const s = structuredClone(raw.state);
+      const t = s.transfers[0];
+      Object.assign(t, { direction: "receive", state: { type: "accepted" }, done: 0, total: 4096,
+        destination_progress: { prepared: 0, total: 10000 } });
+      try {
+        shell.show("transfer");
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        const card = () => doc.querySelector(`[data-transfer="${t.offer}"]`);
+        const cancel = () => card().querySelector(`[data-fk="t:${t.offer}|cancel"]`);
+        const progress = card().querySelector("progress");
+        const original = cancel();
+        original.focus();
+        t.destination_progress.prepared = 4200;
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        await tick();
+        if (!isFocused(original) || progress !== card().querySelector("progress")
+            || progress.value !== 4200 || progress.max !== 10000
+            || progress.getAttribute("aria-valuetext") !== "Prepared 4200 of 10000 items"
+            || card().querySelector("[data-progress]").textContent !== "Prepared 4200 of 10000 items") {
+          throw new Error("Destination progress lost focus or showed the wrong item count");
+        }
+        delete t.destination_progress;
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        await tick();
+        const ready = card().querySelector("progress");
+        if (!isFocused(cancel()) || ready.max !== 4096 || ready.hasAttribute("aria-valuetext")
+            || card().textContent.includes("Prepared 4200")) {
+          throw new Error("Opening the data connection kept stale preparation progress or lost focus");
+        }
+      } finally {
+        restore();
+      }
+    });
+
+    await step("save-progress", async () => {
+      const s = structuredClone(raw.state);
+      const t = s.transfers[0];
+      Object.assign(t, { direction: "receive", state: { type: "verified" }, done: 1024, total: 1024,
+        saving: { processed: 1, total: 8 } });
+      try {
+        shell.show("transfer");
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        const card = doc.querySelector(`[data-transfer="${t.offer}"]`);
+        const cancel = card.querySelector(`[data-fk="t:${t.offer}|cancel"]`);
+        const progress = card.querySelector("progress");
+        cancel.focus();
+        t.saving.processed = 4;
+        ipc.emit(ipc.EVENTS.state, s);
+        await tick();
+        if (!isFocused(cancel) || progress !== card.querySelector("progress")
+            || progress.value !== 4 || progress.max !== 8
+            || progress.getAttribute("aria-valuetext") !== "Processed 4 of 8 items"
+            || card.querySelector("[data-progress]").textContent !== "Processed 4 of 8 items") {
+          throw new Error("Save progress lost focus or displayed bytes instead of items");
+        }
+      } finally {
+        restore();
+      }
+    });
+    await step("preparation-progress", async () => {
+      const s = structuredClone(raw.state);
+      const t = s.transfers[0];
+      t.state = { type: "preparing" };
+      t.done = 0;
+      t.total = 0;
+      t.preparation = {entries: 1, checked: 0};
+      try {
+        shell.show("transfer");
+        ipc.emit(ipc.EVENTS.state, structuredClone(s));
+        const card = doc.querySelector(`[data-transfer="${t.offer}"]`);
+        const cancel = card.querySelector(`[data-fk="t:${t.offer}|cancel"]`);
+        cancel.focus();
+        t.preparation = {entries: 1, checked: 1024, total: 4096};
+        ipc.emit(ipc.EVENTS.state, s);
+        await tick();
+        if (!isFocused(cancel) || !card.querySelector("[data-progress]").textContent.includes("25%")) {
+          throw new Error("Preparation updates lost focus or reported incorrect progress");
+        }
+      } finally {
+        restore();
       }
     });
   }
@@ -285,12 +549,28 @@ export async function runUiSelfTest(env) {
       && sent.actions[0].action.name === "final.pdf" && summary.includes("final.pdf");
     return { ok, detail: ok ? "Final name confirmed by Enter and sent once." : "Rename summary and IPC disagree." };
   });
+  // The fixture loop already delivered a terminal result. A fresh prompt
+  // must have its own attempt even when it uses the same example code.
+  const finishedAttempt = raw.events.event_pairing_result?.attempt;
+  const firstDialogAttempt = (finishedAttempt ?? 0) + 1;
   // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
   await step("pairing-prompt-from-connect", async () => {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
     doc.querySelector('[data-nav="settings"]').click();
     doc.querySelector('[data-view="connect"]').click();
-    ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, supports_requests: true });
+    if (finishedAttempt != null) {
+      ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, attempt: finishedAttempt });
+      await tick();
+      if (doc.querySelector('[data-panel="connect"]').hidden || doc.querySelector('[role="dialog"]')) {
+        throw new Error("A late prompt reopened the pairing dialog");
+      }
+    }
+    ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, attempt: firstDialogAttempt, code: "" });
+    await tick();
+    if (doc.querySelector('[data-panel="connect"]').hidden || doc.querySelector('[role="dialog"]')) {
+      throw new Error("An incomplete prompt opened a pairing dialog");
+    }
+    ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, attempt: firstDialogAttempt, supports_requests: true });
     await tick();
     const devices = doc.querySelector('[data-panel="devices"]');
     const dlg = devices.querySelector('[role="dialog"]');
@@ -311,7 +591,11 @@ export async function runUiSelfTest(env) {
     }
     if (!accept.disabled) return { ok: false, detail: "Pairing available before the request arrived." };
     accept.click();
-    ipc.emit(ipc.EVENTS.pairing, structuredClone(review));
+    ipc.emit(ipc.EVENTS.pairing, { ...review, attempt: firstDialogAttempt, request: { files: "yes" } });
+    if (!doc.querySelector('[role="dialog"]')?.querySelector('[data-action="pair-accept"]')?.disabled) {
+      throw new Error("A damaged request enabled pairing");
+    }
+    ipc.emit(ipc.EVENTS.pairing, { ...structuredClone(review), attempt: firstDialogAttempt });
     await tick();
     const dlg = doc.querySelector('[role="dialog"]');
     const selected = key => dlg.querySelector(`[data-dperm="${key}"]`).checked;
@@ -330,7 +614,7 @@ export async function runUiSelfTest(env) {
     const answers = () => ipc.calls().filter((c) => c.cmd === "pairing_confirm");
     const before = answers().length;
     for (const initiator of [false, true]) {
-      const attempt = prompt.attempt + Number(initiator);
+      const attempt = firstDialogAttempt + Number(initiator);
       if (initiator) ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator, supports_requests: true });
       const dlg = doc.querySelector('[role="dialog"]');
       if (initiator) {
@@ -366,7 +650,7 @@ export async function runUiSelfTest(env) {
     Object.assign(peer.my_perms, { control: true, files_receive: false });
     ipc.emit(ipc.EVENTS.state, s);
     const prompt = raw.events.event_pairing_prompt;
-    const attempt = prompt.attempt + 2;
+    const attempt = firstDialogAttempt + 2;
     ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator: false, supports_requests: true,
       fingerprint: peer.id, name: peer.name });
     if (!doc.querySelector('[data-action="pair-accept"]').disabled) {
@@ -393,7 +677,7 @@ export async function runUiSelfTest(env) {
   await step("pairing-after-approval", async () => {
     const s = structuredClone(raw.state);
     const peer = s.peers[0];
-    const attempt = raw.events.event_pairing_prompt.attempt + 2;
+    const attempt = firstDialogAttempt + 2;
     const saved = ipc.calls().find(c => c.cmd === "pairing_confirm" && c.args.attempt === attempt);
     peer.my_perms = saved.args.perms;
     s.me.controller = false;
@@ -416,7 +700,7 @@ export async function runUiSelfTest(env) {
   });
   await step("pairing-retry-after-close", async () => {
     const prompt = raw.events.event_pairing_prompt;
-    const attempt = prompt.attempt + 3;
+    const attempt = firstDialogAttempt + 3;
     const panel = doc.querySelector('[data-panel="devices"]');
     ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, supports_requests: true });
     ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_review, attempt });
@@ -471,6 +755,111 @@ export async function runUiSelfTest(env) {
     devices.querySelector('[data-action="connect-address"]').click();
     const host = doc.querySelector('[data-field="host"]');
     return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, permission focus during transfers and manual address focus." };
+  });
+  await step("pairing-decision-after-timeout", async () => {
+    shell.show("connect");
+    const panel = doc.querySelector('[data-panel="connect"]');
+    const manual = panel.querySelector('[data-section="manual"]');
+    const endpoint = "192.0.2.4:24832";
+    manual.querySelector('[data-field="host"]').value = endpoint;
+    const check = panel.querySelector('[data-role="diagnosis"]');
+    const message = panel.querySelector('[data-role="error"]');
+    const count = () => ipc.calls().filter(c => c.cmd === "diagnose").length;
+    const pair = async why => {
+      const previous = pairingAttempt;
+      manual.querySelector('[data-action="pair"]').click();
+      await tick();
+      if (pairingAttempt !== previous + 1) throw new Error("Missing pairing attempt");
+      ipc.emit(ipc.EVENTS.pairing, { type: "pairing_result", attempt: pairingAttempt, ok: false, why });
+      await tick();
+    };
+    const failure = { type: "diagnosis", endpoint, steps: [{ name: "tcp", status: "failed", code: "timeout" }] };
+    const before = count();
+    await pair("connection_timeout");
+    failure.request_id = ipc.calls().filter(c => c.cmd === "diagnose").at(-1)?.args.request_id;
+    ipc.emit(ipc.EVENTS.diagnosis, failure);
+    if (check.hidden || check.querySelector('[data-role="verdict"]')?.getAttribute("data-state") !== "failed"
+        || !message.textContent.includes("Allow pairing")) {
+      throw new Error("The timeout did not show the connection check and retry instructions");
+    }
+    await pair("rejected");
+    ipc.emit(ipc.EVENTS.diagnosis, failure);
+    return { ok: check.hidden && !message.hidden && message.textContent === "Pairing was declined." && count() === before + 1,
+      detail: "Checked that a late network diagnosis cannot replace a pairing decision." };
+  });
+  await step("pairing-retry-from-devices", async () => {
+    const s = structuredClone(raw.state);
+    const endpoint = "192.0.2.4:24832";
+    s.peers = [];
+    s.me.listening = true;
+    s.settings.listening = true;
+    s.pairing = { open_until: null, attempts_left: 0, closed_reason: "attempts_exhausted" };
+    s.candidates = [{ name: "Test computer", source: "lan", addresses: [endpoint] }];
+    ipc.emit(ipc.EVENTS.state, s);
+    shell.show("connect");
+    const network = doc.querySelector('[data-panel="connect"]');
+    const devices = doc.querySelector('[data-panel="devices"]');
+    const windowHint = network.querySelector('[data-role="pairing-open"]');
+    if (windowHint.hidden || !/No pairing attempts left.*Allow pairing/.test(windowHint.textContent)) {
+      throw new Error("The receiver has no action to reopen the window");
+    }
+    const manual = network.querySelector('[data-section="manual"]');
+    manual.querySelector("details").setAttribute("open", "");
+    manual.querySelector('[data-field="host"]').value = endpoint;
+    const before = pairingAttempt;
+    manual.querySelector('[data-action="pair"]').click();
+    await tick();
+    ipc.emit(ipc.EVENTS.pairing, { type: "pairing_result", attempt: pairingAttempt, ok: false, why: "connection_timeout" });
+    await tick();
+    const diagnosis = network.querySelector('[data-role="diagnosis"]');
+    if (diagnosis.hidden || pairingAttempt !== before + 1) throw new Error("No pending check after timeout");
+    const latest = () => ipc.calls().filter(c => c.cmd === "diagnose").at(-1)?.args;
+    const original = latest();
+    if (!Number.isSafeInteger(original?.request_id) || original.endpoint !== endpoint) throw new Error("Missing check ID");
+    const late = { type: "diagnosis", ...original, steps: [{ name: "tcp", status: "failed" }] };
+    shell.show("devices");
+    devices.querySelector('[data-candidate="0"]').querySelector('[data-action="pair"]').click();
+    await tick();
+    if (pairingAttempt !== before + 2 || ipc.calls().filter(c => c.cmd === "pair_with").at(-1)?.args.endpoint.value !== endpoint) {
+      throw new Error("The retry did not use the original address");
+    }
+    ipc.emit(ipc.EVENTS.pairing, { type: "pairing_result", attempt: pairingAttempt, ok: true });
+    ipc.emit(ipc.EVENTS.diagnosis, late);
+    if (devices.querySelector("[data-device-status]").textContent !== "Pairing succeeded") throw new Error("Missing decision");
+    shell.show("connect");
+    if (!diagnosis.hidden || !network.querySelector('[data-role="error"]').hidden) throw new Error("Stale pairing feedback");
+    manual.querySelector('[data-action="check"]').click();
+    await tick();
+    const current = latest();
+    if (current.endpoint !== endpoint || current.request_id === original.request_id) throw new Error("Check ID reused");
+    const verdict = () => diagnosis.querySelector('[data-role="verdict"]');
+    ipc.emit(ipc.EVENTS.diagnosis, { type: "diagnosis", ...current, steps: [
+      { name: "tls", status: "ok" }, { name: "trust", status: "ok" },
+    ] });
+    if (verdict()?.getAttribute("data-state") !== "unknown") throw new Error("Unverified identity");
+    diagnosis.querySelector('[data-action="recheck"]').click();
+    await tick();
+    const checked = latest();
+    if (checked.endpoint !== endpoint || checked.request_id === current.request_id) throw new Error("Retry ID reused");
+    const steps = ["resolve", "tcp", "tls", "trust"].map(name =>
+      ({ name, status: "ok", detail: "", elapsed_ms: 1 }));
+    ipc.emit(ipc.EVENTS.diagnosis, { type: "diagnosis", ...checked, steps });
+    ipc.emit(ipc.EVENTS.diagnosis, late);
+    return { ok: verdict()?.getAttribute("data-state") === "ok" && /paired computer/i.test(verdict().textContent),
+      detail: "Verified that an earlier check cannot overwrite a fresh result after a retry from Devices." };
+  });
+  await step("file-offer-expiry", async () => {
+    const s = structuredClone(raw.state);
+    const t = s.transfers[0];
+    Object.assign(t, { direction: "send", relay: true, done: 0, state: { type: "failed", why: "no_answer" } });
+    shell.show("transfer");
+    ipc.emit(ipc.EVENTS.state, s);
+    await tick();
+    const card = doc.querySelector(`[data-transfer="${t.offer}"]`);
+    const status = card.querySelector("[data-status]").textContent;
+    const ok = status.includes("Offer expired before confirmation arrived") && status.includes("Check Sharing")
+      && !card.querySelector(`[data-fk="t:${t.offer}|cancel"]`);
+    return { ok, detail: "Checked the expiry message and available actions for a forwarded offer." };
   });
   await step("unmount", async () => { shell.stop(); });
   add("console-errors", errors.length === 0, errors.length ? errors.slice(0, 5).join(" | ") : "no console errors");

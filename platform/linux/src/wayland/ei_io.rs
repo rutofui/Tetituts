@@ -41,7 +41,7 @@ pub(super) fn handshake(
     ctx: &ei::Context,
     ty: ei::handshake::ContextType,
     timeout: Duration,
-    stop: impl Fn() -> bool,
+    mut stop: impl FnMut() -> bool,
 ) -> io::Result<Option<HandshakeResp>> {
     let mut hs = EiHandshaker::new("tetituts", ty);
     let deadline = Instant::now() + timeout;

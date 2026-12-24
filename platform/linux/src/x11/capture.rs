@@ -99,6 +99,7 @@ const LOST_DRAIN: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Demote {
     Chord,
+    ScreenSaver,
     Watchdog,
     Overflow,
     /// Server X tidak menjawab ping.
@@ -110,6 +111,7 @@ impl Demote {
         match self {
             Demote::Chord => Captured::Chord(ChordAction::ReturnLocal),
             Demote::Watchdog => Captured::ForceLocal(ForceReason::Watchdog),
+            Demote::ScreenSaver => Captured::ForceLocal(ForceReason::CompositorReleased),
             Demote::Overflow => Captured::ForceLocal(ForceReason::Overflow),
             Demote::Unresponsive => Captured::ForceLocal(ForceReason::TapTimeout),
         }
@@ -382,6 +384,9 @@ pub(crate) struct Core {
     pub(crate) ptr_held: bool,
     // Extended X request sequence of the last successful synchronous grab.
     first_grab_sequence: u64,
+    // A late release for this grab must never wake the display or move
+    // the pointer over a lock screen. Only a new successful grab resets it.
+    skip_release_warp: bool,
     /// Sumber sudah berhenti (stop, koneksi putus, konsumen hilang).
     pub(crate) stopped: bool,
     /// Berhenti karena koneksi putus: `Stopped(Fatal)` harus sampai, jadi utas pengawas menguras dulu.
@@ -400,6 +405,7 @@ impl Core {
             kb_held: false,
             ptr_held: false,
             first_grab_sequence: 0,
+            skip_release_warp: false,
             stopped: false,
             lost: false,
             #[cfg(target_os = "linux")]
@@ -411,6 +417,7 @@ impl Core {
         self.decoder = Decoder::default();
         self.pump.mode_boundary();
         self.first_grab_sequence = first;
+        self.skip_release_warp = false;
         self.machine.set_suppress(now);
     }
 
@@ -720,6 +727,9 @@ impl CaptureControl for Control {
             return Ok(()); // backend pointer_observe tak punya aktivasi: pelepasan lama diabaikan
         }
         self.set_mode(CaptureMode::Observe)?;
+        if self.shared.lock().skip_release_warp {
+            return Ok(());
+        }
         match at {
             Some((x, y)) => self.warp(x, y),
             None => Ok(()),
@@ -769,6 +779,7 @@ mod xcap {
     use std::sync::atomic::Ordering;
     use std::thread::JoinHandle;
     use x11rb::connection::Connection;
+    use x11rb::protocol::screensaver::{self, ConnectionExt as _};
     use x11rb::protocol::xinput::{
         ConnectionExt as _, Device, DeviceType, EventMask as XiMask, KeyEventFlags, XIEventMask,
     };
@@ -796,6 +807,7 @@ mod xcap {
         pub(super) conn: Arc<RustConnection>,
         root: Window,
         wake: Window,
+        screen_saver: bool,
         threads: Mutex<Vec<JoinHandle<()>>>,
         done: AtomicBool,
     }
@@ -844,6 +856,23 @@ mod xcap {
                 .filter_map(|(i, k)| Some((u8::try_from(usize::from(first) + i).ok()?, k.name))),
         );
         let root = conn.setup().roots[screen].root;
+        // Some lockers need the keyboard and pointer before they notify
+        // logind. Subscribe on the capture connection so we can give both
+        // grabs back without waiting for the desktop session to lock.
+        let screen_saver = match conn.screensaver_query_version(1, 1) {
+            Err(x11rb::errors::ConnectionError::UnsupportedExtension) => false,
+            result => {
+                result
+                    .map_err(|e| x_err("ScreenSaverQueryVersion", e))?
+                    .reply()
+                    .map_err(|e| x_err("ScreenSaverQueryVersion", e))?;
+                conn.screensaver_select_input(root, screensaver::Event::NOTIFY_MASK)
+                    .map_err(|e| x_err("ScreenSaverSelectInput", e))?
+                    .check()
+                    .map_err(|e| x_err("ScreenSaverSelectInput", e))?;
+                true
+            }
+        };
         let wake = conn.generate_id().map_err(|e| x_err("generate_id", e))?;
         conn.create_window(
             COPY_DEPTH_FROM_PARENT,
@@ -887,6 +916,7 @@ mod xcap {
             conn: conn.clone(),
             root,
             wake,
+            screen_saver,
             threads: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
         };
@@ -1076,11 +1106,27 @@ mod xcap {
                 Err(_) => return sh.lost(),
             };
             let mut raws = Vec::new();
-            let mut ev = Some(first);
-            while let Some((e, sequence)) = ev.take() {
+            let mut ev = first;
+            let mut saver_started = false;
+            // Bound each batch even under a continuous stream of motion.
+            // A saver activation is a boundary. Never forward the rest of
+            // this batch or hold a chord's keyboard grab over that boundary.
+            const EVENTS_PER_BATCH: usize = 256;
+            for count in 1..=EVENTS_PER_BATCH {
+                let (e, sequence) = ev;
+                if matches!(e, Event::ScreensaverNotify(ref n)
+                    if n.root == root && matches!(n.state, screensaver::State::ON | screensaver::State::CYCLE))
+                {
+                    saver_started = true;
+                    break;
+                }
                 raws.extend(raw_of(&e, codes, xtest).map(|raw| (sequence, raw)));
+                if count == EVENTS_PER_BATCH {
+                    break;
+                }
                 ev = match conn.poll_for_event_with_sequence() {
-                    Ok(next) => next,
+                    Ok(Some(next)) => next,
+                    Ok(None) => break,
                     Err(_) => return sh.lost(),
                 };
             }
@@ -1088,6 +1134,19 @@ mod xcap {
                 return;
             }
             let _transition = sh.transition.lock().unwrap_or_else(|e| e.into_inner());
+            if saver_started {
+                let mut g = sh.lock();
+                g.decoder.end_swallow();
+                // WarpPointer resets the X server's idle timer even when the
+                // coordinates are unchanged. Ignore delayed cursor restores.
+                g.skip_release_warp = true;
+                let report = g.begin_demote(Demote::ScreenSaver);
+                release_excess(&mut g, conn);
+                if let Some(event) = report {
+                    g.report(event, Instant::now());
+                }
+                continue;
+            }
             // Verify before forwarding this batch. The timer may still demote during the query.
             let anchor = {
                 let g = sh.lock();
@@ -1249,6 +1308,26 @@ mod xcap {
                 require_released(Ok(g.kb_held))?;
             }
             let c = &*self.conn;
+            // Also cover a saver already running when capture started or
+            // a new suppression request racing the notification thread.
+            if self.screen_saver {
+                let state = c
+                    .screensaver_query_info(self.root)
+                    .map_err(|e| x_err("ScreenSaverQueryInfo", e))?
+                    .reply()
+                    .map_err(|e| x_err("ScreenSaverQueryInfo", e))?
+                    .state;
+                if matches!(
+                    screensaver::State::from(state),
+                    screensaver::State::ON | screensaver::State::CYCLE
+                ) {
+                    sh.lock().skip_release_warp = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "The screen saver is active.",
+                    ));
+                }
+            }
             // Freeze both devices in one server request. The logical state remains that
             // delivered locally until either rollback or AllowEvents(AsyncBoth).
             let grab = c
@@ -1399,6 +1478,71 @@ mod xcap {
             }
         }
     }
+    #[test]
+    #[ignore = "requires a private Xvfb with the MIT-SCREEN-SAVER extension"]
+    fn xvfb_capture_yields_to_screen_saver_and_can_resume_after_reset() {
+        use x11rb::protocol::xproto::ScreenSaver;
+        let (client, screen) = cursor::connect_local().unwrap();
+        let root = client.setup().roots[screen].root;
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let control = start(tx).unwrap();
+        control.set_mode(CaptureMode::Suppress).unwrap();
+        client
+            .force_screen_saver(ScreenSaver::ACTIVE)
+            .unwrap()
+            .check()
+            .unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(2));
+        // The router also asks to put the cursor back at the entry edge.
+        // This must leave the screen saver running until the user returns.
+        control.release(None, Some((60, 70))).unwrap();
+        let denied = control.set_mode(CaptureMode::Suppress);
+        // A separate screen locker must be able to take both grabs.
+        let keyboard = client
+            .grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        let pointer = client
+            .grab_pointer(
+                false,
+                root,
+                EventMask::NO_EVENT,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        client.ungrab_keyboard(CURRENT_TIME).unwrap();
+        client.ungrab_pointer(CURRENT_TIME).unwrap();
+        client
+            .force_screen_saver(ScreenSaver::RESET)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            event.unwrap(),
+            Captured::ForceLocal(ForceReason::CompositorReleased)
+        );
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            (keyboard, pointer),
+            (GrabStatus::SUCCESS, GrabStatus::SUCCESS)
+        );
+        assert!(control.suppress_started_at().is_none());
+        control.set_mode(CaptureMode::Suppress).unwrap();
+        control.release(None, Some((60, 70))).unwrap();
+        let side = control.x.as_ref().unwrap();
+        let pointer = side.conn.query_pointer(root).unwrap().reply().unwrap();
+        assert_eq!((pointer.root_x, pointer.root_y), (60, 70));
+    }
+
     #[test]
     #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
     fn xvfb_capture_lost_pointer_grab_demotes_before_motion() {
@@ -1732,7 +1876,11 @@ mod tests {
                 Raw::Button {
                     button: 9,
                     down: true,
-                }, // tombol tambahan: tak dipetakan
+                }, // X11 9 = tombol samping kedua
+                Raw::Button {
+                    button: 10,
+                    down: true,
+                }, // di luar peta
             ],
         );
         assert_eq!(
@@ -1743,6 +1891,7 @@ mod tests {
                 Out::Input(Input::Down(Ctl::Button(1))),
                 Out::Input(Input::Down(Ctl::Button(2))),
                 Out::Input(Input::Up(Ctl::Button(3))),
+                Out::Input(Input::Down(Ctl::Button(5))),
             ]
         );
     }
@@ -2692,6 +2841,58 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "requires a private Xvfb with the evdev keycode set"]
+        fn xvfb_capture_extended_layout_and_side_buttons_without_scroll_aliases() {
+            let mut rig = Rig::new(4096);
+            rig.warp(500, 500);
+            rig.ctl().set_mode(CaptureMode::Suppress).unwrap();
+            let mut expected = Vec::new();
+            for (code, usage) in [
+                (191, 0x68),
+                (202, 0x73),
+                (127, 0x48),
+                (135, 0x65),
+                (129, 0x85),
+                (97, 0x87),
+                (101, 0x88),
+                (132, 0x89),
+                (100, 0x8a),
+                (102, 0x8b),
+                (103, 0x8c),
+                (130, 0x90),
+                (131, 0x91),
+                (98, 0x92),
+                (99, 0x93),
+            ] {
+                rig.key(code, true);
+                rig.key(code, false);
+                expected.extend([Input::Down(Ctl::Key(usage)), Input::Up(Ctl::Key(usage))]);
+            }
+            for (button, logical) in [(8, 4), (9, 5)] {
+                rig.button(button, true);
+                rig.button(button, false);
+                expected.extend([
+                    Input::Down(Ctl::Button(logical)),
+                    Input::Up(Ctl::Button(logical)),
+                ]);
+            }
+            rig.move_rel(5, 2);
+            let got = rig.collect(|c| {
+                matches!(
+                    c,
+                    Captured::Input {
+                        input: Input::Motion { .. },
+                        ..
+                    }
+                )
+            });
+            expected.push(Input::Motion { dx: 5, dy: 2 });
+            assert_eq!(Rig::inputs(&got), expected);
+            rig.ctl().set_mode(CaptureMode::Observe).unwrap();
+            assert!(rig.wait_free(true) && rig.wait_free(false));
+        }
+
+        #[test]
         #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
         fn xvfb_capture_suppress_grabs_and_forwards_input() {
             let mut rig = Rig::new(4096);
@@ -3204,6 +3405,29 @@ mod tests {
             // server jalan lagi: ungrab yang tertunda diproses, grab benar-benar lepas
             assert!(rig.wait_free(true), "grab keyboard harus bebas");
             assert!(rig.wait_free(false), "grab pointer harus bebas");
+        }
+
+        #[test]
+        #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+        fn xvfb_capture_extended_layout_emergency_chord() {
+            let mut rig = Rig::new(64);
+            rig.ctl().set_chord(&chord("F24")).unwrap();
+            rig.ctl().set_mode(CaptureMode::Suppress).unwrap();
+            for k in [K_CTRL, K_ALT, K_SHIFT, 202] {
+                rig.key(k, true);
+            }
+            let got = rig.collect(|event| matches!(event, Captured::Chord(_)));
+            assert_eq!(
+                Rig::inputs(&got),
+                [down_in(CTRL), down_in(ALT), down_in(SHIFT)]
+            );
+            assert_eq!(got.last(), Some(&Captured::Chord(ChordAction::ReturnLocal)));
+            assert!(rig.wait_free(false));
+            for k in [202, K_SHIFT, K_ALT, K_CTRL] {
+                rig.key(k, false);
+            }
+            assert!(rig.wait_free(true));
+            rig.ctl().set_mode(CaptureMode::Suppress).unwrap();
         }
 
         #[test]

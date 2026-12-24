@@ -32,8 +32,8 @@
 //! tetap hanya dari pengendali pemegang lease `Focus`, dan hanya pengendali yang
 //! mengirimnya. Berkas tidak disebar: tetap target -> hub atau Kirim eksplisit.
 //! Isi tertahan (`announce = false`) tidak diumumkan dan tidak dilayani `ClipFetch`.
-//! ponytail: dua salinan di dua perangkat dalam selang satu RTT bisa berakhir
-//! tertukar sampai salinan berikutnya; pemutus seri butuh jam/urutan bersama.
+//! A new session or grant can share existing content only via an explicit send.
+//! Concurrent direct mesh copies use the device order to break a crossed fetch.
 //!
 //! # Alur pesan (teks)
 //! `S: ClipAnnounce` -> hub `latest` -> (pemicu fokus) `ClipFetch` -> `S: ClipData`
@@ -83,8 +83,10 @@ use crate::proto::{
 
 /// Batas diam persiapan berkas dan penantian hasil publikasi.
 pub const FILE_IDLE: Duration = Duration::from_secs(60);
-/// Fetch teks tak berbalas lebih lama dari ini dibuang (`tick`).
+/// Maximum idle time for a text fetch or local clipboard read.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound even a continually trickling reply, allowing a full MiB at 2 KiB/s.
+const MAX_FETCH_DURATION: Duration = Duration::from_secs(10 * 60);
 /// Jumlah maksimum percobaan tulis (tulis awal + ulang) saat clipboard OS sibuk.
 pub const MAX_BUSY_RETRIES: u8 = 8;
 /// Give a slow link time to deliver a full text offer. Never resend on timeout.
@@ -103,6 +105,8 @@ pub enum ClipboardStatus {
     Applied,
     TooLarge,
     Failed,
+    /// The requested text did not arrive. The local clipboard was left intact.
+    TimedOut,
 }
 
 #[cfg(feature = "net")]
@@ -113,6 +117,7 @@ impl From<ClipboardStatus> for crate::engine::api::ClipboardStatus {
             ClipboardStatus::Idle => A::Idle,
             ClipboardStatus::Sending => A::Sending,
             ClipboardStatus::Unconfirmed => A::Unconfirmed,
+            ClipboardStatus::TimedOut => A::TimedOut,
             ClipboardStatus::Receiving => A::Receiving,
             ClipboardStatus::Applied => A::Applied,
             ClipboardStatus::TooLarge => A::TooLarge,
@@ -258,7 +263,52 @@ struct PeerState {
     /// Batas versi announce dari peer ini pada sesi ini (hub).
     announce_limit: Option<u64>,
     /// Local text already announced to this peer in this session.
-    mesh_announced: Option<u64>,
+    text_announcement: Option<TextAnnouncement>,
+    /// Existing copies require an explicit send when a connection opens or
+    /// a sharing direction becomes available. File grants are independent of text.
+    text_at_grant: ExistingCopy,
+    files_at_grant: ExistingCopy,
+}
+
+impl PeerState {
+    fn at_grant(&self, kind: ClipKind) -> ExistingCopy {
+        match kind {
+            ClipKind::Files { .. } => self.files_at_grant,
+            ClipKind::Text { .. } => self.text_at_grant,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExistingCopy {
+    // The engine need not poll while offline. A copy made just before a
+    // connection can therefore still be waiting for its first observation.
+    token: u64,
+    // The controller can also hold an announcement from a different peer.
+    relay: Option<(Endpoint, u64, u64)>,
+}
+
+impl ExistingCopy {
+    fn new(env: Env, latest: Option<Latest>) -> Self {
+        Self {
+            token: env.token,
+            relay: latest.map(|l| (l.source, l.session, l.version)),
+        }
+    }
+
+    fn matches(self, latest: Latest, env: Env) -> bool {
+        match latest.source {
+            Endpoint::Local => self.token == env.token,
+            Endpoint::Peer(_) => {
+                self.relay == Some((latest.source, latest.session, latest.version))
+            }
+        }
+    }
+}
+
+struct TextAnnouncement {
+    version: u64,
+    fetched: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +322,7 @@ struct PendingResult {
 #[derive(Clone, Copy)]
 struct Announced {
     version: u64,
+    kind: ClipKind,
     token: u64,
     /// false: isi tertahan hanya boleh dikirim ke tujuan yang dipilih secara eksplisit.
     shared: bool,
@@ -540,6 +591,70 @@ impl ClipSync {
         self.caps = caps;
     }
 
+    /// A temporary OS grant is narrower than a session. Preserve version
+    /// limits, focus and work of the still-available clipboard kind.
+    #[cfg(feature = "net")]
+    pub(crate) fn update_peer_caps(&mut self, peer: DeviceId, caps: Caps, env: Env) -> Vec<Output> {
+        let mut out = Vec::new();
+        let Some(ps) = self.peers.get_mut(&peer) else {
+            return out;
+        };
+        let changed = (ps.info.caps ^ caps) & (Caps::CLIP_TEXT | Caps::CLIP_FILES);
+        ps.info.caps = caps;
+        let existing = ExistingCopy::new(env, self.latest);
+        if changed.contains(Caps::CLIP_TEXT) {
+            ps.text_at_grant = existing;
+            ps.text_announcement = None;
+        }
+        if changed.contains(Caps::CLIP_FILES) {
+            ps.files_at_grant = existing;
+        }
+        let lost = changed.difference(caps);
+        if lost.is_empty() {
+            return out;
+        }
+        let endpoint = Endpoint::Peer(peer);
+        let text = lost.contains(Caps::CLIP_TEXT);
+        let files = lost.contains(Caps::CLIP_FILES);
+        if text {
+            self.waiters.retain(|(_, w)| *w != Waiter::Peer(peer));
+            if self
+                .pending_result
+                .is_some_and(|p| p.text_deadline.is_some())
+            {
+                self.fail_pending_result(peer, &mut out);
+            }
+        }
+        if files {
+            self.cancel_outstanding(|o| o.dest == peer || o.file.source == endpoint, &mut out);
+            if let Some((_, offer)) = self.clip.pending_files().filter(|(p, _)| *p == peer) {
+                out.extend(self.files_failed(peer, offer, env));
+                out.push(Output::CancelFiles {
+                    peer: endpoint,
+                    offer,
+                });
+            }
+        }
+        self.withdraw_where(
+            |i| i.publication.source == peer && if i.file_key.is_some() { files } else { text },
+            &mut out,
+        );
+        if self
+            .latest
+            .is_some_and(|l| l.source == endpoint && kind_matches(l.kind, lost))
+        {
+            if self.fetch.is_some() {
+                out.push(Output::Status(ClipboardStatus::Failed));
+            }
+            self.clear_latest();
+        } else {
+            self.jobs.retain(|job| {
+                job.dest() != endpoint || if job.file().is_some() { !files } else { !text }
+            });
+        }
+        out
+    }
+
     #[cfg(feature = "net")]
     pub(crate) fn rename_peer(&mut self, peer: DeviceId, name: &str) {
         if let Some(state) = self.peers.get_mut(&peer) {
@@ -555,7 +670,6 @@ impl ClipSync {
     // ------------------------------------------------------------ peer
 
     pub fn peer_up(&mut self, peer: DeviceId, info: PeerInfo, env: Env) -> Vec<Output> {
-        let _ = env;
         let mut out = Vec::new();
         self.revoked.remove(&peer);
         self.drop_peer_work(peer, true, &mut out);
@@ -574,12 +688,15 @@ impl ClipSync {
         if !info.mine.clip_write {
             self.withdraw_inflight(Some(peer), &mut out);
         }
+        let existing = ExistingCopy::new(env, self.latest);
         self.peers.insert(
             peer,
             PeerState {
                 info,
                 announce_limit: None,
-                mesh_announced: None,
+                text_announcement: None,
+                text_at_grant: existing,
+                files_at_grant: existing,
             },
         );
         self.drain(&mut out);
@@ -606,12 +723,21 @@ impl ClipSync {
             return out;
         };
         let old_perms = (ps.info.mine, ps.info.theirs);
-        let role = ps.info.role;
+        let newly_allowed = |files| {
+            missing_permission(old_perms.0, old_perms.1, files).is_some()
+                && missing_permission(mine, theirs, files).is_none()
+        };
+        if newly_allowed(false) {
+            ps.text_at_grant = ExistingCopy::new(env, self.latest);
+        }
+        if newly_allowed(true) {
+            ps.files_at_grant = ExistingCopy::new(env, self.latest);
+        }
         let old = ps.info.mine.clip_write;
         ps.info.mine = mine;
         ps.info.theirs = theirs;
         if !mine.clip_read || !theirs.clip_write {
-            ps.mesh_announced = None;
+            ps.text_announcement = None;
         }
         if old != mine.clip_write {
             if let Some(token) = self.clip.set_permission(peer, mine.clip_write) {
@@ -621,11 +747,11 @@ impl ClipSync {
                 self.withdraw_inflight(Some(peer), &mut out);
             }
         }
-        if !(mine.clip_write && theirs.clip_read)
-            && self
-                .latest
-                .is_some_and(|l| l.source == Endpoint::Peer(peer))
-        {
+        if self.latest.is_some_and(|l| {
+            l.source == Endpoint::Peer(peer)
+                && missing_permission(theirs, mine, matches!(l.kind, ClipKind::Files { .. }))
+                    .is_some()
+        }) {
             if self.fetch.is_some() {
                 out.push(Output::Status(ClipboardStatus::Failed));
             }
@@ -636,8 +762,6 @@ impl ClipSync {
             self.fail_pending_result(peer, &mut out);
             self.jobs.retain(|j| j.dest() != Endpoint::Peer(peer));
             self.cancel_outstanding_to(peer, |_| true, &mut out);
-        }
-        if !mine.clip_read {
             self.waiters.retain(|(_, w)| *w != Waiter::Peer(peer));
         }
         if let Some(reason) = missing_permission(theirs, mine, true) {
@@ -666,30 +790,15 @@ impl ClipSync {
         }
         if old_perms != (mine, theirs) {
             if let Some(l) = self.latest {
-                if role == Role::Controller
-                    && l.source == Endpoint::Local
-                    && self
-                        .announced
-                        .is_some_and(|a| a.shared && a.token == env.token)
-                    && (!old_perms.0.clip_read
-                        || (matches!(l.kind, ClipKind::Files { .. }) && !old_perms.0.files_send))
-                {
-                    self.announce_local(peer, l.kind, l.version, &mut out);
-                }
                 if matches!(l.kind, ClipKind::Files { .. }) {
                     let e = Endpoint::Peer(peer);
                     if missing_permission(mine, theirs, true).is_some() {
                         self.cancel_outstanding_to(peer, |_| true, &mut out);
                         self.jobs.retain(|j| j.dest() != e);
                     }
-                    if l.source == e && missing_permission(theirs, mine, true).is_some() {
-                        self.cancel_outstanding(|o| o.file.source == e, &mut out);
-                        self.jobs.clear();
-                    }
-                    if self.handled.is_some_and(|k| {
-                        (k.0 == e && missing_permission(mine, theirs, true).is_some())
-                            || (k.1 == e && missing_permission(theirs, mine, true).is_some())
-                    }) {
+                    if self.handled.is_some_and(|k| k.0 == e)
+                        && missing_permission(mine, theirs, true).is_some()
+                    {
                         self.handled = None;
                     }
                 }
@@ -818,6 +927,7 @@ impl ClipSync {
         let version = self.local_version;
         self.announced = Some(Announced {
             version,
+            kind,
             token: meta.token,
             shared: announce,
         });
@@ -866,10 +976,19 @@ impl ClipSync {
             return;
         };
         let info = &state.info;
-        if !kind_matches(kind, info.caps) {
+        if !kind_matches(kind, info.caps)
+            || self.announced.is_none_or(|a| {
+                !a.shared || a.version != version || a.token == state.at_grant(kind).token
+            })
+        {
             return;
         }
         let files = matches!(kind, ClipKind::Files { .. });
+        // A controller that opted out must not receive even the type or size
+        // of a copy, or gain a fetchable version when access is restored.
+        if !info.theirs.clip_write || (files && !info.theirs.files_receive) {
+            return;
+        }
         if !info.mine.clip_read || (files && !info.mine.files_send) {
             let reason = if !info.mine.clip_read {
                 "This device needs clipboard read permission"
@@ -887,11 +1006,19 @@ impl ClipSync {
             });
             out.push(Output::Status(ClipboardStatus::Failed));
         } else {
-            if !files && info.caps.contains(Caps::CLIP_MESH) {
-                if state.mesh_announced == Some(version) {
+            if !files {
+                if info.caps.contains(Caps::CLIP_MESH)
+                    && state
+                        .text_announcement
+                        .as_ref()
+                        .is_some_and(|a| a.version == version)
+                {
                     return;
                 }
-                state.mesh_announced = Some(version);
+                state.text_announcement = Some(TextAnnouncement {
+                    version,
+                    fetched: false,
+                });
             }
             self.send(out, peer, Message::ClipAnnounce { version, kind });
         }
@@ -940,6 +1067,10 @@ impl ClipSync {
                     let ok = self.peers.get(&p).is_some_and(|s| {
                         (s.info.role == Role::Controller || s.info.caps.contains(Caps::CLIP_MESH))
                             && s.info.mine.clip_read
+                            && s.info.theirs.clip_write
+                            && s.text_announcement
+                                .as_ref()
+                                .is_some_and(|a| a.version == version)
                     });
                     if ok {
                         self.send(
@@ -1012,7 +1143,7 @@ impl ClipSync {
                 self.handle_announce(peer, *version, *kind, env, &mut out);
             }
             Message::ClipFetch { version } if role == Role::Controller || mesh => {
-                self.handle_fetch(peer, *version, &mut out);
+                self.handle_fetch(peer, *version, env, &mut out);
             }
             Message::ClipData { version, text } if role == Role::Target || mesh => {
                 self.handle_data(peer, *version, text, env, &mut out);
@@ -1040,28 +1171,28 @@ impl ClipSync {
         env: Env,
         out: &mut Vec<Output>,
     ) {
-        if self.paused {
-            return;
-        }
         let Some(ps) = self.peers.get_mut(&peer) else {
             return;
         };
-        if !kind_matches(kind, ps.info.caps) || ps.announce_limit.is_some_and(|v| version <= v) {
+        if ps.announce_limit.is_some_and(|v| version <= v) {
             return;
         }
-        if !(ps.info.mine.clip_write && ps.info.theirs.clip_read) {
+        // Consume denied versions too. Repeating a previously blocked
+        // announcement after a grant or resume must not trigger a fetch.
+        ps.announce_limit = Some(version);
+        if self.paused || !kind_matches(kind, ps.info.caps) || !local_kind_ok(kind, self.caps) {
+            return;
+        }
+        let files = matches!(kind, ClipKind::Files { .. });
+        if let Some(reason) = missing_permission(ps.info.theirs, ps.info.mine, files) {
             self.permission_issue = Some(PermissionIssue {
                 source: Endpoint::Peer(peer),
                 generation: ps.info.session,
                 version,
                 dest: Endpoint::Local,
                 dest_generation: 0,
-                files: matches!(kind, ClipKind::Files { .. }),
-                reason: if ps.info.mine.clip_write {
-                    "The source device needs clipboard read permission"
-                } else {
-                    "The controller needs clipboard write permission"
-                },
+                files,
+                reason,
             });
             out.push(Output::Status(ClipboardStatus::Failed));
             return;
@@ -1069,7 +1200,6 @@ impl ClipSync {
         if matches!(kind, ClipKind::Text { bytes } if bytes as usize > MAX_CLIP_TEXT_BYTES) {
             return;
         }
-        ps.announce_limit = Some(version);
         let session = ps.info.session;
         self.cancel_outstanding(|_| true, out);
         self.set_latest(Latest {
@@ -1081,22 +1211,60 @@ impl ClipSync {
         self.evaluate(env, out);
     }
 
-    fn handle_fetch(&mut self, peer: DeviceId, version: u64, out: &mut Vec<Output>) {
-        let Some(ps) = self.peers.get(&peer) else {
+    fn handle_fetch(&mut self, peer: DeviceId, version: u64, env: Env, out: &mut Vec<Output>) {
+        let Some(ps) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let Some(local) = self.announced else {
             return;
         };
         if self.paused
             || !self.caps.text
             || !ps.info.caps.contains(Caps::CLIP_TEXT)
             || !ps.info.mine.clip_read
+            || !ps.info.theirs.clip_write
+            || !local.shared
+            || local.version != version
+            || local.token != env.token
         {
             return;
         }
-        if !self
-            .announced
-            .is_some_and(|a| a.shared && a.version == version)
-        {
+        // Only the session that received this text announcement can fetch it.
+        let Some(sent) = ps
+            .text_announcement
+            .as_mut()
+            .filter(|a| a.version == version)
+        else {
             return;
+        };
+        let first_request = !std::mem::replace(&mut sent.fetched, true);
+
+        // On the ordered control channel, two outstanding first fetches mean
+        // both peers copied before seeing the other's announcement. Prefer the
+        // same device on both ends without comparing clocks or version counters.
+        // Still answer the request through the usual fresh, sensitive-aware read.
+        if first_request
+            && self.self_id > peer
+            && ps.info.caps.contains(Caps::CLIP_MESH)
+            && ps.info.theirs.clip_write
+            && self.fetch.as_ref().is_some_and(|f| {
+                f.source == Endpoint::Peer(peer)
+                    && f.session == ps.info.session
+                    && f.token == env.token
+                    && self.mesh_handled == Some((peer, f.session, f.version))
+            })
+            && !self
+                .jobs
+                .iter()
+                .any(|job| job.explicit() && job.dest() != Endpoint::Local)
+        {
+            self.set_latest(Latest {
+                source: Endpoint::Local,
+                session: 0,
+                version,
+                kind: local.kind,
+            });
+            out.push(Output::Status(ClipboardStatus::Idle));
         }
         // Selalu baca ulang: bila baca sebelumnya gagal tanpa laporan, penanti lama
         // tidak boleh membuat permintaan berikutnya diam selamanya.
@@ -1179,8 +1347,8 @@ impl ClipSync {
         let session = ps.info.session;
         let role = ps.info.role;
         let supported = match payload {
-            ClipPayload::Text(_) => self.caps.text,
-            ClipPayload::Files { .. } => self.caps.files,
+            ClipPayload::Text(_) => self.caps.text && ps.info.caps.contains(Caps::CLIP_TEXT),
+            ClipPayload::Files { .. } => self.caps.files && ps.info.caps.contains(Caps::CLIP_FILES),
         };
         let lease_ok = matches!(self.lease, Some((p, LeasePurpose::Focus)) if p == peer);
         // Eksplisit: dari peer berizin mana pun. Otomatis: hanya dari pengendali
@@ -1263,6 +1431,7 @@ impl ClipSync {
         payload: &ClipPayload,
         out: &mut Vec<Output>,
     ) {
+        self.clip.decline_version(peer, version);
         self.send(
             out,
             peer,
@@ -1470,6 +1639,15 @@ impl ClipSync {
         {
             return Err(SendError::Unsupported);
         }
+        if let (false, Endpoint::Peer(peer)) = (explicit, dest) {
+            if self
+                .peers
+                .get(&peer)
+                .is_some_and(|p| p.at_grant(l.kind).matches(l, env))
+            {
+                return Err(SendError::NothingToSend);
+            }
+        }
         self.check_route(l, dest)?;
         if let Endpoint::Peer(s) = l.source {
             if !self.source_leg_ok(s) {
@@ -1481,7 +1659,7 @@ impl ClipSync {
         }
         // Mesh peers fetch local text without a focus lease. An additional
         // implicit offer would overwrite the same copy or be rejected by
-        // another controller. A new session may have missed the announcement.
+        // another controller. Previous sessions cannot trigger a new announcement.
         if let (false, Endpoint::Local, Endpoint::Peer(peer), ClipKind::Text { .. }) =
             (explicit, l.source, dest, l.kind)
         {
