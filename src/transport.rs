@@ -7,11 +7,14 @@ use crate::proto::{DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_P
 use ring::hmac;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{
+    ClientConfig, ClientConnection, ConfigBuilder, RootCertStore, ServerConfig, ServerConnection,
+    WantsVerifier,
+};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
@@ -26,6 +29,24 @@ pub use verify::PairAcceptGate;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type TlsBuilderResult<Side> =
+    std::result::Result<ConfigBuilder<Side, WantsVerifier>, rustls::Error>;
+
+// D-07 pins ring for the core. Keep its provider local so that other users of
+// rustls in the desktop process cannot change how Tetituts verifies peers.
+#[allow(deprecated)] // rustls 0.23.48 deprecated ring's provider for lack of post-quantum support.
+static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
+
+pub(crate) fn tls_client_builder() -> TlsBuilderResult<ClientConfig> {
+    ClientConfig::builder_with_provider(Arc::clone(&PROVIDER))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+}
+
+fn tls_server_builder() -> TlsBuilderResult<ServerConfig> {
+    ServerConfig::builder_with_provider(Arc::clone(&PROVIDER))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
@@ -69,6 +90,27 @@ impl Credentials {
         Ok(roots)
     }
 
+    pub(crate) fn client_config(&self, channel: Channel) -> Result<Arc<ClientConfig>> {
+        let mut config = tls_client_builder()?
+            .with_root_certificates(self.peer_roots()?)
+            .with_client_auth_cert(vec![self.certificate.clone()], self.key.clone_key())?;
+        config.alpn_protocols = vec![channel.protocol().to_vec()];
+        Ok(Arc::new(config))
+    }
+
+    pub(crate) fn server_config(&self, channels: &[Channel]) -> Result<Arc<ServerConfig>> {
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(self.peer_roots()?),
+            Arc::clone(&PROVIDER),
+        )
+        .build()?;
+        let mut config = tls_server_builder()?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![self.certificate.clone()], self.key.clone_key())?;
+        config.alpn_protocols = channels.iter().map(|c| c.protocol().to_vec()).collect();
+        Ok(Arc::new(config))
+    }
+
     pub fn connect(
         &self,
         socket: TcpStream,
@@ -76,21 +118,12 @@ impl Credentials {
         channel: Channel,
         timeout: Duration,
     ) -> Result<Connection> {
-        let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(self.peer_roots()?)
-            .with_client_auth_cert(vec![self.certificate.clone()], self.key.clone_key())?;
-        config.alpn_protocols = vec![channel.protocol().to_vec()];
-        let tls = ClientConnection::new(Arc::new(config), server_name)?;
+        let tls = ClientConnection::new(self.client_config(channel)?, server_name)?;
         self.handshake(tls.into(), socket, timeout)
     }
 
     pub fn accept(&self, socket: TcpStream, timeout: Duration) -> Result<Connection> {
-        let verifier = WebPkiClientVerifier::builder(Arc::new(self.peer_roots()?)).build()?;
-        let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(vec![self.certificate.clone()], self.key.clone_key())?;
-        config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
-        let tls = ServerConnection::new(Arc::new(config))?;
+        let tls = ServerConnection::new(self.server_config(&[Channel::Control, Channel::Data])?)?;
         self.handshake(tls.into(), socket, timeout)
     }
 

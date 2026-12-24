@@ -69,7 +69,8 @@ impl Identity {
         roots
             .add(identity.certificate.clone())
             .map_err(|_| invalid_identity())?;
-        rustls::ClientConfig::builder()
+        crate::transport::tls_client_builder()
+            .map_err(|_| invalid_identity())?
             .with_root_certificates(roots)
             .with_client_auth_cert(
                 vec![identity.certificate.clone()],

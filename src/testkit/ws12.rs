@@ -15,12 +15,11 @@ use crate::control_session::Frame;
 use crate::identity::SERVER_NAME;
 use crate::link::{ControlBinding, NbConnection, NbIo};
 use crate::proto::{
-    decode_msg_frame, encode_msg_frame, DeviceId, FrameTag, Message, PartReader, ALPN_CONTROL,
-    MAX_FRAME_BYTES,
+    decode_msg_frame, encode_msg_frame, DeviceId, FrameTag, Message, PartReader, MAX_FRAME_BYTES,
 };
+use crate::transport::Channel;
 use rustls::pki_types::ServerName;
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{ClientConnection, ServerConnection};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -257,31 +256,6 @@ fn wire(payload: &[u8]) -> Vec<u8> {
 
 // ---------------------------------------------------------------- TCP nyata
 
-fn client_config(creds: &crate::transport::Credentials) -> io::Result<Arc<ClientConfig>> {
-    let mut roots = RootCertStore::empty();
-    roots.add(creds.peer.clone()).map_err(other)?;
-    let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_client_auth_cert(vec![creds.certificate.clone()], creds.key.clone_key())
-        .map_err(other)?;
-    cfg.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
-    Ok(Arc::new(cfg))
-}
-
-fn server_config(creds: &crate::transport::Credentials) -> io::Result<Arc<ServerConfig>> {
-    let mut roots = RootCertStore::empty();
-    roots.add(creds.peer.clone()).map_err(other)?;
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(other)?;
-    let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![creds.certificate.clone()], creds.key.clone_key())
-        .map_err(other)?;
-    cfg.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
-    Ok(Arc::new(cfg))
-}
-
 fn handshake(tls: &mut rustls::Connection, stream: &mut TcpStream) -> io::Result<()> {
     while tls.is_handshaking() {
         tls.complete_io(stream)?;
@@ -467,9 +441,10 @@ pub fn tcp_nb_pair(throttle: Option<u64>) -> io::Result<TcpLink> {
     let acceptor = std::thread::spawn(move || -> io::Result<(rustls::Connection, TcpStream)> {
         let (mut stream, _) = server_l.accept()?;
         stream.set_nodelay(true)?;
-        let mut tls: rustls::Connection = ServerConnection::new(server_config(&server_creds)?)
-            .map_err(other)?
-            .into();
+        let cfg = server_creds
+            .server_config(&[Channel::Control])
+            .map_err(other)?;
+        let mut tls: rustls::Connection = ServerConnection::new(cfg).map_err(other)?.into();
         handshake(&mut tls, &mut stream)?;
         Ok((tls, stream))
     });
@@ -479,7 +454,10 @@ pub fn tcp_nb_pair(throttle: Option<u64>) -> io::Result<TcpLink> {
     };
     stream.set_nodelay(true)?;
     let mut tls_c: rustls::Connection = ClientConnection::new(
-        client_config(&creds.client)?,
+        creds
+            .client
+            .client_config(Channel::Control)
+            .map_err(other)?,
         ServerName::try_from(SERVER_NAME).map_err(other)?,
     )
     .map_err(other)?

@@ -37,12 +37,8 @@
 //!   jatuhkan = percobaan gagal tanpa dialog), untuk menghabiskan kuota jendela.
 //! * Engine tidak punya kait pembeku tautan; penerus TCP adalah alternatifnya.
 //!
-//! Catatan konfigurasi TLS: `transport::Channel::protocol` bersifat privat,
-//! sehingga `tcp_connection_pair` tetap memakai ALPN `transport` lama sampai WS-10,
-//! sedangkan pasangan dalam memori (`nb_connection_pair`) memakai
-//! `proto::ALPN_CONTROL` (`tetituts/control/2`). Konfigurasi klien/server lainnya (TLS 1.3,
-//! otentikasi klien, verifier akar tunggal peer) disalin dari
-//! `Credentials::{connect, accept}` memakai bidang publik `Credentials`.
+//! Pasangan dalam memori memakai konfigurasi TLS dari `Credentials` yang sama
+//! dengan transport TCP, dengan ALPN khusus kanal kendali di kedua ujung.
 #![allow(dead_code)]
 
 use super::clock::ManualClock;
@@ -53,11 +49,10 @@ use crate::identity::{Identity, SERVER_NAME};
 use crate::layout_doc::LayoutDoc;
 use crate::link::{ControlBinding, NbConnection, NbIo, EXPORTER_CONTROL_BIND};
 use crate::ports::{BleTransport, DuplexIo};
-use crate::proto::{DeviceId, LeasePurpose, Message, OfferId, ALPN_CONTROL};
+use crate::proto::{DeviceId, LeasePurpose, Message, OfferId};
 use crate::transport::{Channel, Connection, Credentials};
 use rustls::pki_types::ServerName;
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{ClientConnection, ServerConnection};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, Weak};
@@ -202,37 +197,21 @@ pub fn nb_connection_pair(opts: DuplexOpts) -> io::Result<NbPair> {
     let clock = opts.clock.clone();
     let (mut io_c, mut io_s, handle) = duplex_pair_with_handle(opts);
 
-    let mut roots = RootCertStore::empty();
-    roots.add(creds.client.peer.clone()).map_err(other)?;
-    let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            vec![creds.client.certificate.clone()],
-            creds.client.key.clone_key(),
-        )
-        .map_err(other)?;
-    cfg.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
     let mut tls_c: rustls::Connection = ClientConnection::new(
-        Arc::new(cfg),
+        creds
+            .client
+            .client_config(Channel::Control)
+            .map_err(other)?,
         ServerName::try_from(SERVER_NAME).map_err(other)?,
     )
     .map_err(other)?
     .into();
 
-    let mut roots = RootCertStore::empty();
-    roots.add(creds.server.peer.clone()).map_err(other)?;
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
+    let cfg = creds
+        .server
+        .server_config(&[Channel::Control])
         .map_err(other)?;
-    let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            vec![creds.server.certificate.clone()],
-            creds.server.key.clone_key(),
-        )
-        .map_err(other)?;
-    cfg.alpn_protocols = vec![ALPN_CONTROL.to_vec()];
-    let mut tls_s: rustls::Connection = ServerConnection::new(Arc::new(cfg)).map_err(other)?.into();
+    let mut tls_s: rustls::Connection = ServerConnection::new(cfg).map_err(other)?.into();
 
     let mut stalls = 0;
     loop {
@@ -2027,6 +2006,7 @@ pub fn clone_identity(identity: &Identity) -> Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::ALPN_CONTROL;
 
     #[test]
     fn test_clock_advances_manually() {

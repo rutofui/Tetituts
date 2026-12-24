@@ -308,6 +308,7 @@ pub fn is_unknown_ca(err: &(dyn std::error::Error + 'static)) -> bool {
 mod tests {
     use super::*;
     use crate::proto::Perms;
+    use crate::transport::tls_client_builder;
     use crate::trust::TrustedPeer;
     use rustls::client::ResolvesClientCert;
     use rustls::sign::CertifiedKey;
@@ -602,7 +603,8 @@ mod tests {
 
     fn raw_config(alpn: Vec<Vec<u8>>, own: &Identity) -> Arc<ClientConfig> {
         let verifier = Arc::new(PairServerVerifier::new(own.certificate().clone()));
-        let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut cfg = tls_client_builder()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(vec![own.certificate().clone()], own.private_key())
@@ -714,7 +716,8 @@ mod tests {
             w.client_store.clone(),
             w.s.fingerprint(),
         ));
-        let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut cfg = tls_client_builder()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_cert_resolver(Arc::new(Forged(forged)));

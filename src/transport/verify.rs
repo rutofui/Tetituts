@@ -5,7 +5,7 @@
 //! connection. The builders disable resumption on both ends and never build
 //! a `WebPkiClientVerifier`. See `docs/kontrak/rustls-d07.md` for API limits.
 
-use super::Result;
+use super::{tls_client_builder, tls_server_builder, Result, PROVIDER};
 use crate::pairing::MAX_CERTIFICATE_BYTES;
 use crate::proto::DeviceId;
 use crate::trust::TrustStore;
@@ -21,11 +21,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-// Contract D-07 pins `ring` as the core crypto provider; rustls 0.23.48 deprecated
-// `ring::default_provider` in favor of post-quantum aws-lc-rs.
-#[allow(deprecated)]
 fn algorithms() -> WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    PROVIDER.signature_verification_algorithms
 }
 
 fn unknown_issuer() -> Error {
@@ -370,7 +367,7 @@ pub(crate) fn server_config(
     verifier: Arc<dyn ClientCertVerifier>,
     alpn: &[u8],
 ) -> Result<Arc<ServerConfig>> {
-    let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut cfg = tls_server_builder()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![cert], key)?;
     cfg.alpn_protocols = vec![alpn.to_vec()];
@@ -386,7 +383,7 @@ pub(crate) fn client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     alpn: &[u8],
 ) -> Result<Arc<ClientConfig>> {
-    let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut cfg = tls_client_builder()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![cert], key)?;
@@ -667,7 +664,8 @@ mod tests {
         w.open();
         let sc = pair_server(&s, &w);
         let v = Arc::new(PairServerVerifier::new(c.certificate().clone()));
-        let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut cfg = tls_client_builder()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(v)
             .with_client_auth_cert(
@@ -771,7 +769,8 @@ mod tests {
         let key_b = rustls::crypto::ring::sign::any_supported_type(&b.private_key()).unwrap();
         let forged = Arc::new(CertifiedKey::new(vec![a.certificate().clone()], key_b));
         let v = Arc::new(TrustedServerVerifier::new(cs.clone(), id_of(&s)));
-        let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut cfg = tls_client_builder()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(v)
             .with_client_cert_resolver(Arc::new(Forged(forged)));

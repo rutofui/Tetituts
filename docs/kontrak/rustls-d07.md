@@ -4,6 +4,13 @@ The tests used rustls 0.23.46 from `Cargo.lock`, the `std` and `ring` features, 
 The early `d07` contract-test module ran 12 in-memory tests through `duplex_pair`. The module was later removed. Tests in `src/transport` cover the production behavior.
 A-5 concluded that all the required APIs were available and worked. D-07 can proceed with the adjustments under [D-07 review](#d-07-review).
 
+The table below records the original 0.23.46 probes. As of 0.23.49,
+`src/transport.rs` supplies the D-07 ring provider explicitly to both TLS
+builders and to `WebPkiClientVerifier`. The builders select TLS 1.3 with
+`with_protocol_versions`. The custom verifiers use the same provider for
+signature verification. The in-memory and TCP test helpers share the
+credential configuration with the application.
+
 ## APIs and test evidence
 
 | Requirement | API and behavior | Test evidence |
