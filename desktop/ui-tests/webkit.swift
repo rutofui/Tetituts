@@ -210,10 +210,11 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
 
 var failures = 0
 // The header grows above 660px and the navigation moves to the side above
-// 780px. Check the first taller layouts as well as the minimum window.
+// 780px. The controls below the map are compact up to 760px. Check the
+// first taller layouts as well as the minimum window.
 let sizes = [
-    (520, 560, [1, 2]), (520, 664, [1]), (780, 661, [1]), (781, 560, [1]),
-    (850, 741, [1]), (900, 780, [1]), (900, 800, [1]), (1140, 800, [1, 2]),
+    (520, 560, [1, 2]), (520, 664, [1]), (520, 761, [1]), (780, 661, [1]), (780, 761, [1]), (781, 560, [1]),
+    (781, 761, [1]), (850, 741, [1]), (900, 780, [1]), (900, 800, [1]), (1140, 800, [1, 2]),
 ]
 for (width, height, zooms) in sizes {
     for zoom in zooms {

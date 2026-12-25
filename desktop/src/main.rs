@@ -299,6 +299,27 @@ fn grant_native_drop<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri
     }
 }
 
+/// Drag positions use window units, and the page divides them by its zoom. On
+/// macOS WebKit reports a window width of zero, so the page cannot tell that
+/// zoom on its own. Send the width at the start of every drag.
+fn report_drag_window<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
+    use tauri::Emitter;
+    let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) = event else {
+        return;
+    };
+    if window.label() != tray::MAIN_LABEL {
+        return;
+    }
+    if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+        let width = size.to_logical::<f64>(scale).width;
+        let _ = window.emit_to(
+            tray::MAIN_LABEL,
+            "tetituts://drag-window",
+            serde_json::json!({ "width": width }),
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "windows")]
@@ -512,6 +533,7 @@ fn main() {
             Ok(())
         })
         .on_window_event(grant_native_drop)
+        .on_window_event(report_drag_window)
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                 return;
@@ -740,6 +762,46 @@ mod tests {
         grant_native_drop(&window, &drop);
         assert!(take().is_some());
         assert!(take().is_none());
+    }
+
+    #[test]
+    fn every_drag_over_the_main_window_reports_its_width_once() {
+        use tauri::{DragDropEvent, Listener, PhysicalPosition, WindowEvent};
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let make_window = |label| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+                .as_ref()
+                .window()
+        };
+        let (window, other) = (make_window("main"), make_window("indicator"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.listen_any("tetituts://drag-window", move |event| {
+            tx.send(serde_json::from_str::<Value>(event.payload()).unwrap())
+                .unwrap();
+        });
+        let position = PhysicalPosition::new(42.0, 24.0);
+        let enter = || {
+            WindowEvent::DragDrop(DragDropEvent::Enter {
+                paths: Vec::new(),
+                position,
+            })
+        };
+        report_drag_window(&other, &enter());
+        report_drag_window(
+            &window,
+            &WindowEvent::DragDrop(DragDropEvent::Over { position }),
+        );
+        report_drag_window(&window, &WindowEvent::DragDrop(DragDropEvent::Leave));
+        assert!(rx.try_recv().is_err());
+        report_drag_window(&window, &enter());
+        let expected = window
+            .inner_size()
+            .unwrap()
+            .to_logical::<f64>(window.scale_factor().unwrap());
+        assert_eq!(rx.try_recv().unwrap()["width"], expected.width);
+        assert!(rx.try_recv().is_err());
     }
 
     fn call(cmd: &str, args: Value) -> Result<Value, Value> {

@@ -885,7 +885,15 @@ progress { accent-color: var(--fill); }
   .shell-session { min-height: 0; padding-block: 6px; }
   .shell-main > section { padding-block: 8px 12px; }
 }
+/* Beside the full side menu, the views and "Connect a computer" fit on one line. */
+@media (min-width: 781px) and (max-width: 960px) {
+  .shell-heading { gap: 12px; }
+  .shell-views { gap: 2px; }
+  .shell-views button { padding-inline: 8px; }
+}
 @media (max-width: 780px) and (max-height: 660px) {
+  .shell-heading, .shell-session { padding-block: 4px; }
+  .shell-main > section { padding-top: 4px; }
   .shell-sidebar { display: flex; flex-direction: row; align-items: center; padding-block: 4px; }
   .shell-brand, .shell-local { display: none; }
   .shell-nav { flex: 1; min-width: 0; }
@@ -907,8 +915,8 @@ progress { accent-color: var(--fill); }
 @media (max-width: 460px), (max-width: 780px) and (max-height: 460px) {
   body { --gutter: 10px; }
   .shell-sidebar { gap: 6px; padding: 4px 8px; }
-  .shell-toolbar { max-height: 40vh; display: flex; flex-direction: column; }
-  .shell-heading, .shell-session { flex: none; gap: 4px; padding: 4px 0; }
+  .shell-toolbar { max-height: 50vh; display: flex; flex-direction: column; }
+  .shell-heading, .shell-session { flex: none; gap: 2px 4px; padding: 2px 0; }
   .shell-session { order: -1; }
   .shell-heading [data-back] { font-size: 0; }
   .shell-heading [data-back]::before { content: "‹"; font-size: var(--font-section); line-height: 1; }

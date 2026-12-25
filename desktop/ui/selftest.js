@@ -247,6 +247,7 @@ export async function runUiSelfTest(env) {
           const position = { x: (box.left + box.width / 2) * scale, y: (box.top + box.height / 2) * scale };
           const payload = { paths: ["/tmp/Résumé #1.txt"], position };
           ipc.emit("tauri://drag-enter", payload);
+          ipc.emit(ipc.EVENTS.drag_window, { width: initial });
           ipc.emit("tauri://drag-over", { position });
           if (!target.hasAttribute("data-file-hover")) {
             const hit = doc.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);

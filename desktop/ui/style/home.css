@@ -20,8 +20,10 @@
   pointer-events: none;
   z-index: -1;
 }
+/* The map takes what the controls below it leave, so that they stay in view in
+   every window size. Each breakpoint subtracts the height of those controls. */
 .home-art {
-  height: clamp(174px, min(30vw, 33vh), 350px);
+  height: clamp(174px, min(30vw, 33vh, 100vh - 562px), 350px);
   position: relative;
   background: radial-gradient(ellipse closest-side, var(--accent-soft), transparent);
 }
@@ -214,8 +216,11 @@
   .home-names button span, .home-names button span::before { transition: color .18s, background-color .18s; }
 }
 
+@media(max-width:960px) {
+  .home-art { height: clamp(150px, min(30vw, 33vh, 100vh - 606px), 350px); }
+}
 @media(max-width:780px) {
-  .home-art { height: clamp(120px, 29vw, 200px); max-height: 28vh; }
+  .home-art { height: clamp(120px, min(29vw, 28vh, 100vh - 606px), 200px); }
   /* The controls below wrap to more lines here. Leave spare room at the end of
      the page, so that selecting a computer cannot move the map. */
   .home-desk { flex: none; gap: 4px; padding: 0 0 8px; }
@@ -223,8 +228,11 @@
   .home-names button { font-size: var(--caption); padding: 6px; }
   .home-row { padding: 12px 0; }
 }
+@media(max-width:640px) {
+  .home-art { height: clamp(120px, min(29vw, 28vh, 100vh - 642px), 200px); }
+}
 @media(max-height:760px) {
-  .home-art { height: clamp(114px, min(29vw, 31vh), 230px); }
+  .home-art { height: clamp(114px, min(29vw, 31vh, 100vh - 424px), 230px); }
   .home-art[data-horizontal="true"] { margin-bottom: 6px; }
   .home-desk { gap: 4px; padding: 0 0 8px; }
   .home-hint { margin: 1px 0; }
@@ -236,8 +244,17 @@
   .home-sharing-title { padding-bottom: 0; }
   .home-row > div > p, .home-clip-details { margin-top: 1px; }
 }
+@media(max-height:760px) and (max-width:780px) {
+  .home-art { height: clamp(114px, min(29vw, 31vh, 100vh - 538px), 230px); }
+}
 @media(max-height:660px) and (max-width:780px) {
-  .home-art { height: clamp(82px, min(21vh, 100vh - 450px), 142px); }
+  .home-art { height: clamp(82px, min(21vh, 100vh - 474px), 142px); }
+  [data-panel="home"] { gap: 4px; }
+  .home-desk { gap: 2px; padding-bottom: 4px; }
+  .home-names button { gap: 0; padding-block: 2px; }
+}
+@media(min-width:461px) {
+  .home-setup { flex-wrap: nowrap; }
 }
 /* Give the direction and compatibility hint a full line under the controls. */
 @media(min-width:461px) and (max-height:760px) {

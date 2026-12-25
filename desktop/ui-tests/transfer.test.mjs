@@ -637,12 +637,16 @@ test("native drops track WebKit zoom and the monitor scale independently, even a
     const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
     m.doc.elementFromPoint = (x, y) => Math.abs(x - 317) < .01 && Math.abs(y - 104) < .01 ? zone() : null;
     for (const [outerWidth, scale, dpr] of [[824, 1.2, 1.2], [1033, 1.4, 2.8], [660, .6, 1.2], [800, 1, 2]]) {
+      // WebKit on macOS always reports an outer width of zero.
       m.doc.defaultView = {
-        devicePixelRatio: dpr, outerWidth, innerWidth: Math.floor(outerWidth / scale),
+        devicePixelRatio: dpr, outerWidth: session === "macos" ? 0 : outerWidth, innerWidth: Math.floor(outerWidth / scale),
         visualViewport: { width: outerWidth / scale },
       };
       const units = session === "windows" ? dpr : scale;
       const position = { x: 317 * units, y: 104 * units };
+      ipc.emit("tauri://drag-enter", { position });
+      ipc.emit(ipc.EVENTS.drag_window, { width: outerWidth });
+      assert.ok(zone().hasAttribute("data-file-hover"), `${session} ${scale}x${dpr}, before the pointer moves`);
       ipc.emit("tauri://drag-over", { position });
       assert.ok(zone().hasAttribute("data-file-hover"), `${session} ${scale}x${dpr}`);
       ipc.emit("tauri://drag-drop", { paths: ["/tmp/test.txt"], position });

@@ -100,18 +100,20 @@ export function createFileSender(root, ctx, render, activeHeading) {
   // WebView2 reports physical client pixels. GTK and AppKit report window
   // units, which diverge from CSS pixels after zoom, even on a 1x display.
   // The full-width WebView lets us account for zoom without also applying
-  // the monitor scale a second time on WebKit.
-  function dropScale() {
+  // the monitor scale a second time on WebKit. AppKit leaves outerWidth at
+  // zero, so the app sends the width of the window with the drag.
+  function dropScale(position) {
     const win = doc.defaultView;
     if (state.backends?.session === "windows") return win?.devicePixelRatio || 1;
     const width = win?.visualViewport?.width || win?.innerWidth;
-    return width > 0 && win?.outerWidth > 0 ? win.outerWidth / width : 1;
+    const outer = win?.outerWidth || position.windowWidth;
+    return width > 0 && outer > 0 ? outer / width : 1;
   }
 
   function dropAt(position) {
     if (!state || sending || dead
         || !Number.isFinite(position?.x) || !Number.isFinite(position?.y)) return null;
-    const scale = dropScale();
+    const scale = dropScale(position);
     const node = doc.elementFromPoint?.(position.x / scale, position.y / scale)?.closest?.("[data-file-recipient]");
     if (!node || node.closest("[hidden]")) return null;
     // Sharing already accepts files. A drop on a specific recipient selects

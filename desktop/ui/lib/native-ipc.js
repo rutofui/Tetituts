@@ -8,6 +8,7 @@ export const EVENTS = Object.freeze({
   diagnosis: "tetituts://diagnosis",
   notice: "tetituts://notice",
   app_update_progress: "tetituts://app-update-progress",
+  drag_window: "tetituts://drag-window",
 });
 
 export function unavailable(cmd) {
@@ -65,6 +66,10 @@ export function listen(event, handler, required = false) {
 
 export function onFileDrop(fn, onDrag, onMove, subscribe = listen) {
   let dragging = false;
+  // WebKit on macOS hides the window width from the page. The app sends it when
+  // a drag starts, just after the first position.
+  let windowWidth = 0, last;
+  const place = (position) => (last = position) && { ...position, windowWidth };
   const highlight = (active) => {
     if (dragging === active) return;
     dragging = active;
@@ -73,16 +78,20 @@ export function onFileDrop(fn, onDrag, onMove, subscribe = listen) {
   const drop = subscribe("tauri://drag-drop", (p) => {
     highlight(false);
     const paths = Array.isArray(p?.paths) ? p.paths : [];
-    if (paths.length) fn(paths, p.position);
+    if (paths.length) fn(paths, place(p.position));
   });
   if (!onDrag && !onMove) return drop;
   const move = (p) => {
     highlight(true);
-    onMove?.(p?.position);
+    onMove?.(place(p?.position));
   };
   // A drag can already be in progress when the WebView starts listening.
   const listeners = [
     drop,
+    subscribe(EVENTS.drag_window, (p) => {
+      windowWidth = p?.width > 0 ? p.width : 0;
+      if (dragging) onMove?.(place(last));
+    }),
     subscribe("tauri://drag-enter", move),
     subscribe("tauri://drag-over", move),
     subscribe("tauri://drag-leave", () => highlight(false)),
