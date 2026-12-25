@@ -339,6 +339,22 @@ fn wait_done(p: &TestPeer, offer: OfferId) -> TransferView {
     wait_transfer(p, offer, "transfer selesai (Done)", |t| is_done(&t.state))
 }
 
+/// Wait for a transfer of many files. Every file is flushed to disk on its own,
+/// so a busy disk can need longer than `WAIT` for all of them. A transfer that
+/// stops advancing still fails after `WAIT`.
+fn wait_done_while_advancing(p: &TestPeer, offer: OfferId) -> TransferView {
+    let mut last = None;
+    loop {
+        let now = wait_transfer(p, offer, "transfer advancing or done", |t| {
+            is_done(&t.state) || Some(t) != last.as_ref()
+        });
+        if is_done(&now.state) {
+            return now;
+        }
+        last = Some(now);
+    }
+}
+
 /// Tawaran masuk (arah Receive) yang belum dikenal; menunggu `want` terpenuhi.
 fn wait_incoming(
     p: &TestPeer,
@@ -1494,7 +1510,7 @@ fn a_folder_spanning_multiple_checkpoints_arrives_directly_and_through_a_hub() {
     for (from, to, source) in [(&r.a, &r.b, &dir), (&r.b, &r.c, &at_b)] {
         let offer = send(from, to.id, std::slice::from_ref(source));
         let incoming = wait_incoming(to, &[], "folder offer", |_| true);
-        let received = wait_done(to, incoming.offer);
+        let received = wait_done_while_advancing(to, incoming.offer);
         let sent = wait_done(from, offer);
         assert_eq!(received.counterparty, Some(from.id));
         assert_eq!(sent.counterparty, Some(to.id));
