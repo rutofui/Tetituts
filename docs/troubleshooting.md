@@ -1,210 +1,515 @@
 # Troubleshooting Tetituts
 
-## Local diagnostics
-
-Settings → Diagnostics controls the local log. It starts enabled. Each profile keeps a current and a previous log in its own `logs` folder, up to 1 MiB each. Turning logging off stops new entries and leaves existing files in place. Tetituts records times, build and OS information, role and permission states, connection and input-control events, and reason codes. Peer numbers restart with the app. The log excludes names, identifiers, addresses, paths, clipboard contents, keystrokes, pointer coordinates and pairing codes. Tetituts never uploads these logs.
-
-Select **Copy diagnostics** in Settings or the tray to copy a plain-text summary to the local clipboard. It includes the OS version, anonymous connection and layout details, the latest 64 crossing attempts, recent notice codes and up to 48 log lines written during this run. Review the text before sharing it. **Open log folder** shows the local files.
-
-In Settings, wait for **Diagnostics copied to the clipboard** before pasting the summary. While an action is in progress, its button keeps keyboard focus and cannot start a second request. If you also open the log folder, the message below the buttons reports the most recent action you chose.
-
-## Regain control of this computer
-
-Use the session action at the top of the window or in the Tetituts menu bar or tray. On a computer being controlled, choose **Take back control**. When controlling another computer, choose **Return to this computer**. For a shared pointer, choose **Bring pointer here**. To end simultaneous input, choose **Stop Broadcast**. If a shortcut conflicts with another app, use the button at the top of the window and change the shortcut under **Settings → General → Mouse and keyboard**.
-
-On a **Wayland receiver**, the shortcut works while the Tetituts window has keyboard focus. Open Tetituts again if the window is hidden. If the desktop reserves that key combination, choose **Take back control** or use the shortcut on the controlling computer. After a takeover, wait two seconds before crossing again.
-
-If **Device status is unavailable** appears, choose **Return control here**. Tetituts checks the last local session to request a return, end incoming control or stop Broadcast. A request alone does not confirm that control has returned. Check both screens. If the message stays visible, choose **Retry connection**. You can still use the return shortcut on the controlling computer.
-
-If Tetituts resets a shortcut after you change computers or desktop sessions, use **Ctrl + Alt + Shift + Esc** (**Ctrl + Option + Shift + Esc** on Mac). Choose another supported combination in **Settings → General → Mouse and keyboard**. The list depends on the active desktop session.
-
-If more than one device is sharing the pointer, **Take back control** ends all incoming input sessions. **Bring pointer here** moves the shared pointer. The session bar lists the computers that currently send input.
-
-On Linux and macOS, remote input stays paused while the system reports a locked desktop or while Tetituts is waiting for the initial session status. Unlock the active desktop. On Linux, a missing logind session or an interrupted system bus can keep the pause in effect. Check the desktop session and wait for reconnection.
-
-If control stops working after an access change, check the system permissions on both computers. Open **Settings → General → Mouse and keyboard** on the controller and choose **Retry input capture** when available. Check the status before trying another edge crossing. On a Mac, relaunch if macOS asks you to.
-
-**The Windows cursor disappeared after a forced exit.** While input capture is running, a second Tetituts process can restore the pointer if the main process stops unexpectedly. If both processes stopped and the pointer is still invisible, reopen Tetituts in the same Windows session. If necessary, reapply your pointer scheme in Windows Mouse Properties.
-
-## Reopen an existing window
-
-Start Tetituts again with the same profile to restore its window. A second launch cannot change the running port. Use **Settings → General → Change connection port** for that. If an older build reports that the profile is already open, use its tray or menu bar icon. Choose **Quit** before switching builds.
-
-When several messages need attention, choose **Next** to cycle through them. A pending file offer is also listed in **Sharing**. Dismissing the message leaves the offer unanswered.
-
-In a narrow or short window, use the list at the top to change views. Screen readers announce it as **Current panel**. If you have keyboard focus on the pending transfer shortcut when the last offer expires, focus returns to this list. Open **Sharing** to check the latest transfer status.
-
-On Windows and Linux, **System permissions** can disappear from Settings after the last request is resolved. If you are reviewing that tab, it stays open until you leave it.
-
-## Check saved settings
-
-If **Settings** cannot load, choose **Reload settings**. When a save takes more than five seconds, Tetituts checks the saved values. Use **Check saved settings** to read them again. Your later edits stay in the form. If you still cannot confirm the result, choose **Keep editing**. Your draft stays open and the earlier save may still finish. Review the values before saving again. **Discard changes** restores the last known values and cannot cancel an earlier save.
-
-## Launch at sign-in
-
-Open Tetituts without the `--profile` argument to manage **Launch Tetituts at sign-in**. The operating system launches the default profile. Opening another profile leaves this setting alone.
-
-If **Review sign-in** appears, open it to see what prevented the change. Resolve any conflict in your system’s startup settings, then choose **Retry launch at sign-in**. This reapplies only the saved sign-in preference. Other edits stay in the form. Tetituts leaves custom launchers alone and does not override a system policy or an administrator’s choice.
-
-If you move Tetituts, open the app once from its new location to refresh its login entry. On Windows, use a short installation path and check **Startup apps** if automatic launch is still blocked. On Linux, keep the AppImage executable and use a path without a combination of `%` and `=`. The regular app and current test packages manage separate login entries.
+Tetituts shows this guide under **Help** in the main window, so it also works without an internet connection. Each problem has its own heading.
 
 ## Connect two computers
 
-| Symptom | What to do |
-|---|---|
-| I installed v0.1.33-alpha | Use [pairing in Devices](getting-started.md#v0133-alpha-and-pairing-in-devices). Compare the codes and select matching permissions on both computers. |
-| Pairing codes differ or a request was unexpected | Choose **Decline**. To [start again](getting-started.md#pair-computers), choose **Allow pairing for 60 seconds** on the intended receiver’s **Home** screen. On the other computer, choose **Find nearby computers** and **Pair**. Compare the new six digits before confirming. |
-| We both chose **Pair** | On two updated computers, check the device names and compare the six digits. On the screen that offers feature choices, choose what to share and confirm the code. Review the request on the other screen. If both screens keep waiting, decline one request and check the remaining code on both screens. |
-| The receiver shows **Waiting for request…** | Compare the codes first. On the computer that started pairing, select the features and choose **Codes match · Pair**. The receiver can then review the request and turn off any unwanted features before confirming. |
-| **Find nearby computers** is missing | Open **Workspace → Devices** on both computers. Choose **Add device** if shown. On the receiver, choose **Allow pairing on this computer**. On the sender, select **Pair** under **Nearby devices**. |
-| The 60-second window ended while the code was on screen | Continue with the open dialog. Current builds give each person up to two minutes to decide. If the code itself expires, open pairing again and compare the new code. |
-| **Pair** is waiting and there’s no code | After 25 seconds, Tetituts checks the connection status. If **Check pairing status** appears, use it on Home, in Devices or in Network. This reads the current status without sending another request. An **Earlier pairing** message refers to a separate request. Always check the device name and code in the current dialog. |
-| The connection timed out before a code appeared | Check that both computers are awake and connected. On the receiving computer, choose **Allow pairing**. Choose **Pair** on the other computer. If the problem continues, use **Check connection** with the receiver’s current address. |
-| The pairing window closed or no attempts remain | If a code is still on screen, finish reviewing it first. Otherwise, start a new window only if you recognize the other computer. Choose **Allow pairing** on the receiver and **Pair** on the other computer. Compare the new codes. |
-| I retried pairing from another view | Devices and Network clear the previous warning for that address. If a warning remains, check the address and port it names. Finish comparing the current code before starting another request. |
-| **The pairing window status was not confirmed** | Check **Devices** on the receiving computer. After five seconds without an update, you can try opening or closing the window again. An existing code may still be waiting for your decision. |
-| **The pairing request was not confirmed** | Check **Devices** on both computers for the other computer’s name and access settings. Finish any open comparison. If the computers are still unpaired, start a new request and check the new code. |
-| **Pairing status is unavailable** | If you started the request, select **Pair** again when the connection recovers. If you are receiving a request, reopen Tetituts and check **Devices** before selecting **Allow pairing** again. Compare the code currently visible on both screens. |
-| **The pairing code is unavailable** | Select **Reload pairing code** on Home, in Devices or in Network. If the code still doesn’t appear, select **Close pairing** on the receiving computer or **Stop** in Network. Start again when that request ends. If a different code appears, compare all six digits again before deciding. |
-| **Couldn’t confirm the decline** | On the receiving computer, select **Close pairing** to stop receiving requests. If the request remains open, use **Reload pairing code** and decline again. |
-| **Waiting for request…** stays on screen | Ask the other person to choose what to share. If **Reload request** appears, select it to retrieve the requested permissions. Check the code and permissions before approving. You can always choose **Decline**. |
-| A connection check ended without a result | Verify the address on the receiving computer, then choose **Check again**. If checks are unavailable, select **Check connection** to retry. The new check replaces the previous one. |
-| The dialog reopened after I chose **Close** | Tetituts could not send your confirmation. Your choices are still selected. Check that both screens still show the same code, then confirm again or choose **Decline**. |
-| The requested features differ from the saved permissions | Check the selections under **Review access** and the summary. Choose **Pair only** to clear the selection, then select only the features you want to allow. |
-| The access choices changed while I was comparing codes | Someone changed the saved permissions. Check the code on both screens again and review the new selection. Choose **Decline** if you are unsure. |
-| Pairing stopped after an access change | Check the current permissions under **Devices**. A newer approval, a saved permission change or **Forget device** cancels an earlier request for that computer. Start a new request only if you still want to pair. |
-| A setting could not be saved | Look for the error beside the computer in **Devices**. Open **Permissions and settings** and check the affected group. A successful change on another device or in another group does not confirm this one. Retry only the change you still want. |
-| Changes to a paired device could not be confirmed | Open **Devices** and find that computer. A later change can still be waiting for an earlier save. **Check again** reads the saved values. If the list still shows an earlier value, the switches may stay unavailable. Wait for the latest values, then review each permission and quick transfer option before making a new change. If you intended to revoke access, keep the computers disconnected until you can verify the change. |
-| A device still appears after **Forget device** | It may still have access. Choose **Disconnect** if available. Use **Check again** if the list could not be verified. Check free space and write permissions if saving failed. If the device is still paired, open **Permissions and settings** and confirm **Forget device** again. |
-| A connection change could not be confirmed | Tetituts checks the connection after five seconds without a status change. Check both computers before choosing **Reconnect** or **Disconnect** again. A separate message keeps a connection problem visible if you are also pairing a device. |
-| A retry says incoming connections changed | In **Settings**, review the saved port and whether incoming connections are enabled. **Retry listening** uses that saved port. For Bluetooth, **Retry incoming connections** leaves the active network port in place. Wait for the status to update before retrying. |
-| Tetituts could not save the pairing | Check free disk space and write access to the Tetituts profile on the computer reporting the error. Review **Devices** on each computer before trying again. One computer may have saved its own choice. |
-| Broadcast is still starting or stopping | Select **Cancel Broadcast** while waiting for a start confirmation. Wait for the broadcast to end before starting another. If **Stop not confirmed** appears after five seconds, Tetituts checks the status once. Check the receiving computers and try stopping again if needed. Keep sensitive input off the keyboard until Broadcast ends. |
-| Broadcast is selected but cannot start | The receiver must allow both mouse and keyboard control and Broadcast for the sending computer. Review both permissions in **Workspace → Devices**. Grant control only if you want that computer to operate this one. |
-| I can’t start control from a button on Wayland | Start from a connected edge. Place the screens together in **Workspace → Arrange displays** and choose **Apply**, then cross their shared edge. To start Broadcast, first enter an input session this way. If capture is unavailable, check the InputCapture portal and the [Wayland settings](#device-integrations). |
-| A drag still looks active after remote control stops on Wayland | Release the mouse buttons. On the receiving computer, move the pointer slightly with its mouse or touchpad, without clicking. Some apps on KDE process the release only after the next pointer movement. Check where the item ended up before trying again. If access has closed, use **Settings → General → Device integrations → Wayland → Request remote input access** when you are ready to reconnect. |
-| A device is missing from discovery | Check that Tetituts is running and listening on the receiver. On the receiver's **Settings → Network** page, copy its listening address. Enter it in **Settings → Network** on the other computer and select **Check connection**. Discovery can fail when Wi-Fi isolates clients or multicast is blocked. Manual connection still requires the listening TCP port to be reachable. |
-| The address changed after I plugged in a cable | Wait a few seconds for **This computer’s addresses** to update. Choose the address on the same network as the other computer. A direct LAN can work without an internet connection. If the field is selected after **Copy address**, use the system Copy shortcut. |
-| **Check connection** reports an unconfirmed identity | A computer answered, but its identity does not match a completed pairing on this computer. Check the address and finish any pending pairing first. For a new computer, open pairing on the receiver and compare the codes on both screens. Checking a connection never grants access. |
-| A Windows PC says **Ready to pair** but the connection times out | Check that both computers can communicate on the same network. On the PC, check the active Windows Firewall profile. On a trusted network, allow inbound traffic to Tetituts from the other computer on the configured TCP port (default 24832). Nearby discovery also uses UDP port 5353. Select **Check again** on the sending computer. |
-| Both computers are on the same Wi-Fi but the route still says Tailscale or Bluetooth | Active connections keep their route. Finish any transfer, then choose **Disconnect** and **Reconnect** in **Workspace → Devices**. Your pairing stays in place. When a network address first becomes available again, Tetituts gives nearby discovery up to 2.5 seconds before trying another route. It can use a known LAN address immediately. To stop the attempt, choose **Cancel connection attempt**. |
-| A paired device stays offline | Look for the peer in **Workspace → Devices** and check **Connect automatically**. Check its current listening port, LAN reachability, and the last connection error. To change the port, open **Settings → General → This computer → Change connection port** and save. Reconnect using the new port on the other computer. **Forget device** removes trust and ends sharing with that peer. Reconnecting after forgetting requires pairing again. |
-| Tailscale is online but Tetituts fails to connect | Use **Check connection** with the receiver's tailnet address and its Tetituts port. Check the host firewall and tailnet rules for that port. Record direct, relay, or unknown only as observed. A successful Tailscale ping alone does not establish that the app can connect. [Tailscale diagnosis](../desktop/TAILSCALE.md) |
-| Connected, but the pointer or keyboard stays local | For one-way control, enable **Control other devices** on the controller and allow control on the receiver in **Workspace → Devices**. For Shared pointer, enable it and allow control on each computer. On macOS, check Accessibility for the copy of Tetituts you launched. Input Monitoring is required on the controller and on each Mac using Shared pointer. On Windows, first test in a normal, non-elevated window. |
-| The pointer crosses at the wrong spot or sticks on an edge | In **Workspace → Arrange displays**, use **Show monitor numbers**. Match the actual monitors, orientations, and scale on both machines, place the intended screen edges together, and apply. Test across the middle of their shared edge. If you change displays or scaling, check the layout again. |
+Open Tetituts on both computers and select **Connect a computer** on each. When the other computer appears in the list, select **Connect** next to its name. Doing this on one side is enough. For the full steps, see [Pair computers](getting-started.md#pair-computers).
 
-## Device integrations
+### The other computer doesn’t appear in the list
 
-Open **Settings → General → Device integrations**. Under **Unavailable features**, check the required build or session. “Hardware checks pending” points to a gap in the [test records](matriks-kemampuan.md). Check the live connection and access status for your computer.
+Check that Tetituts is open on both computers, that both show **Connect a computer**, and that they use the same Wi-Fi or wired network. Then select **Search again**. Discovery can fail when a Wi-Fi network isolates its devices or blocks multicast.
 
-- **No tray icon on Linux.** Leave the window open to keep sharing. Closing it quits Tetituts when the tray is unavailable. To restore the icon, enable the desktop's tray or AppIndicator extension, check that the AppIndicator library is installed (`libayatana-appindicator3-1` on Ubuntu 24.04), then reopen Tetituts. On Wayland the desktop must also provide a StatusNotifier host.
-- **Bluetooth discovery.** Enable Bluetooth in the OS and in Tetituts on each computer. Confirm that the receiving computer is listening. Open pairing on the receiver, then search in **Settings → Network** on the other computer. Leaving the panel stops the search. Scanning and accepting connections use different adapter capabilities. If one computer can search but cannot receive, start the search from that computer. If neither operation works, check the adapter and OS permission or use the local network. On Linux, check that BlueZ is running and the adapter is powered. If you turned Bluetooth off or unplugged the adapter, restore it and select **Retry incoming connections** on the computer you want to find. Select **Find devices** on the other computer. Existing pairings are kept. Reopen the pairing window after 60 seconds. If the radio failed to start, select **Open Bluetooth in Network**, then **Find devices** or **Retry incoming connections**. Turning off Bluetooth in Tetituts closes Bluetooth links and keeps the pairing record.
-- **Wayland.** Sign in to a Wayland session, save the switch and restart Tetituts. Accept the desktop prompts for the operations you intend to use. The app updates its reported capabilities after the portal answers. If the desktop closed or denied access, unlock the screen and end any active control session. Choose **Request remote input access** under **Wayland** to receive input, or **Retry input capture** under **Mouse and keyboard** to control another computer. On GNOME 46–48 you can pause control or disconnect a computer while keeping the same screen edges. Adding or moving an edge can require a fresh capture session. Choose **Open input settings**, then **Retry input capture**. When both computers support live updates, granting remote input access again lets you cross without reconnecting. With older builds, wait for the device to reconnect. A change to the Wayland switch itself still needs a restart. If the compositor has no data-control protocol, clipboard sharing requires the Clipboard portal and a grant for the same RemoteDesktop session. A missing grant leaves **Sharing** available for explicit file transfers. If the session fails to start, check the desktop's `xdg-desktop-portal` service and matching GNOME or KDE backend. If Settings reports that EIS support is unavailable, update the desktop and its RemoteDesktop portal or sign in to X11. An XWayland window alone cannot provide desktop-wide input access. If your Wayland panel does not host tray icons, keep the window open or minimize it. Closing it quits Tetituts and releases control.
-- **File dragging.** The sender needs permission to send and the destination needs permission to receive. Dropping onto a computer opens a review. If that route becomes unavailable, select the recipient again. On the receiving computer, enable **Drag files between devices** and use **Drag to copy** beside a saved entry. A skipped, incomplete, moved or deleted item cannot be dragged. To cancel, release over an area that does not accept drops. Escape also works on some desktops. Sway 1.9 can intercept it during a drag. If the file manager declines the drag, choose **Show files** or the saved entry’s **Show in folder** button and copy the selection there. Check the original receiving folder if you changed it after the transfer. For a single gesture between Explorer and Finder, use [cross-screen dragging](#drag-between-windows-and-macos).
+If it still doesn’t appear, connect by address. On the other computer, look under **Local addresses** in **Connect a computer**. On this computer, enter that address under **By address** and select **Connect**. The other computer’s listening port must be reachable.
 
-## Switch between display arrangements
+### The connection timed out before a code appeared
 
-Use **Undo** and **Redo** for unsaved moves. **Cancel** discards the draft. If a preview stops responding, select **Check again** to refresh the routes without moving a screen. If the editor cannot load the first display list, select **Reload displays**.
+Check that both computers are awake and on the same network. Select **Connect a computer** on the other computer, then select **Connect** here again. If it still times out, enter the other computer’s current address and select **Check connection**.
 
-After five seconds without a save confirmation, Tetituts checks the saved layout. Choose **Check saved layout** to check again, or **Keep editing** to continue working on the draft. The earlier save may still finish. Check the monitor numbers and any changes from another computer before applying again.
+### A Windows PC is listed but the connection times out
 
-If Tetituts cannot confirm a save, the draft stays in the editor. **Reload latest layout** discards the draft once Tetituts can confirm the current displays. If the displays are still changing, wait for them to settle and select **Reload latest layout** again. To keep your arrangement when the same displays are still available, select **Replace latest with my draft**. Review the positions, then select **Confirm replacement** with a separate click or press of Enter. If you edit the draft again, repeat the review. If you connected a different monitor, changed the display scale or switched the primary monitor, reload and check the positions before applying changes.
+Check the active Windows Firewall profile on the PC. On a trusted network, allow the other computer to reach Tetituts on the configured TCP port. The default is 24832. Discovery also uses UDP port 5353. Then select **Check again** on the computer that connects.
 
-If a reload fails and the original displays come back, look for **Apply**. Your draft and undo history are still available. Use **Apply** to save the positions you were editing. **Cancel** discards those edits.
+### This computer isn’t accepting requests
 
-In **Workspace → Arrange displays**, place the other computer on the side where you want the pointer to cross. Select **Apply**. Connect or disconnect a monitor, arrange this combination and apply again. For example, your desktop can sit to the right of your laptop screen and to the left of your external monitor. The editor shows **Display profile restored** when a saved arrangement returns. This also works when the display change happens on the other computer.
+A computer accepts requests for 60 seconds after you select **Connect a computer**. Select **Accept requests for 60 seconds** to start again. If incoming connections are off, turn on **Accept incoming connections** in **Settings → Network**. You can still connect to a computer in the list while this one isn’t accepting requests.
 
-Tetituts follows the displays enabled by the operating system. Choose **Extend** in the OS to use both screens independently. A new combination starts with Smart Layout. Resolution, scale, rotation, primary display and enumeration order can change without creating a separate profile when display IDs stay the same. Tetituts adjusts the saved arrangement to fit. A different dock, port or driver can give a display a new ID. If the editor shows **New display combination**, check the monitor numbers and apply the intended placement.
+### Check connection reports an unconfirmed identity
 
-On Linux, check the arrangement once after updating if your monitors have unusually long or identical names. When a driver supplies no unique name, Tetituts uses the display position to distinguish the screens. Moving those screens in the system settings can change how Tetituts identifies them.
+A computer answered, but its identity doesn’t match a computer you paired. Check the address and finish any open pairing first. For a new computer, connect and compare the codes on both screens. Checking a connection never grants access.
 
-Each application profile keeps up to 24 recently used combinations in its local `layout.json`. The oldest unused combination is discarded at the limit. Paired computers exchange the active arrangement according to their control permissions. They do not receive the saved profile list. A temporarily offline computer retains its last known displays. If you have unsaved edits when displays change, the editor preserves the draft and offers to reload the current arrangement. Older builds may discard the profile history when they write the layout.
+### A connection check ended without a result
 
-## Drag between Windows and macOS
+Check the address on the other computer, then select **Check again**. The new check replaces the previous one.
 
-- **The request starts too soon.** Choose **Drag files across screens** instead of **Send files at the screen edge** for that recipient in **Workspace → Devices → Permissions and settings → Quick file transfers**.
-- **Copy appears only on A.** Leave the primary button down and continue moving past the shared edge. The file pointer appears separately on B. When using B’s mouse to drag a file stored on A, enable the shared pointer on both machines and update the app on A. Use the same mouse from press to release. Touching the strip without further movement cancels the drag.
-- **No copy pointer on B.** Allow file transfers in the correct direction. On B, turn on **Let … drop files into open folders** for A. On A, apply a layout where the displays share an edge. Drag a local file from Explorer or Finder.
-- **Dragging from Finder stops at the edge.** Check **Settings → System permissions** on the Mac. Allow Input Monitoring in macOS and reopen Tetituts.
-- **Finder does not accept the drop.** Check **System Settings → Privacy & Security → Accessibility** and **Automation → Tetituts → Finder** on the receiving Mac. Finder can omit the folder address from its accessibility data. Tetituts can then ask Finder for the folder of the exact window under the file pointer. Open a regular local folder in Finder and release over empty space. Separate macOS permission may be required for protected folders.
-- **The pointer disappears without a transfer.** The **+ Copy** label follows the file even over other applications. Bring the destination folder to the front before you drag. Release with the tip of the arrow over visible empty space inside the folder, away from the toolbar, sidebar and other files. If another window covers Finder or Explorer, the copy is canceled. Virtual views, remote shares and shortcuts are unsupported. Press **Esc** to cancel before release. A disconnected or idle gesture expires. Repeat the drag after reconnecting.
-- **A request is waiting on B.** Open **Sharing**, check the destination and accept. To skip the prompt for trusted direct transfers, enable **Automatically accept direct file transfers** for A on B. This includes manual sends and allowed drops into folders outside the incoming directory. Check the global automatic acceptance setting as well.
+### The address changed after I plugged in a cable
 
-## Send at a screen edge on Windows
+Wait a few seconds for **Local addresses** to update. Use the address on the same network as the other computer. A direct cable works without an internet connection.
 
-- **No edge appears.** On the sending computer, use **Workspace → Devices → Permissions and settings** for the intended receiver. Allow sending files here and receiving files there, then turn on **Send files at the screen edge**. Revoking the local file permission clears the corresponding quick transfer option. Check that the devices are connected directly and that the displays share a side in the applied layout. A corner alone does not count.
-- **The strip appears but nothing is sent.** Drag a small local file from Explorer with the left mouse button held. Release over the middle of the strip. Moving away or pressing Esc cancels the gesture unless you chose immediate sending. Network paths, virtual items, text, and move-only drags are excluded. If needed, try a local file in **Sharing** to check the connection separately.
-- **The receiver still prompts.** Auto-accept is a separate opt-in on the receiving computer. Open the sender’s permissions there. The per-device option applies only to direct transfers from that device.
-- **The file went to the incoming folder.** Dropping on the strip sends an ordinary copy to the incoming folder. Turn off **Send immediately on contact, before release** to wait for button-up. Check **Settings → General → Incoming files** on the receiver. Use **Sharing** to cancel a pending transfer. Releasing the mouse or pressing Escape after sending cannot recall saved copies.
+### Tailscale is running but Tetituts can’t connect
 
-## Recover a file transfer
+Select **Check connection** with the other computer’s Tailscale address and its Tetituts port. Check the firewall and the tailnet rules for that port. A successful Tailscale ping doesn’t show that Tetituts can connect. See [Tailscale diagnosis](../desktop/TAILSCALE.md).
 
-- **An offer is awaiting confirmation.** Choose **Check transfers** and look for the recipient and files you selected. The offer may have reached the other computer. **Clear selection** lets you choose other files while the original request finishes. It does not cancel the transfer. Check with the recipient before sending the same files again.
-- **The recipient declined the offer.** Confirm that the other person wants the files before sending a new offer.
-- **Offer expired.** Confirmation can arrive late even if you chose **Accept**. Check **Sharing** on both computers for saved files or an active transfer. If anything is missing, recheck the destination and send only those items when both computers are ready. The original offer cannot be accepted after its countdown ends.
-- **Preparing the destination folder.** The offer has been accepted. Keep both apps open while Tetituts creates temporary folders and checks empty files. The item count includes nested files and folders. Wait for the saved results before opening a copy. You can still choose **Cancel transfer**.
-- **The destination folder took too long to prepare.** On the receiving computer, check that the folder is writable and the drive has free space. If the drive is slow, choose a local folder or send smaller batches. Older versions can show an expired offer during this step. Update both computers and the controller if you send through one.
+### I installed v0.1.33-alpha
 
-- Expand the list of items before accepting an offer. A replacement offer needs its own answer, even when the sender reuses the same name.
-- Use the file picker or drop local files on the main window. Selections expire after ten minutes. Select files again after a successful send or profile restart. Choose a new receiving directory with the folder picker.
-- A filtered list still sends every selected item. Remove unwanted items before sending. If two names differ only in case or in how an accented character is encoded, remove or rename one and select it again.
-- **Preparing** checks the source files. A large folder can take time before a request reaches the receiver. You can cancel while these checks run.
-- **A folder with many small files seems to pause.** The receiving computer checks each file as it writes it. On Linux the progress indicator can advance several files at once while the disk finishes saving them. Keep both computers awake and check **Sharing** for the final result before sending the folder again. If the transfer repeatedly times out, update both computers and any controller forwarding the files. With an older version, try sending smaller groups.
-- On Windows, choose a local folder that supports private staging and alternate data streams. Tetituts records the Internet zone before saving received files. A volume that cannot store this marker can prevent the transfer from completing.
+That version pairs differently. Follow [pairing in Devices](getting-started.md#v0133-alpha-and-pairing-in-devices), compare the codes and select matching access on both computers.
 
-- **The destination needs to be selected again.** The connection may have changed between direct and relayed delivery, the controller may have reconnected, or the receiving folder may have changed. Check the controller name and the destination folder in **Sharing**, select the device again and confirm. If the receiver runs an older build, reconnect to refresh its folder label.
+## Pairing codes and requests
 
-- **The incoming file banner disappeared.** Open Tetituts from the tray or menu bar and select **Sharing**. While the offer is pending, check the sender and file name, then choose **Accept** or **Decline**. If the offer expired, ask the sender to send it again.
-- **Disconnected during a direct transfer.** Keep both Tetituts processes open and restore the connection. A suspended transfer can resume during its retention period, which defaults to 120 seconds. Cancel ends the offer. Once the engine marks it failed after expiry, send a new offer. Restarting the app ends the in-memory session.
-- **Insufficient disk space.** On the receiving computer, open **Sharing** and check the saved count and final names. Look for **Not saved** beside unfinished items. Use the **Not saved** filter on long lists to check unfinished, skipped and failed items. Use **Show files** to locate copies already saved. Free up space on the destination drive, check your storage quota or choose a different **Destination folder** in **Settings → General**. Send only the items still needed.
-- **Source files changed.** Check the original files on the sending computer. Finish editing or downloading them, then select the current files and send a new offer. A changed file cannot resume from an earlier copy.
-- **The other computer reported an error.** Check **Sharing** on that computer. An older version on either computer or on a controller can limit the details shown across the connection.
-- **Unable to save files safely.** Choose a writable folder on a local drive that supports private staging and exclusive file moves. Save the folder setting, then send a new offer.
-- **A name already exists.** Open the offer in **Sharing**. Choose a new name or skip the conflicting entry, review the remaining entries, then apply. Check the saved-file count before treating the transfer as complete.
+Both screens must show the same six digits. The computer name in the request is not verified, so the code is the only proof that you reached the right computer.
 
-A crash while the receiver is creating a transfer can leave an empty directory named `.tetituts-s2-<32 hex digits>` in the destination. During upgrade, Tetituts moves old staging records aside into a `staging-ledger.quarantine-…` directory. The upgrade preserves the transfer contents those records referred to. Quit every Tetituts profile using that folder before inspecting it. Remove an individual directory only if you can confirm it belongs to your transfer, it is empty and you want to remove it. Leave older or unrecognized staging directories and their contents in place. Deleting by filename pattern can affect another profile’s transfer.
+### The codes differ, or I didn’t expect the request
 
-## Change builds or recover from an upgrade
+Select **Codes don’t match**, or **Decline** if you’re already choosing access. Then select **Connect a computer** on both computers and compare the new code.
 
-If Tetituts reports an unreadable file, choose **Review settings**, **Review devices** or **Review layout** in the notification. Use **Next** to see other recovery notices. A damaged device list can still contain usable pairings. Check which computers remain paired before adding them again. Check the destination folder, return shortcut and screen positions.
+### We both selected Connect
 
-After settings recovery, incoming connections and diagnostics are off. Clipboard sharing stays paused across restarts. Review **Settings → General** and each device’s permissions before enabling connections. Resume clipboard sharing separately in **Sharing** when ready.
+Check the computer name and compare the six digits. One screen asks what to share. Choose there first, then review the request on the other screen. If both screens keep waiting, decline one request and compare the code that remains.
 
-Tetituts keeps the original bytes in the [profile folder](../desktop/packaging/README.md#preserve-data-during-upgrades). Look for `settings.json.corrupt`, `peers.json.corrupt` or `layout.json.corrupt`. Different backups get a numbered suffix, such as `.corrupt.1`. Keep them private. If Tetituts cannot safely save a backup, check free disk space and write access to this folder.
+### “Waiting for request…” stays on the screen
 
-On Linux, Tetituts reads your device identity from the login keyring. If Secret Service takes too long to answer at sign-in, Tetituts tries the read once more. If saving a new identity times out, Tetituts checks the saved record before starting. That check also allows one more read after a timeout. Tetituts does not repeat the write. If you still see a keyring warning, unlock your login keyring, check that a Secret Service provider is running in your desktop session, and reopen the same profile. Keep the original credential and pairing files.
+The other person is still choosing what to share. When their request arrives, review it and turn off anything you don’t want before you select **Allow and pair**. If **Reload request** appears, select it. You can always decline.
 
-If the system credential store no longer contains the profile identity, restore the original credential or start a fresh profile and pair again. Keep the original profile intact while recovering. Automatic updates are configured per profile. Check that preference after upgrading from a version that shared one setting.
+### The 60 seconds ended while the code was on the screen
 
-Current test installers use the product name `Tetituts-QA`. The window and tray say **Tetituts QA**. Older installers named `Tetituts` may share an installation path with the regular app. Check the package before replacing an installation.
+Continue with the open dialog. Each person has up to two minutes to decide. If the code itself expires, start again and compare the new code.
 
-The test packages with identifier `local.tetituts.desktop.qa` now have a separate device identity. Older test packages could reuse the regular app’s credential. If a test build reports a missing identity for a previously paired profile, leave the existing profile and credential intact. Restore the test credential if you have it. Otherwise launch the test app with a new, unused profile name, such as `--profile newtest`. Pair that profile again after comparing the codes on both screens. Keep using that profile name for subsequent test sessions. The regular app keeps its original identity.
+### No code appears
 
-If a layout has an unusable revision or timestamp, Tetituts keeps the original in `layout.before-recovery.json` in the profile directory and clears the synchronization metadata. Check the screen positions before editing again.
+After 25 seconds, Tetituts checks the connection. If **Check pairing status** appears, select it. This reads the current status and doesn’t send another request. A message about an **Earlier pairing** belongs to a separate request. Always check the name and code in the current dialog.
 
-Finish or cancel transfers, return control locally and quit every Tetituts process using the package or profile. When the system tray is available, closing the window leaves the app running. Temporarily disable any login item or launcher that would restart an older copy. Before installing, confirm in Task Manager or Activity Monitor that the old app has exited and another installer is not running.
+### The pairing code is unavailable
 
-Install the intended build from the project, reopen it, and check the displayed peers, their permissions, screen layout and receive folder. Check reconnection before reenabling startup. Use a test host or isolated user account for side-by-side testing with a legacy build. A legacy executable may still write the same profile.
+Select **Reload pairing code**. If the code still doesn’t appear, select **Stop** and start again when that request ends. If a different code appears, compare all six digits again.
 
-If an upgrade fails, record the version, source of the package and error. Use a signed corrective release when available. For a pilot downgrade, use a known compatible installer only after all instances have quit and the profile format is confirmed compatible. If the profile contains `pairing-undo-v1.json`, close other instances, make sure the profile is writable, and open the same or a newer version that supports pairing recovery. Check the original peer fingerprint, sharing permissions and settings before a pilot downgrade. If recovery reports an error, keep the file and contact private support. Preserve the OS keyring and current trust records. Leave unfamiliar temporary receive directories in place if their ownership is uncertain. [Distribution testing](gerbang/GF-DIST.md) · [Report an ordinary bug](https://github.com/rutofui/Tetituts/issues/new/choose) · [Report a security concern privately](../SECURITY.md)
+### No attempts are left
+
+If a code is still on the screen, finish reviewing it first. Otherwise start again only if you recognize the other computer. Select **Connect a computer** on both computers and compare the new code.
+
+### Tetituts couldn’t confirm the pairing request
+
+Look for the other computer in **Devices** on both computers. Finish any open code comparison. If they still aren’t paired, connect again and compare the new code.
+
+### Pairing status is unavailable
+
+If you started the request, select **Connect** again when the connection recovers. If you were receiving a request, reopen Tetituts and check **Devices** first. Compare only the code that both screens show now.
+
+### Tetituts couldn’t confirm the decline
+
+Select **Stop** next to the countdown in **Connect a computer** to stop accepting requests. If the dialog is still open, reload the code and decline again.
+
+### The dialog reopened after I closed it
+
+Tetituts couldn’t send your decision. Your choices are still selected. Check that both screens still show the same code, then confirm again or decline.
+
+### The requested access differs from what I saved
+
+Check the selection and the summary in the dialog. Select **Pair without access** to pair without sharing anything, or select only what you want to allow. If the saved access changed while you compared codes, check the code again before you decide.
+
+### Pairing stopped after an access change
+
+A newer approval, a changed access setting or **Forget computer** cancels an earlier request for that computer. Check its access in **Devices**. Start again only if you still want to pair.
+
+### Tetituts couldn’t save the pairing
+
+Check the free disk space and the write access to the Tetituts profile on the computer that shows the error. Check **Devices** on both computers before you try again. One computer may already have saved its own choice.
+
+## A computer stays offline or disconnects
+
+Pairing stays in place while a computer is offline. In **Workspace → Devices**, select **Manage** next to the computer to see its access, connection and last error.
+
+### A paired computer stays offline
+
+Check that Tetituts is open on the other computer. Under **Connection and keyboard**, check that **Connect automatically** is on and read the previous error. If the other computer changed its port, reconnect with the new port. You can change this computer’s port in **Settings → Network**. **Forget computer** removes the pairing and all access, so use it only when you want to pair again.
+
+### Tetituts keeps using Tailscale or Bluetooth on the same Wi-Fi
+
+An active connection keeps its route. Finish any transfer, then select **Disconnect** and **Reconnect** in **Workspace → Devices**. The pairing stays in place. When a network address becomes available again, Tetituts looks for the computer on the local network for up to 2.5 seconds before it tries another route. Select **Cancel connection attempt** to stop.
+
+### Tetituts couldn’t confirm a connection change
+
+Tetituts checks the connection after five seconds without an answer. Check both computers before you reconnect or disconnect again.
+
+### Incoming connections can’t start
+
+In **Settings → Network**, check the port and whether **Accept incoming connections** is on. **Retry listening** uses the saved port. For Bluetooth, **Retry incoming connections** keeps the network port as it is. Wait for the status to update before you retry.
+
+## Access and saved changes
+
+Access is saved on the computer that grants it. The access table on a computer’s page in **Devices** shows both directions. To change what the other computer allows, open **Devices** there.
+
+### An access change couldn’t be saved
+
+Look for the message next to the setting on the computer’s page in **Devices**. A change that worked for another computer or another setting doesn’t confirm this one. Retry only the change you still want.
+
+### An access change couldn’t be confirmed
+
+Select **Check again** on the computer’s page. This reads the saved values. The switches stay unavailable while an earlier save may still finish. Wait for the latest values and review them before you change anything. If you wanted to remove access, keep the computers disconnected until you can check the change.
+
+### A computer still appears after Forget computer
+
+It may still have access. Select **Disconnect** if it’s available. Select **Check again** if the list couldn’t be verified. If saving failed, check the free disk space and write access. If the computer is still paired, open its page and select **Forget computer** again.
+
+### A setting can’t be loaded or confirmed
+
+If **Settings** doesn’t load, select **Reload settings**. Switches apply immediately. The computer name, the connection port and the return shortcut each have their own **Save** button. If a save takes more than five seconds, Tetituts reads the saved value again. A switch then shows the last saved value, and your text stays in the field so you can try again. Select **Check again** to read the value once more.
+
+## Mouse and keyboard control
+
+You can start control from the computer list, from **Home**, or by moving the pointer across a shared screen edge.
+
+### Connected, but the pointer or keyboard stays on this computer
+
+For one-way control, turn on **Control other computers** in **Settings → Mouse & keyboard** on the computer you control from. On the other computer, allow mouse and keyboard control in **Devices**. For **Shared pointer**, turn it on and allow control on both computers. On a Mac, check [system permissions](#system-permissions). On Windows, test in a normal window first. Windows that run as administrator can refuse input.
+
+### The pointer crosses at the wrong place or sticks at an edge
+
+In **Workspace → Arrange displays**, select **Show monitor numbers**. Check the monitors, their orientation and their scale on both computers. Place the screen edges together and select **Apply**. Then cross near the middle of the shared edge.
+
+### Control stopped after an access or system change
+
+Check the [system permissions](#system-permissions) on both computers. On the controlling computer, open **Settings → Mouse & keyboard** and select **Retry input capture** if it appears. On a Mac, restart Tetituts if macOS asks you to.
+
+### Control doesn’t start from a button on Wayland
+
+Start from a connected edge. Place the screens together in **Workspace → Arrange displays**, select **Apply**, then cross the shared edge. To start Broadcast, start an input session this way first. If capture is unavailable, see [Wayland](#wayland).
+
+### A drag still looks active after control ends on Wayland
+
+Release the mouse buttons. On the computer that was controlled, move the pointer slightly with its own mouse or touchpad and don’t click. Some apps on KDE process the release only after the next movement. Check where the item ended up before you try again. If access has closed, select **Request remote input access** in **Settings → Advanced** when you’re ready.
+
+### Broadcast doesn’t start
+
+Each receiving computer must allow mouse and keyboard control and **Broadcast** for this computer. Review both in **Devices** on the receiving computer. Allow control only for a computer that should operate it. Broadcast also needs **Control other computers** to be on here.
+
+### Broadcast keeps starting or stopping
+
+Select **Cancel Broadcast** while Tetituts waits for a start confirmation. Wait until one broadcast ends before you start another. If **Stop not confirmed** appears, check the other computers and try to stop again. Don’t type anything sensitive until Broadcast ends.
+
+## Regain control of this computer
+
+Use the button at the top of the window or in the Tetituts menu bar or tray:
+
+- **Take back control** ends control by another computer.
+- **Return to this computer** ends your control of another computer.
+- **Bring pointer here** moves a shared pointer to this computer.
+- **Stop Broadcast** ends input to several computers.
+
+You can also use the return shortcut. Change it in **Settings → Mouse & keyboard**.
+
+### The return shortcut doesn’t work
+
+Another app may use the same keys. Use the button at the top of the window. Then open **Return shortcut** in **Settings → Mouse & keyboard**, select **Record shortcut**, press other keys and select **Save**. If recording doesn’t pick up a key, choose the keys from the lists below it. If Tetituts reset the shortcut after you changed computers or desktop sessions, use **Ctrl + Alt + Shift + Esc**, or **Ctrl + Option + Shift + Esc** on a Mac.
+
+On a computer that receives input on Wayland, the shortcut works while the Tetituts window has keyboard focus. If the desktop reserves the keys, select **Take back control** or use the shortcut on the controlling computer. After you take back control, wait two seconds before you cross an edge again.
+
+### The current status is unavailable
+
+Select **Return control here**. Tetituts then asks to return control, end incoming control or stop Broadcast, depending on the last known session. A request alone doesn’t confirm that control has returned, so check both screens. If the message stays, select **Retry connection**. The return shortcut on the controlling computer still works.
+
+### Several computers share one pointer
+
+**Take back control** ends every incoming session. **Bring pointer here** only moves the pointer. The bar at the top lists the computers that send input.
+
+### Control is paused on a locked computer
+
+On Linux and macOS, remote input is paused while the desktop is locked or while Tetituts waits for the session status. Unlock the desktop. On Linux, a missing login session (logind) or an interrupted system bus can keep it paused. Tetituts retries automatically.
+
+### The Windows pointer disappeared after a forced exit
+
+While input capture is running, a second Tetituts process can restore the pointer if the main process stops unexpectedly. If both stopped and the pointer is still invisible, reopen Tetituts in the same Windows session. If necessary, apply your pointer scheme again in Windows Mouse Properties.
+
+## System permissions
+
+Open **Settings → System permissions** to see what the system still needs. Each permission is only needed for the feature it names. On Windows and Linux this page is hidden when nothing needs your attention.
+
+### Control doesn’t work on a Mac
+
+Allow **Accessibility** to let other computers control this Mac. Allow **Input Monitoring** to control other computers from this Mac, and on every Mac that uses **Shared pointer**. Both are in **System Settings → Privacy & Security**. Select **Open settings** next to a permission to go there, then restart Tetituts so that macOS applies the change.
+
+### The permission is on but control still doesn’t work
+
+macOS ties a permission to one copy of the app. Turn Tetituts off and on again in the list, then restart Tetituts. If Tetituts is missing from the list, select **+** under the list and choose it in the Applications folder. **Show app in Finder** shows the copy that is running.
+
+### No computers appear on a Mac
+
+Check **Local Network** in **System Settings → Privacy & Security**. macOS doesn’t report this permission to apps, so Tetituts can’t show whether it’s on.
+
+### The clipboard asks every time on a Mac
+
+Allow Tetituts under **System Settings → Privacy & Security → Paste from Other Apps**.
+
+### Linux keeps waiting for the desktop
+
+Return to your desktop and unlock it. If sharing stays paused, check that the system login service (logind) is running and can identify your session.
 
 ## Clipboard sharing
 
-Use matching versions of Tetituts. For text from A to B, let B read the clipboard on A and let A write the clipboard on B in **Workspace → Devices**. Reverse the permissions for the other direction. Text sharing works without a controller.
+Tetituts shares plain text up to 1 MiB, and files or folders. It doesn’t share images or formatting. For text from A to B, A must let B read its clipboard, and B must let A write to its clipboard. Text sharing works without a controlling computer. **Sharing** lists the allowed directions for each computer.
 
-- **What is shared.** Plain text up to 1 MiB, and files or folders. Images and rich formatting are not shared.
-- **Text.** A new copy can go to multiple connected computers. On current builds, **Home** and **Sharing** group the permitted directions for text by device. **Send only** (A → B) lets B receive text from A. **Receive only** (A ← B) lets A receive from B. **Both ways** (A ↔ B) allows both. A is this computer. Check the actual text at the destination with a harmless sample.
-- **Idle** means no connected computer currently has a usable text direction. Check the connection and permissions in **Sharing**. If one computer runs an older build, update both before relying on automatic sharing. **Paused** keeps copies local when you resume.
-- **“Clipboard status unknown.”** A pause or resume request may still be in progress. Tetituts checks after five seconds without confirmation. Manual sends stay unavailable until the status is confirmed. Choose **Check status** on **Home** or **Sharing** to read the status again. This does not repeat the request or send your clipboard. Avoid copying private text until you see **Paused**. If the switch is still on, choose **Pause sharing** in **Sharing**.
-- **After unlocking.** A screen lock can temporarily pause sharing while a change is still pending. Wait for the status on **Home** or **Sharing** to update before copying or sending text. Use **Check status** if needed.
-- **New connection or restored permission.** Copy again or use **Send to**. Copies made before connecting or while access was off stay local to that route, even if you cross a screen edge.
-- **Locked, inactive or asleep.** Sharing waits for an active, unlocked desktop. On Linux, if it stays paused after you return, open **Settings → System permissions** and check that the system login service (logind) can identify your session. Tetituts retries automatically. Make a fresh copy after recovery. A manual pause remains in effect until you resume.
-- **Two computers copied at once.** With matching builds, two directly connected computers that request each other’s new text at the same time use a consistent device order. Copy again on either computer to replace that text.
-- **Files.** Files are sent only when you choose **Sharing → Clipboard → Send to …**, or when the pointer of a controller moves to the destination. Wait for **Ready to paste**. Bluetooth and relayed or unconfirmed Tailscale routes limit each file to 5 MiB. For a larger file, check the route on both computers. Refresh **Settings → Network → Check Tailscale** or use a direct LAN connection.
-- **“Receiving text timed out.”** The receiver kept your local clipboard. Make sure both computers are still connected and copy again on the source. Ongoing text fragments keep a slow transfer alive. A newer local copy takes precedence.
-- **“Receipt not confirmed.”** The sender is still missing confirmation. Check the destination before sending again.
-- **Content copied before Tetituts started, or while sync was paused,** is not shared automatically. Use **Send to …** or copy it again.
-- **Concealed content** from password managers is never shared.
-- **“The other device did not accept the clipboard.”** Check both permission directions in **Sharing** and confirm that both versions support the transfer.
-- **“The operating system denied read access to the clipboard.”** On macOS, allow Tetituts under **System Settings → Privacy & Security → Paste from Other Apps**.
-- **Two computers that are not paired with each other** share the clipboard only through a controller paired with both, when its pointer moves to the destination. The direction labels describe direct connections. Check the controller’s permissions and pointer position for transfers through it.
+### Copied text doesn’t arrive
+
+Check that both computers are connected and that access is on in both. Use the same version of Tetituts on both. Then copy the text again. Text you copied before you connected, before you allowed access or while sharing was paused stays on this computer. To share it anyway, open **Sharing** and select **Send clipboard to** followed by the computer’s name.
+
+### Clipboard sharing shows Idle or Paused
+
+**Idle** means that no connected computer can use the clipboard right now. Check the connection and access in **Sharing**. **Paused** means that new copies stay on this computer, even after you resume. A screen lock can also pause sharing. After you unlock the desktop, wait for the status to update and copy again.
+
+### The clipboard status is unknown
+
+A pause or resume request may still be in progress. Tetituts checks after five seconds. Select **Check status** to read the status again. This doesn’t repeat the request or send your clipboard. Don’t copy sensitive text until you see **Sharing paused**.
+
+### Copied files don’t arrive
+
+Files are sent only when you select **Send clipboard to**, or when a controller’s pointer moves to the other computer. Both computers also need file access. Wait for **Ready to paste**. Over Bluetooth, a relayed Tailscale connection or an unconfirmed route, each file can be up to 5 MiB. Use the local network for larger files.
+
+### Receiving text timed out
+
+Your clipboard is unchanged. Check that both computers are connected and copy again on the other computer.
+
+### The receipt wasn’t confirmed
+
+The other computer may already have the content. Check its clipboard before you send again.
+
+### The other computer didn’t accept the clipboard
+
+Check the access for both directions in **Sharing** and use the same version of Tetituts on both computers.
+
+### Passwords aren’t shared
+
+Content that a password manager marks as concealed is never shared.
+
+### Two computers copied at the same time
+
+Two directly connected computers settle on the same copy. Copy again on either computer to replace it.
+
+### The computers aren’t paired with each other
+
+They share a clipboard only through a controlling computer that is paired with both, when its pointer moves to the destination. Check the access on that computer.
+
+## Recover a file transfer
+
+Open **Sharing** to see transfers that need an answer, transfers in progress and the history. Expand the item list before you accept. A new offer needs its own answer, even when it uses the same name.
+
+### The message about an incoming file disappeared
+
+Open **Sharing**. While the offer is waiting, check the sender and the files, then select **Accept** or **Decline**. If the offer expired, ask the sender to send it again.
+
+### The offer expired
+
+Check **Sharing** on both computers. A late confirmation can still have saved files. If something is missing, check the destination and send only those items.
+
+### The offer wasn’t confirmed
+
+Select **Check transfers** and look for the recipient and the files. The offer may have reached the other computer. **Clear selection** lets you choose other files. It doesn’t cancel the transfer.
+
+### The recipient declined
+
+Ask the other person whether they want the files before you send again.
+
+### Checking or preparing takes a long time
+
+Tetituts checks the source files before it sends an offer. After the other person accepts, it creates folders and empty files at the destination. The item count includes nested files and folders. Keep both apps open. You can still select **Cancel transfer**.
+
+If the destination takes too long, check that the folder is writable and that the drive has free space. If the drive is slow, choose a local folder or send smaller batches.
+
+### A folder with many small files seems to stop
+
+The receiving computer checks each file as it saves it. On Linux, the progress can advance by several files at once. Keep both computers awake and check **Sharing** for the result before you send the folder again. If it keeps timing out, update Tetituts on both computers and on a controller that forwards the files.
+
+### The connection dropped during a transfer
+
+Keep Tetituts open on both computers and restore the connection. A direct transfer can continue for 120 seconds by default. If it’s marked as failed, send it again. Restarting Tetituts ends a transfer that is waiting to continue.
+
+### There isn’t enough disk space
+
+On the receiving computer, open **Sharing** and check the saved count. The **Not saved** filter shows unfinished, skipped and failed items. **Show files** opens the copies that were saved. Free up space or choose another **Destination folder** in **Settings**. Send only the items you still need.
+
+### The source files changed
+
+Finish editing or downloading the files on the sending computer. Then select them again and send a new offer. A changed file can’t continue from an earlier copy.
+
+### A name already exists
+
+Open the transfer in **Sharing** and select **Resolve names**. Keep both, rename or skip each item, then select **Apply choices**. Existing files are never replaced. Check the saved count before you treat the transfer as complete.
+
+### Two selected items have the same name
+
+Remove one item from the selection or send it separately. Names that differ only in upper and lower case, or in how an accented character is stored, also count as the same name. Searching the list doesn’t change what is sent.
+
+### The destination needs to be selected again
+
+The connection, the controller or the receiving folder changed. Check the folder in **Sharing**, select the computer again and confirm.
+
+### The files can’t be saved safely
+
+Choose a writable folder on a local drive in **Settings**. On Windows, the drive must support alternate data streams, because Tetituts marks received files as coming from another computer. Then send a new offer.
+
+### The other computer reported an error
+
+Check **Sharing** on that computer. An older version on either computer can limit the details you see here.
+
+### An empty folder named .tetituts-s2 was left behind
+
+A crash during a transfer can leave an empty folder named `.tetituts-s2-` followed by 32 characters in the destination. An upgrade can also move old records to a folder named `staging-ledger.quarantine-…` and keep the transferred files. Quit Tetituts in every profile that uses the folder before you look at it. Remove a single folder only if it belongs to your transfer and is empty. Don’t delete by name pattern, because another profile may still use a folder like it.
+
+## Drag between Windows and macOS
+
+Hold a file from Explorer or Finder, cross the shared edge and release it over an open folder on the other computer. In these answers, A is the computer you drag from and B is the computer you drag to.
+
+### The request starts too soon
+
+On A, open the page of B in **Devices**. Under **File shortcuts**, turn on **Drag files across screens** and turn off **Send files at the screen edge**.
+
+### The copy label appears only on A
+
+Keep the mouse button down and move past the shared edge. The file pointer then appears on B. If you use B’s mouse to drag a file stored on A, turn on **Shared pointer** on both computers. Use the same mouse from press to release. Touching the edge without moving further cancels the drag.
+
+### No file pointer appears on B
+
+Allow files in the right direction. On B, open the page of A in **Devices** and turn on **Let it drop files into open folders here** under **File shortcuts**. On A, apply an arrangement in which the displays share an edge. Drag a local file from Explorer or Finder.
+
+### Dragging from Finder stops at the edge
+
+Open **Settings → System permissions** on the Mac, allow **Input Monitoring** and restart Tetituts.
+
+### Finder doesn’t accept the drop
+
+On the receiving Mac, check **Accessibility** and **Automation → Tetituts → Finder** in **System Settings → Privacy & Security**. Open a normal local folder and release over empty space. Protected folders can need their own macOS permission.
+
+### The pointer disappears without a transfer
+
+Bring the destination folder to the front before you drag. Release with the tip of the arrow over empty space inside the folder, away from the toolbar, the sidebar and other files. The copy is cancelled if another window covers the folder. Virtual views, network folders and shortcuts aren’t supported. Press **Esc** before you release to cancel.
+
+### A request is waiting on B
+
+Open **Sharing** on B, check the destination and accept. To skip this for a computer you trust, turn on **Accept its direct file transfers automatically** on its page in **Devices** on B. This also covers files sent in other ways.
+
+## Send at a screen edge on Windows
+
+Drag a file to the strip at a shared edge and release it to send a copy to the incoming folder of the other computer.
+
+### No strip appears
+
+On the sending computer, open the other computer’s page in **Devices**. Allow files to it. On the receiving computer, allow files from this one. Then turn on **Send files at the screen edge** under **File shortcuts**. The computers must be connected directly and their displays must share a side in the applied arrangement. A shared corner isn’t enough.
+
+### The strip appears but nothing is sent
+
+Drag a small local file from Explorer with the left mouse button and release it over the middle of the strip. Moving away or pressing **Esc** cancels. Network files, virtual items, text and move-only drags are excluded. To check the connection itself, send the file from **Sharing**.
+
+### The file was sent before I released it
+
+Turn off **Send immediately on contact, before release** under **File shortcuts**. You can cancel a transfer in **Sharing**, but **Esc** can’t undo copies that were already saved.
+
+### The receiving computer still asks
+
+Automatic acceptance is a separate choice on the receiving computer. Open the sender’s page in **Devices** there. The choice covers only direct transfers from that computer.
+
+## Switch between display arrangements
+
+Place the other computer on the side where the pointer should cross, then select **Apply**. Tetituts saves one arrangement for each combination of displays. When you connect the same displays again, **Display profile restored** appears. This also works when the displays change on the other computer.
+
+### A new display combination appears
+
+Check the monitor numbers and apply the arrangement you want. A different dock, port or driver can give the same display a new identity. Choose **Extend** in the system settings to use two screens separately. Changes to resolution, scale or rotation keep the saved arrangement.
+
+### The save wasn’t confirmed
+
+Tetituts checks the saved arrangement after five seconds. Select **Check saved layout** to check again, or **Keep editing** to continue with your draft. The earlier save may still finish. Review the positions before you apply again.
+
+### The displays changed while I was editing
+
+Your draft stays in the editor. **Reload latest layout** discards it. To keep it when the same displays are still available, select **Replace latest with my draft**, review the positions and select **Confirm replacement**. If you connected another monitor or changed the scale, reload first. If the original displays come back, you can still select **Apply**.
+
+### The editor can’t load the displays
+
+Select **Reload displays**. If a preview stops responding, select **Check again**. This refreshes the crossing edges and doesn’t move a screen.
+
+### Displays with the same name are mixed up on Linux
+
+When a driver doesn’t give a unique name, Tetituts uses the position to tell displays apart. Check the arrangement once after you move them in the system settings.
+
+### An old arrangement is gone
+
+Each profile keeps up to 24 recent combinations in its `layout.json` file and drops the oldest one at the limit. Paired computers share only the active arrangement. Older versions can drop the saved list when they write the file.
+
+## Bluetooth, Wayland and the tray
+
+Bluetooth, Wayland and file dragging are in **Settings → Advanced**. **Support status** there lists what this version or system doesn’t support. “Not yet verified on real computers” means that the feature has no complete [test record](matriks-kemampuan.md) yet.
+
+### Bluetooth finds no computers
+
+Turn on Bluetooth in the system and in **Settings → Advanced** on both computers. Open **Connect a computer** on both, then select **Find computers** under **Bluetooth** on one of them. If one computer can search but can’t receive, search from that computer. On Linux, check that BlueZ is running and that the adapter has power.
+
+### Bluetooth stopped working
+
+Turn the adapter back on or plug it in. Select **Retry incoming connections** on the computer you want to find and **Find computers** on the other one. Pairings are kept. Turning off Bluetooth in Tetituts closes Bluetooth connections and keeps the pairings.
+
+### Wayland
+
+Sign in to a Wayland session, turn on **Wayland** in **Settings → Advanced** and restart Tetituts. Approve the desktop prompts for what you want to use.
+
+- To let other computers control this one, select **Request remote input access** in **Settings → Advanced**.
+- To control other computers, select **Retry input capture** in **Settings → Mouse & keyboard**.
+- If neither works, check the `xdg-desktop-portal` service and the backend for GNOME or KDE. If EIS support is unavailable, update the desktop and its RemoteDesktop portal, or sign in to an X11 session.
+- If the clipboard is unavailable, the desktop needs a data-control protocol, or the Clipboard portal with access in the same session. You can still send files in **Sharing**.
+
+On GNOME 46–48, a new or moved screen edge can need a new capture session. Select **Retry input capture** after you change the arrangement.
+
+### There is no tray icon on Linux
+
+Keep the window open or minimized. Without a tray, closing the window quits Tetituts. To get the icon back, turn on the tray or AppIndicator extension of your desktop, check that the AppIndicator library is installed (`libayatana-appindicator3-1` on Ubuntu 24.04), then reopen Tetituts. On Wayland, the desktop must also provide a StatusNotifier host.
+
+### A received file can’t be dragged out
+
+Turn on **Drag files between computers** in **Settings → Advanced** and use **Drag to copy** next to a saved item in **Sharing**. Skipped, moved or deleted items can’t be dragged. Release over an area that doesn’t accept files to cancel. If the file manager refuses the drag, select **Show in folder** and copy the file there.
+
+## The window, messages and sign-in
+
+### Tetituts is already open
+
+Start Tetituts again with the same profile to bring its window back. If an older version reports that the profile is already open, use its tray or menu bar icon. Select **Quit** there before you switch versions.
+
+### A message disappeared before I read it
+
+Select **Recent messages** in the main window. It lists the messages since Tetituts started. They aren’t saved. When several messages need attention, select **Next** to see them one by one. Dismissing a message doesn’t answer a file offer.
+
+### I can’t find the menu in a small window
+
+In a narrow or short window, use the list at the top to change views. Screen readers announce it as **Current panel**.
+
+### Tetituts doesn’t open at sign-in
+
+The system opens only the default profile. Start Tetituts without `--profile` to change **Launch Tetituts at sign-in**. If **Review sign-in** appears, resolve the conflict in your system’s startup settings and select **Retry launch at sign-in**. Tetituts doesn’t change custom launchers or override a rule from an administrator.
+
+If you move Tetituts, open it once from the new location. On Windows, use a short path and check **Startup apps**. On Linux, keep the AppImage executable and avoid a path that contains both `%` and `=`. Test packages have their own sign-in entry.
+
+## Change builds or recover from an upgrade
+
+Finish or cancel transfers, take back control and quit every Tetituts window that uses the same profile before you install another version. When a tray is available, closing the window doesn’t quit the app. After the update, check your computers, their access, the display arrangement and the destination folder.
+
+### Tetituts reports an unreadable file
+
+Select **Review settings**, **Open Devices** or **Review layout** in the message. **Next** shows other messages. A damaged computer list can still contain working pairings, so check it before you pair again. After Tetituts recovers its settings, incoming connections and diagnostics are off and clipboard sharing is paused. Review **Settings** and the access of each computer before you turn them on.
+
+Tetituts keeps the original files in the [profile folder](../desktop/packaging/README.md#preserve-data-during-upgrades) as `settings.json.corrupt`, `peers.json.corrupt` or `layout.json.corrupt`. Further copies get a number, such as `.corrupt.1`. Keep them private. If Tetituts can’t save a copy, check the free disk space and write access.
+
+### The device identity can’t be read on Linux
+
+Tetituts keeps this computer’s identity in the login keyring. Unlock the keyring, check that a Secret Service provider is running and open the same profile again. Tetituts reads again once after a timeout and never repeats a write. Keep the original credential and pairing files.
+
+### The device identity is missing
+
+Restore the original credential, or start with a new profile and pair again. Keep the original profile while you recover it.
+
+### A layout can’t be used after an upgrade
+
+Tetituts keeps the original in `layout.before-recovery.json` in the profile folder and clears its synchronization data. Check the screen positions before you edit them.
+
+### I use a test package
+
+Test packages are named **Tetituts QA** and have their own identity. Older installers named `Tetituts` can share a folder with the regular app, so check the package before you replace an installation. If a test version reports a missing identity for a profile you paired earlier, leave that profile alone and start the test app with a new name, such as `--profile newtest`. Then pair again and keep using that name.
+
+### An upgrade failed or I need an older version
+
+Write down the version, where the package came from and the error. Use a signed corrected version if there is one. Before you install, check in Task Manager or Activity Monitor that the old app has quit. Go back to an older version only when it supports your profile and every Tetituts window is closed. If the profile contains `pairing-undo-v1.json`, open it once with the same or a newer version first. Keep the system keyring, the pairing files and any receiving folders you don’t recognize. Use a separate computer or user account to run two versions side by side.
+
+See [distribution testing](gerbang/GF-DIST.md), [report a bug](https://github.com/rutofui/Tetituts/issues/new/choose) or [report a security problem privately](../SECURITY.md).
+
+## Local diagnostics
+
+**Settings → Advanced → Diagnostics** controls a local log. It is on by default. Each profile keeps the current and the previous log in its own `logs` folder, up to 1 MiB each. Turning the log off keeps existing files. The log contains times, version and system information, permission states, connection and control events, and reason codes. It doesn’t contain names, identifiers, addresses, paths, clipboard contents, keystrokes, pointer positions or pairing codes. Tetituts never uploads it.
+
+### Get a summary for a bug report
+
+Select **Copy diagnostics** in **Settings → Advanced** or in the tray, and wait for the confirmation. The summary includes the system version, anonymous connection and layout details, the last 64 edge crossings, recent notice codes and up to 48 log lines. Read it before you share it. **Open log folder** shows the files.

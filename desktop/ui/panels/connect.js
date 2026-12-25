@@ -1,9 +1,10 @@
 import { element, listenerScope, liveError, liveStatus } from "../lib/dom.js";
+import { helpButton } from "../lib/help.js";
 import { onTextKey } from "../lib/keyboard.js";
-import { deviceLabel } from "../lib/device-label.js";
+import { deviceCode, deviceLabel } from "../lib/device-label.js";
 import { listenerRecovery, resultListener } from "../lib/state.js";
 import { pairingProblem, pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
-import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, bluetoothHint, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, bluetoothHint, localOs, matrixOs, renderSupportLabel, supportFor, supportNotice } from "../lib/support.js";
 import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
 import { candidatePages, createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
 
@@ -12,7 +13,7 @@ export { lanDiscovery, localAddressList } from "../lib/discovery.js";
 export { PAIR_EXPIRED } from "../lib/pairing.js";
 
 export const LIMIT_MESSAGE =
-  "This device already has 8 manual addresses. Remove one before adding another.";
+  "That computer already has 8 manual addresses. Remove one before adding another.";
 
 // ---- Galat invoke ----
 const ERROR_TEXT = {
@@ -34,18 +35,19 @@ const TS_TEXT = {
 };
 const TS_ABSENT_ADVICE = "Install Tailscale from tailscale.com/download, then sign in to your Tailscale network.";
 const TS_EXPLAIN = "Tailscale is optional. Tetituts can connect directly over your local network. To use Tailscale, connect both computers to the same tailnet.";
-const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Device identity" };
+const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Computer identity" };
 const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
-const PAIR_SENT = "Pairing request sent. If no code appears, select Allow pairing on the other computer and try again.";
+const PAIR_SENT = "Pairing request sent. If no code appears, select Connect a computer on the other computer and try again.";
 // Allow for name resolution, up to four TCP attempts and the handshake.
 const DIAGNOSIS_TIMEOUT_MS = 25000;
 // Retain a distinct ID across remounts and repeated clicks in the same tick.
 let lastDiagnosisId = 0;
+// Written so that both computers can show exactly the same steps.
 const STEPS = [
-  "Open Tetituts on both computers, on the same Wi-Fi or wired network.",
-  "On the computer you want to add, select Allow pairing.",
-  "Here, select Pair next to its name and check that both screens show the same code.",
+  "On the other computer, open Tetituts and select Connect a computer.",
+  "When a computer appears, select Connect next to its name. Doing this on one side is enough.",
+  "Check that both screens show the same six digits. Then choose what to share.",
 ];
 
 export function mount(root, ctx) {
@@ -54,8 +56,7 @@ export function mount(root, ctx) {
   const { on, clear } = listenerScope();
   let alive = true;
   let current = null; // AppState terakhir
-  const pairingMessages = new Map();
-  const pairing = pairingRequests(ctx, root, { onOtherPair: clearPreviousPairing, onWindowChange: renderMe });
+  const pairing = pairingRequests(ctx, root, { onWindowChange: renderMe });
   let diagnosis = null;
   let addressRevision = 0;
   let pairedSig = null;
@@ -65,11 +66,19 @@ export function mount(root, ctx) {
   let bleSig = null;
 
   const h = element.bind(null, doc);
-  function setText(el, text, endpoint) {
-    if (text && endpoint) pairingMessages.set(el, endpoint);
-    else pairingMessages.delete(el);
+  function setText(el, text) {
     el.textContent = text ?? "";
     el.hidden = !text;
+    // An error always comes with a way to look it up.
+    const help = helpFor.get(el);
+    if (help) help.hidden = !text;
+  }
+  const helpFor = new Map();
+  function withHelp(el, topic, about) {
+    const help = helpButton(doc, ctx, topic, about);
+    help.hidden = true;
+    helpFor.set(el, help);
+    return help;
   }
 
   function rowButton(action, label, fn) {
@@ -84,21 +93,33 @@ export function mount(root, ctx) {
     return b;
   }
 
-  // ---- kerangka tetap (input tidak pernah dibuat ulang) ----
+  // ---- fixed frame (inputs are never rebuilt) ----
   const errorEl = h("p", { "data-role": "error", ...liveError });
   const statusEl = h("p", { "data-role": "status", ...liveStatus });
-  const commonSupport = h("p", { "data-role": "common-support" });
+  const commonSupport = h("p", { class: "ui-badge", "data-role": "common-support" });
+  const errorHelp = withHelp(errorEl, "connect", "connecting computers");
   errorEl.hidden = true;
   statusEl.hidden = true;
 
-  function section(name, title, icon) {
-    const s = h("section", { class: "panel-group", "data-section": name });
-    const support = h("p", { "data-role": "support" });
+  function supportLabel() {
+    const support = h("p", { class: "ui-badge", "data-role": "support" });
     support.hidden = true;
-    s.append(h("h3", { class: "group-title", "data-icon": icon, tabindex: "-1" }, title), support);
-    return { s, support };
+    return support;
   }
-  const lan = section("lan", "Computers on this network", "network");
+  // The usual way in stays visible. Every other route folds under its name.
+  function route(name, title) {
+    const s = h("div", { class: "connect-route", "data-section": name });
+    const box = h("details");
+    const summary = h("summary");
+    const note = h("span", { "data-role": "route-note" });
+    summary.append(h("span", {}, title), note);
+    const support = supportLabel();
+    box.append(summary, support);
+    s.append(box);
+    return { s, box, note, support };
+  }
+  const lan = { s: h("section", { class: "panel-group", "data-section": "lan" }), support: supportLabel() };
+  lan.s.append(h("h3", { class: "group-title", "data-icon": "network", tabindex: "-1" }, "Computers on this network"), lan.support);
   const discovery = lanDiscovery(ctx);
   const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   const lanError = h("p", { "data-role": "lan-error", ...liveError });
@@ -108,41 +129,54 @@ export function mount(root, ctx) {
   const lanErrBox = h("div", { class: "connect-lan-err" });
   lanErrBox.append(lanError, lanRetry);
   lanErrBox.hidden = true;
-  const lanList = h("ul", { "data-role": "lan-list" });
-  const lanEmpty = h("p", { "data-role": "lan-empty" },
-    "Searching for computers on this network… Nothing yet? Connect both computers to the same Wi-Fi or wired network. On the target computer, open Tetituts and turn on “Accept incoming connections” in Settings.");
-  const lanManual = button("show-manual", "Enter address instead", () => { showManual(); hostInput.focus?.(); });
-  const showLanEmpty = (show) => { lanEmpty.hidden = lanManual.hidden = !show; };
+  const lanList = h("ul", { class: "ui-rows", "data-role": "lan-list" });
+  const lanEmpty = h("div", { class: "ui-empty" });
+  const lanSearch = button("lan-search", "Search again", () => startLan(true));
+  const lanPermission = button("network-permission", "Check Local Network access", () => ctx.show("onboarding"));
+  lanPermission.hidden = true;
+  const lanEmptyActions = h("div", { class: "connect-actions" });
+  lanEmptyActions.append(lanPermission, lanSearch);
+  lanEmpty.append(h("p", { "data-role": "lan-empty" },
+    "Looking for computers… Open Connect a computer on the other one. Both need the same Wi-Fi or wired network."), lanEmptyActions);
+  const showLanEmpty = show => { lanEmpty.hidden = !show; };
   const lanPages = createPages("lan", "local computers", lanList, c => candidateRow(c, false));
-  lan.s.append(lanErrBox, lanEmpty, lanManual, lanPages.tools, lanList);
+  lan.s.append(lanErrBox, lanEmpty, lanPages.tools, lanList);
 
-  // Peer terpasang yang sedang luring: sambungkan lagi tanpa memasangkan ulang.
+  // Saved computers that are offline reconnect without a new code.
   const paired = h("section", { class: "panel-group", "data-section": "paired" });
-  const pairedList = h("ul", { "data-role": "paired-list" });
-  paired.append(h("h3", { class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Paired computers"), pairedList);
+  const pairedList = h("ul", { class: "ui-rows", "data-role": "paired-list" });
+  paired.append(h("h3", { class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Already paired, offline"), pairedList);
   paired.hidden = true;
 
-  // Komputer ini: tanpa label dukungan, tidak ikut logika label bersama.
-  const me = h("section", { class: "panel-group", "data-section": "me" });
-  const meName = h("p", { "data-role": "me-name" });
-  const meHint = h("p", { "data-role": "pairing-hint" }, "To add this computer from another one, select Allow pairing here first.");
+  // The receiving side of the same task, with its time limit always visible.
+  const me = h("section", { class: "panel-group connect-ready", "data-section": "me", "aria-labelledby": "connect-ready-title" });
+  const meText = h("div");
+  const meHint = h("p", { "data-role": "pairing-hint" },
+    "This computer isn’t accepting requests. You can still connect to a computer in the list.");
   const meOpen = h("p", { "data-role": "pairing-open", ...liveStatus });
-  const meOff = h("p", { "data-role": "listening-off" }, "Incoming connections are off.");
+  const meLeft = h("p", { "data-role": "countdown", role: "timer" });
+  const meOff = h("p", { "data-role": "listening-off" },
+    "Incoming connections are off. Turn them on in Settings to receive requests. You can still connect to a computer in the list.");
   const retryBtn = pairing.retryButton();
-  const allowBtn = button("pairing-open", "Allow pairing", () => { if (!allowBtn.hidden) act(() => pairing.setWindow(true)); });
+  const allowBtn = button("pairing-open", "Accept requests for 60 seconds", () => { if (!allowBtn.hidden) act(() => pairing.setWindow(true)); });
   const stopBtn = button("pairing-close", "Stop", () => { if (!stopBtn.hidden) act(() => pairing.setWindow(false)); });
-  const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings"));
+  stopBtn.setAttribute("aria-label", "Stop accepting requests");
+  const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings", { listening: true }));
   const meActions = h("div", { class: "connect-actions" });
   meActions.append(allowBtn, retryBtn, stopBtn, settingsBtn);
+  meText.append(h("h3", { id: "connect-ready-title", class: "group-title", "data-icon": "computer" }, "This computer"), meHint, meOpen, meLeft, meOff);
   const firewallHelp = h("details", { "data-role": "firewall-help" });
   const firewallText = h("p");
   firewallHelp.append(h("summary", {}, "Can’t connect over the local network?"), firewallText);
-  me.append(h("h3", { class: "group-title", "data-icon": "computer" }, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root, firewallHelp);
+  const meDetails = h("details", { "data-role": "local-details" });
+  const meSummary = h("summary");
+  const meId = h("code", { "data-role": "local-id" });
+  meDetails.append(meSummary, meId, addresses.root,
+    button("network-settings", "Port and incoming connections", () => ctx.show("settings", { network: true })));
+  me.append(meText, meActions);
 
-  // Alamat manual: tanpa <h3>; <summary> menjadi judulnya.
-  const manual = { s: h("section", { class: "panel-group", "data-section": "manual" }), support: h("p", { "data-role": "support" }) };
-  manual.support.hidden = true;
-  const manualBox = h("details");
+  const manual = route("manual", "By address");
+  const manualBox = manual.box;
   const showManual = () => manualBox.setAttribute("open", "");
   const hostInput = h("input", {
     type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none",
@@ -171,13 +205,12 @@ export function mount(root, ctx) {
   const hostHint = h("p", { "data-role": "host-hint", id: "connect-host-hint" });
   const actions = h("div", { class: "connect-actions" });
   actions.append(
-    button("pair", "Pair", () => { if (!pairing.pending()) act(pairManual, manualBox); }),
+    button("pair", "Connect", () => { if (!pairing.pending()) act(pairManual, manualBox); }),
     button("check", "Check connection", () => act(checkManual, manualBox)),
   );
-  manualBox.append(h("summary", {}, "Not listed? Connect by address"), fields, hostHint, actions);
-  manual.s.append(manual.support, manualBox);
+  manualBox.append(fields, hostHint, actions);
 
-  const ts = section("tailscale", "Tailscale", "network");
+  const ts = route("tailscale", "Tailscale");
   const tsStatus = h("p", { "data-role": "ts-status" });
   const tsDetail = h("p", { "data-role": "ts-detail" });
   const tsDetails = h("details");
@@ -186,40 +219,41 @@ export function mount(root, ctx) {
   const tsExplain = h("p", { "data-role": "ts-explain" }, TS_EXPLAIN);
   const tsIps = h("p", { "data-role": "ts-ips" });
   const tsName = h("p", { "data-role": "ts-name" });
-  const tsList = h("ul", { "data-role": "ts-list" });
+  const tsList = h("ul", { class: "ui-rows", "data-role": "ts-list" });
   const tsCheck = button("ts-probe", "Check Tailscale", checkTailscale);
   const tsResult = h("p", { "data-role": "ts-result", ...liveStatus });
   tsResult.hidden = true;
   let tsRequest = null;
   for (const e of [tsDetail, tsAdvice, tsIps, tsName]) e.hidden = true;
   const tsPages = createPages("tailscale", "Tailscale computers", tsList, c => candidateRow(c, true));
-  ts.s.append(
+  ts.box.append(
     tsStatus, tsAdvice, tsIps, tsName, tsDetails,
     tsExplain,
     tsCheck, tsResult, tsPages.tools, tsList,
   );
 
-  const ble = section("ble", "Bluetooth", "broadcast");
+  const ble = route("ble", "Bluetooth");
   const enableBle = button("bluetooth-settings", "Set up Bluetooth", () => {
     if (!enableBle.hidden) ctx.show("settings", { bluetooth: true });
   });
   enableBle.hidden = true;
   const bleStatus = h("p", { "data-role": "ble-status", ...liveStatus });
   const bleError = h("p", { "data-role": "ble-error", ...liveError });
-  const bleList = h("ul", { "data-role": "ble-list" });
+  const bleHelp = withHelp(bleError, "experimental", "Bluetooth");
+  const bleList = h("ul", { class: "ui-rows", "data-role": "ble-list" });
   bleStatus.hidden = true;
   bleError.hidden = true;
-  const bleScan = button("ble-scan", "Find devices", () => toggleBle());
+  const bleScan = button("ble-scan", "Find computers", () => toggleBle());
   const bleIncoming = h("p", { "data-role": "ble-incoming", ...liveStatus });
   const incomingRetry = listenerRecovery(ctx, renderRadio);
   const bleRetry = button("ble-retry", "Retry incoming connections", () => {
     if (bleRetry.hidden || !visible() || !bleEnabled()) return;
     void incomingRetry.start();
   });
-  const blePages = createPages("ble", "Bluetooth devices", bleList, bleRow);
-  ble.s.append(
-    h("p", { "data-role": "ble-help" }, "Turn on Bluetooth in Tetituts on both computers. Allow pairing on the receiving computer and compare the six digits."),
-    bleIncoming, bleRetry, bleScan, bleStatus, bleError, blePages.tools, bleList,
+  const blePages = createPages("ble", "Computers found over Bluetooth", bleList, bleRow);
+  ble.box.append(
+    h("p", { "data-role": "ble-help" }, "Turn on Bluetooth in Tetituts on both computers. Open Connect a computer on each, then find the other one here."),
+    bleIncoming, bleRetry, bleScan, bleStatus, bleError, bleHelp, blePages.tools, bleList,
   );
   ble.s.hidden = true;
 
@@ -227,20 +261,21 @@ export function mount(root, ctx) {
   diagEl.hidden = true;
 
   const head = h("div", { class: "connect-head" });
-  head.append(h("h2", {}, "Network connections"), commonSupport,
-    button("network-settings", "Port and incoming connections", () => ctx.show("settings", { network: true })));
+  head.append(h("h2", {}, "Connect a computer"), commonSupport);
   const steps = h("ol", { "data-role": "steps" });
   steps.append(...STEPS.map((t) => h("li", {}, t)));
+  const others = h("section", { class: "panel-group", "data-section": "other" });
+  others.append(h("h3", { class: "group-title", "data-icon": "devices" }, "Other ways to connect"),
+    manual.s, ts.s, ble.s, enableBle, meDetails, firewallHelp);
   const leftCol = h("div", { class: "connect-col" });
-  leftCol.append(lan.s, paired, diagEl, manual.s);
+  leftCol.append(lan.s, diagEl, paired);
   const rightCol = h("div", { class: "connect-col" });
-  meActions.append(enableBle);
-  rightCol.append(me, ts.s, ble.s);
+  rightCol.append(others);
   const grid = h("div", { class: "connect-grid" });
   grid.append(leftCol, rightCol);
   const messages = h("div", { class: "connect-messages" });
-  messages.append(errorEl, statusEl);
-  root.append(head, steps, messages, pairing.statusCheck(), grid);
+  messages.append(errorEl, errorHelp, statusEl);
+  root.append(head, steps, me, messages, pairing.statusCheck(), grid);
 
   // ---- aksi ----
   function showError(msg) { setText(errorEl, msg); }
@@ -248,7 +283,7 @@ export function mount(root, ctx) {
   // di bawah tombolnya sendiri (`where`).
   async function act(fn, where = messages) {
     const revision = addressRevision;
-    where.append(errorEl, statusEl);
+    where.append(errorEl, errorHelp, statusEl);
     showError("");
     setText(statusEl, "");
     try {
@@ -270,14 +305,6 @@ export function mount(root, ctx) {
     return null;
   }
 
-  // A retry in Devices supersedes the earlier attempt at this address.
-  // Keep unrelated checks, form errors and Bluetooth scan messages intact.
-  function clearPreviousPairing(endpoint) {
-    if (endpoint.type === "ip" && diagnosis?.endpoint === endpoint.value) clearDiagnosis();
-    for (const [node, previous] of pairingMessages) {
-      if (previous.type === endpoint.type && previous.value === endpoint.value) setText(node, "");
-    }
-  }
   function clearDiagnosis() {
     clearTimeout(diagnosis?.timer);
     diagnosis = null;
@@ -310,35 +337,39 @@ export function mount(root, ctx) {
     }
   }
 
-  function pairEndpoint(endpoint, statusTarget = statusEl, errorTarget = errorEl) {
+  function pairEndpoint(endpoint, name, statusTarget = statusEl, errorTarget = errorEl) {
     const address = endpoint.type === "ip" ? endpoint.value : null;
     const revision = addressRevision;
     const manual = manualBox.contains(statusTarget);
     const valid = () => !manual || revision === addressRevision;
     if (address) clearDiagnosis();
-    setText(statusTarget, "Sending pairing request…", endpoint);
+    setText(statusTarget, "Sending pairing request…");
     return pairing.start(endpoint, () => {
-      if (valid()) setText(statusTarget, PAIR_SENT, endpoint);
-    }, ev => {
+      if (valid()) setText(statusTarget, PAIR_SENT);
+    }, (ev, earlier) => {
+      if (earlier && ev.why === "unconfirmed") pairing.reportEarlier(name, pairingProblem(ev.why).message);
       if (!valid()) return;
       if (manual) showManual();
       setText(errorTarget, "");
-      setText(statusTarget, ev.ok ? "Paired." : "", endpoint);
+      setText(statusTarget, ev.ok ? "Paired." : "");
       if (ev.ok) {
+        // This side chose the computer, so it no longer needs to accept requests.
+        const { open, reviewing } = pairingWindow(ctx, current?.pairing);
+        if (open && !reviewing) pairing.setWindow(false).catch(() => {});
         if (address && diagnosis?.endpoint === address) clearDiagnosis();
         return;
       }
       const problem = pairingProblem(ev.why, address);
-      setText(errorTarget, problem.message, endpoint);
+      setText(errorTarget, problem.message);
       if (address && problem.diagnose) diagnose(address).catch(() => {});
       else if (address && diagnosis?.endpoint === address) clearDiagnosis();
-    }).catch(e => {
+    }, name).catch(e => {
       if (!alive || !valid()) return;
       setText(statusTarget, "");
-      setText(errorTarget, address ? errorText(e) : bleErrorText(e), endpoint);
+      setText(errorTarget, address ? errorText(e) : bleErrorText(e));
     });
   }
-  const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
+  const pair = (canonical, name) => pairEndpoint({ type: "ip", value: canonical }, name);
 
   function renderTailscaleCheck() {
     const status = current?.discovery;
@@ -391,7 +422,7 @@ export function mount(root, ctx) {
   function bleErrorText(e) {
     if (e?.code !== "belum_tersedia") return errorText(e);
     if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "This build of Tetituts does not include Bluetooth.";
-    return "Check Bluetooth in Settings and allow access on this computer, then try Find devices again.";
+    return "Check Bluetooth in Settings and allow access on this computer, then try Find computers again.";
   }
   const visible = () => alive && !root.hasAttribute("hidden") && doc.visibilityState !== "hidden";
   function renderRadio() {
@@ -408,7 +439,7 @@ export function mount(root, ctx) {
     const note = progress || (!runtime ? "" :
       !radio ? bluetoothHint(null) :
       bothFailed ? bluetoothHint(radio) :
-      incoming || (radio.advertising === "active" ? "Nearby devices can find this computer." :
+      incoming || (radio.advertising === "active" ? "Computers nearby can find this one." :
         radio.advertising === "starting" ? "Making this computer discoverable…" :
         "To let the other computer find this one, enable incoming connections in Settings."));
     if (bleIncoming.textContent !== note) setText(bleIncoming, note);
@@ -421,14 +452,14 @@ export function mount(root, ctx) {
       ++bleRequest;
       renderBleButton();
       if (error && visible()) setText(bleError, bothFailed && radio.scan === "unsupported"
-        ? "This adapter cannot search for Bluetooth devices." : error);
+        ? "This adapter cannot search over Bluetooth." : error);
     }
   }
   function renderBleButton() {
     clearTimeout(emptyScanTimer);
-    bleScan.textContent = bleActive ? "Stop searching" : "Find devices";
+    bleScan.textContent = bleActive ? "Stop searching" : "Find computers";
     bleScan.setAttribute("aria-pressed", String(bleActive));
-    setText(bleStatus, bleActive ? "Searching for Bluetooth devices…" : "");
+    setText(bleStatus, bleActive ? "Searching over Bluetooth…" : "");
   }
   function setBle(on) {
     if (on === bleActive || (on && (!bleEnabled() || !visible()))) return;
@@ -451,7 +482,7 @@ export function mount(root, ctx) {
             // while a user is reviewing results or selecting a device.
             if (request !== bleRequest || !bleActive || !visible() || hasBluetoothResults()) return;
             setBle(false);
-            setText(bleStatus, "No Bluetooth devices found in one minute. Check that Bluetooth and incoming connections are on at the other computer, then select Find devices.");
+            setText(bleStatus, "No computers found over Bluetooth in one minute. Check that Bluetooth and incoming connections are on at the other computer, then select Find computers.");
           }, 60000);
           emptyScanTimer.unref?.();
         }
@@ -462,6 +493,7 @@ export function mount(root, ctx) {
         renderBleButton();
       }
     };
+    renderNotes();
     const pending = blePending ? blePending.then(apply) : apply();
     blePending = pending;
     return pending.finally(() => { if (blePending === pending) blePending = null; });
@@ -517,7 +549,7 @@ export function mount(root, ctx) {
 
   const addressPicker = createAddressPicker(doc, clearDiagnosis);
   function candidateAddr(first) {
-    if (!first) { showError("This device has no address yet."); return null; }
+    if (!first) { showError("This computer has no address yet."); return null; }
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
     return p.canonical;
@@ -528,10 +560,10 @@ export function mount(root, ctx) {
     li.append(h("span", { "data-role": "name" }, c.name));
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
-    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
+    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Connect", () => {
       if (pairing.pending() || !bleReady() || !visible() || !Array.from(bleList.children).includes(li)) return;
       setText(bleError, "");
-      return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus, bleError);
+      return pairEndpoint({ type: "ble", value: c.ble_id }, c.name, bleStatus, bleError);
     }));
     labelCandidateButtons(li, c.name);
     return li;
@@ -544,6 +576,10 @@ export function mount(root, ctx) {
   function createPages(scope, label, list, row) {
     return candidatePages(doc, scope, label, matches => {
       keepFocus(list, () => list.replaceChildren(...matches.map(({ candidate }) => row(candidate))));
+      // With a single new computer in the list, connecting to it is the next step.
+      if (scope === "lan" && matches.length === 1 && !matches[0].candidate.paired_hint) {
+        list.querySelector('[data-action="pair"]')?.classList.add("ui-primary");
+      }
       if (pairing.pending()) pairing.refresh();
     });
   }
@@ -569,7 +605,9 @@ export function mount(root, ctx) {
     if (!next && peer && ["connect", "disconnect"].includes(ctl[1])) {
       next = hit?.querySelector("[data-connection-action]");
     }
-    (next && !next.hasAttribute("disabled") ? next : list.closest?.("section")?.querySelector("h3"))?.focus?.();
+    if (next && !next.hasAttribute("disabled")) return next.focus?.();
+    const group = list.closest?.("[data-section]");
+    (group?.querySelector("h3") ?? group?.querySelector("summary"))?.focus?.();
   }
 
   function candidateRow(c, withTry) {
@@ -589,8 +627,8 @@ export function mount(root, ctx) {
         if (listed()) act(async () => { const a = addrOf(); if (a) await diagnose(a); });
       }));
     }
-    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
-      if (listed() && !pairing.pending()) act(async () => { const a = addrOf(); if (a) await pair(a); });
+    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Connect", () => {
+      if (listed() && !pairing.pending()) act(async () => { const a = addrOf(); if (a) await pair(a, c.name); });
     }));
     labelCandidateButtons(li, c.name);
     return li;
@@ -643,7 +681,8 @@ export function mount(root, ctx) {
     if (p.last_error && !p.connecting) {
       const details = h("details");
       if (expanded) details.setAttribute("open", "");
-      details.append(h("summary", { "data-field": "last-error" }, "Last connection error"), h("p", {}, p.last_error));
+      details.append(h("summary", { "data-field": "last-error" }, "Last connection error"), h("p", {}, p.last_error),
+        helpButton(doc, ctx, "offline", p.name));
       li.append(details);
     }
     return li;
@@ -693,7 +732,7 @@ export function mount(root, ctx) {
     else if (failed) verdict = `Could not reach ${endpoint}.`;
     else if (paired) {
       verdict = `A paired computer responded at ${endpoint}.`;
-    } else if (secure) verdict = `${endpoint} is reachable. Device identity was not checked.`;
+    } else if (secure) verdict = `${endpoint} is reachable. The computer’s identity was not checked.`;
     else if (tcp) verdict = `${endpoint} is reachable. The secure connection was not confirmed.`;
     else verdict = `Connection to ${endpoint} was not confirmed. Check the address and try again.`;
     const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : secure ? "ok" : "unknown" }, verdict)];
@@ -702,7 +741,8 @@ export function mount(root, ctx) {
     const tech = h("details");
     tech.append(h("summary", {}, "Technical details"), ...rows);
     const again = rowButton("recheck", "Check again", () => act(() => diagnose(endpoint, true)));
-    diagEl.replaceChildren(...kids, ...(rows.length ? [tech] : []), again);
+    const help = secure && !failed ? [] : [helpButton(doc, ctx, "connect", `connecting to ${endpoint}`)];
+    diagEl.replaceChildren(...kids, ...(rows.length ? [tech] : []), again, ...help);
     diagEl.hidden = false;
     if (diagnosis.refocus && !root.hidden && (!doc.activeElement || doc.activeElement === doc.body)) again.focus?.();
     diagnosis.refocus = false;
@@ -714,22 +754,28 @@ export function mount(root, ctx) {
     renderDiagnosis(p.steps);
   });
 
-  // ---- render dari state ----
-  // Jendela pairing komputer ini (cermin winOpen di devices.js). Kontrolnya tetap, hanya
-  // disembunyikan bergantian, supaya fokus bisa dipindahkan ke tombol penggantinya.
+  // ---- render from state ----
+  // The buttons stay mounted and only trade places, so focus can move to
+  // whichever one replaces the button that was just used.
   let openTimer = null;
+  function countdownText() {
+    const { open_until: until, attempts_left: attempts } = current.pairing;
+    const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} left`;
+    return Number.isSafeInteger(attempts) ? `${time} · ${attempts} attempt${attempts === 1 ? "" : "s"} left` : time;
+  }
   function renderMe() {
     const s = current;
-    const until = s?.pairing?.open_until;
     const { open, receiving, reviewing, canStop, canRetry, message } = pairingWindow(ctx, s?.pairing);
     retryBtn.hidden = !canRetry;
     const listening = s?.me?.listening !== false;
     const swap = doc.activeElement === (open ? allowBtn : stopBtn);
-    setText(meName, s?.me?.name);
     const ready = reviewing ? message : open
-      ? `Ready to pair. On the other computer, select Pair next to ${s?.me?.name || "this computer’s name"}.`
+      ? `Ready. The other computer sees this one as ${s?.me?.name || "an unnamed computer"}.`
       : listening ? pairingRetryHint(s?.pairing) : "";
     if (meOpen.textContent !== ready || meOpen.hidden !== !ready) setText(meOpen, ready);
+    setText(meLeft, open && !reviewing ? countdownText() : "");
+    me.setAttribute("data-open", String(open && !reviewing));
     meHint.hidden = !!ready || !listening;
     meOff.hidden = settingsBtn.hidden = reviewing || open || listening;
     allowBtn.hidden = reviewing || open;
@@ -738,19 +784,52 @@ export function mount(root, ctx) {
     if (listening) allowBtn.removeAttribute("disabled");
     else allowBtn.setAttribute("disabled", "");
     if (swap && !reviewing) (open ? stopBtn : allowBtn).focus?.();
-    // Jendela berakhir tanpa snapshot baru: render ulang saat waktunya habis.
+    // The window can end without a new snapshot. Count down locally, and
+    // change only the time so the buttons keep their focus.
     clearTimeout(openTimer);
     openTimer = null;
-    if (open) {
-      openTimer = setTimeout(() => { if (alive) renderMe(); }, Math.min(until - Date.now() + 50, 2 ** 31 - 1));
-      openTimer.unref?.();
-    }
+    if (open) tickLater();
+  }
+  function tickLater() {
+    const left = current.pairing.open_until - Date.now();
+    openTimer = setTimeout(() => {
+      if (!alive) return;
+      const view = pairingWindow(ctx, current?.pairing);
+      if (!view.open) return renderMe();
+      if (!view.reviewing) setText(meLeft, countdownText());
+      tickLater();
+    }, left > 1000 ? 1000 : left + 50);
+    openTimer.unref?.();
+  }
+  // Runs only when someone asks to connect a computer. Going back, reloading
+  // or an expired window must never make this computer accept requests again.
+  function begin() {
+    const view = pairingWindow(ctx, current?.pairing);
+    if (!alive || !current?.me || current.me.listening === false || view.open || view.reviewing || pairing.pending()) return;
+    act(() => pairing.setWindow(true));
+  }
+
+  // Say what a folded route has to offer without opening it.
+  function renderNotes() {
+    const found = (list, idle) => list ? `${list} found` : idle;
+    const count = source => (current?.candidates ?? []).filter(source).length;
+    const state = current?.me?.tailscale?.state;
+    setText(ts.note, found(count(c => c.source === "tailscale"), { running: "Running", stopped: "Stopped", absent: "Not installed" }[state]));
+    setText(ble.note, found(bleReady() ? count(bluetoothCandidate) : 0, bleActive ? "Searching…" : ""));
   }
 
   function render() {
     const s = current;
     addresses.update(s?.me);
     renderMe();
+    renderNotes();
+    const code = deviceCode(s, s?.me?.id);
+    setText(meId, s?.me?.id);
+    const summary = [code && `This computer’s ID · ${code}`, !addresses.root.hidden && "Local addresses"].filter(Boolean).join(" · ");
+    if (meSummary.textContent !== summary) meSummary.textContent = summary;
+    meDetails.hidden = !summary;
+    lanPermission.hidden = (ctx.os ?? localOs()) !== "macos" ||
+      !["denied", "not_determined"].includes(s?.os_permissions?.local_network);
     const os = matrixOs(s?.backends, ctx.os);
     firewallHelp.hidden = os !== "windows" || !s?.me?.listening;
     if (!firewallHelp.hidden) {
@@ -758,7 +837,7 @@ export function mount(root, ctx) {
       if (tip !== firewallText.textContent) firewallText.textContent = tip;
     }
     // Tanpa OS dikenal, supportFor mencocokkan semua OS; lebih aman anggap belum terverifikasi.
-    const labelFor = route => os ? supportFor(s?.support, { os, route }) : LABEL_UNVERIFIED;
+    const labelFor = route => supportNotice(s?.support, os ? supportFor(s?.support, { os, route }) : LABEL_UNVERIFIED);
     ble.s.hidden = !bleEnabled();
     enableBle.hidden = !ble.s.hidden || !s?.backends || !availableBackends(s.support, ctx.os, s.backends).ble;
     renderRadio();
@@ -816,7 +895,7 @@ export function mount(root, ctx) {
     }
     syncVisibility();
 
-    hostHint.textContent = `Shown under This computer on the other PC. Port ${s?.me?.port || DEFAULT_PORT} is used unless you add :port.`;
+    hostHint.textContent = `Find it under Local addresses on the other computer. Port ${s?.me?.port || DEFAULT_PORT} is used unless you add :port.`;
 
     renderTailscaleCheck();
     const t = s?.me?.tailscale;
@@ -833,18 +912,18 @@ export function mount(root, ctx) {
     const addrs = t?.addresses ?? [];
     const ips = addrs.filter(isIpLiteral);
     const names = addrs.filter((a) => !isIpLiteral(a));
-    setText(tsIps, ips.length ? `This device’s Tailscale IP addresses: ${ips.join(", ")}` : "");
+    setText(tsIps, ips.length ? `This computer’s Tailscale IP addresses: ${ips.join(", ")}` : "");
     setText(tsName, names.length ? `MagicDNS names: ${names.join(", ")}` : "");
   }
 
-  // Sinyal visibilitas: shell (app.js) menyembunyikan panel lewat atribut `hidden` pada root ini.
+  // The shell hides this panel with the `hidden` attribute on its root.
   let stopWatch;
   if (typeof globalThis.MutationObserver === "function") {
     const mo = new globalThis.MutationObserver(syncVisibility);
     mo.observe(root, { attributes: true, attributeFilter: ["hidden"] });
     stopWatch = () => mo.disconnect();
   } else {
-    // Tanpa MutationObserver (DOM tiruan): bungkus setAttribute/removeAttribute pada root.
+    // Without MutationObserver (the fake DOM), wrap both methods on the root.
     for (const m of ["setAttribute", "removeAttribute"]) {
       const orig = root[m];
       root[m] = function (...a) { const r = orig.apply(this, a); syncVisibility(); return r; };
@@ -857,7 +936,9 @@ export function mount(root, ctx) {
   startLan();
 
   return {
+    begin,
     showBluetooth() {
+      ble.box.setAttribute("open", "");
       return !ble.s.hidden ? bleScan : !enableBle.hidden ? enableBle : null;
     },
     showManual() {

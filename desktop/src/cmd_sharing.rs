@@ -99,7 +99,7 @@ pub fn clipboard_send(
     let peer = peer.device_id();
     let cmd = if let Some(value) = session {
         let session = crate::ipc::session_id(&value)
-            .ok_or_else(|| invalid("Choose a connected device again."))?;
+            .ok_or_else(|| invalid("Choose a connected computer again."))?;
         EngineCommand::ClipboardSendOnSession { peer, session }
     } else {
         EngineCommand::ClipboardSend { peer }

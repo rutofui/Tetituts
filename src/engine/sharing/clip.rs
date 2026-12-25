@@ -484,7 +484,7 @@ impl ClipPart {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_PERMITTED,
                 message: format!(
-                    "Clipboard {kind}: {}. Check permissions in Workspace → Devices, then copy again.",
+                    "Clipboard {kind}: {}. Check access in Workspace → Devices, then copy again.",
                     issue.reason
                 ),
             });
@@ -724,7 +724,7 @@ impl ClipPart {
         {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_AVAILABLE,
-                message: "The other device did not accept the clipboard. In Sharing, check read and write permissions on both computers. Make sure both versions of Tetituts support this transfer."
+                message: "The other computer did not accept the clipboard. In Sharing, check read and write access on both computers. Make sure both versions of Tetituts support this transfer."
                     .into(),
             });
         }
@@ -948,18 +948,18 @@ impl ClipPart {
         }
         let (mine, theirs) = cx
             .perms(key.hub)
-            .ok_or("The other device's permissions are unavailable")?;
+            .ok_or("The other computer's access is unavailable")?;
         if !mine.clip_read {
-            return Err("The source needs clipboard read permission");
+            return Err("The source needs clipboard read access");
         }
         if !mine.files_send {
-            return Err("The source needs permission to send files");
+            return Err("The source needs access to send files");
         }
         if !theirs.clip_write {
-            return Err("The controller needs clipboard write permission");
+            return Err("The controller needs clipboard write access");
         }
         if !theirs.files_receive {
-            return Err("The controller needs permission to receive files");
+            return Err("The controller needs access to receive files");
         }
         self.announced
             .get(&key.hub)
@@ -1107,12 +1107,12 @@ fn send_notice(e: SendError) -> EngineEvent {
     let (code, message) = match e {
         SendError::NotController => (
             codes::NOT_CONTROLLER,
-            "The other device cannot receive the clipboard from this computer. Update Tetituts on it.",
+            "The other computer cannot receive the clipboard from this computer. Update Tetituts on it.",
         ),
-        SendError::UnknownPeer => (codes::UNKNOWN_PEER, "The destination device is unknown."),
+        SendError::UnknownPeer => (codes::UNKNOWN_PEER, "The destination computer is unknown."),
         SendError::Permission => (
             codes::NOT_PERMITTED,
-            "Clipboard permissions do not allow sending.",
+            "Clipboard access does not allow sending.",
         ),
         SendError::NothingToSend => (
             codes::NOT_AVAILABLE,

@@ -124,7 +124,7 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
     do {
         try waitUntil { !view.isLoading && view.url != nil }
         let end = Date().addingTimeInterval(10)
-        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-local]:not([hidden])') && document.querySelector('[data-action=add-first]')?.getClientRects().length && document.querySelector('[data-panel=home] [data-action=pairing-open]')?.getClientRects().length && document.querySelector('#dev-add [data-action=pairing-open]') && !document.querySelector('#dev-add')?.hidden ? 'ready' : ''") != "ready" {
+        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-local]:not([hidden])') && document.querySelector('[data-action=add-first]')?.getClientRects().length && document.querySelector('[data-panel=devices] [data-action=add-device]') && document.querySelector('[data-panel=connect] [data-action=pairing-open]') ? 'ready' : ''") != "ready" {
             if Date() > end { throw URLError(.timedOut) }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
@@ -137,7 +137,7 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
           if (main.clientHeight < innerHeight * .5) problems.push("navigation takes over half the window");
           const buttons = [...document.querySelectorAll("[data-nav]")];
           if (buttons.length !== 4 || picker.options.length !== 4) problems.push("expected four menus");
-          const menu = { devices: "home", layout: "home", connect: "settings", onboarding: "settings" };
+          const menu = { devices: "home", layout: "home", connect: "home", onboarding: "settings" };
           for (const name of ["home", "devices", "layout", "transfer", "broadcast", "connect", "onboarding", "settings"]) {
             const parent = menu[name] || name;
             if (compact) { picker.value = parent; picker.dispatchEvent(new Event("change")); }

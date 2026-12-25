@@ -70,18 +70,18 @@ impl Engine {
         if c.source_recovering {
             Some("Local input release is still unconfirmed. Wait for capture to recover before continuing.")
         } else if !c.shared_incoming.is_empty() {
-            Some("Another device is following this pointer. Turn off “Share one pointer across devices” in Settings before continuing.")
+            Some("Another computer is following this pointer. Turn off “Shared pointer” in Settings before continuing.")
         } else if c
             .holder
             .is_some_and(|id| id != c.id && self.is_shared_peer(id))
         {
-            Some("This computer is following another device’s pointer. Turn off “Share one pointer across devices” in Settings before continuing.")
+            Some("This computer is following another computer’s pointer. Turn off “Shared pointer” in Settings before continuing.")
         } else if c.focus != FocusView::Local
             || c.incoming.is_some()
             || !c.outgoing.is_empty()
             || c.broadcast.is_some()
         {
-            Some("End the device control or broadcast session before continuing.")
+            Some("End the control or broadcast session before continuing.")
         } else if c.pairing.lifecycle_busy()
             || c.peers.values().any(|p| p.pending_deadline.is_some())
         {
@@ -141,9 +141,7 @@ impl Engine {
         } else {
             let _ = reply.send(Err(engine_err(
                 "sesi_aktif",
-                reason.unwrap_or(
-                    "Device control is busy or the engine did not confirm idle in time.",
-                ),
+                reason.unwrap_or("Control is busy or the engine did not confirm idle in time."),
             )));
         }
         // Dropping a timed-out caller must also restore admission.

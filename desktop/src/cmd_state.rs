@@ -171,7 +171,7 @@ pub fn app_relaunch<R: tauri::Runtime>(
     if !rt.has_state() {
         return Err(EngineError::new(
             "belum_tersedia",
-            "Device state is unavailable. Wait for the engine before restarting.",
+            "The current status is unavailable. Wait for the engine before restarting.",
         ));
     }
     // Leave the working session alive if its package was moved or deleted.

@@ -1,7 +1,7 @@
 // Control uses a longer lease on all Tailscale connections so a relay
 // change can be tolerated. Only the path reported for this socket can
 // distinguish a relay from a direct connection.
-function slowerPath(route) {
+export function slowerPath(route) {
   return route?.class === "slow" && (route.kind !== "tailscale" || route.direct === false);
 }
 
@@ -25,15 +25,16 @@ export function routeLabel(route) {
 export function slowRouteNotice(notify, now = Date.now) {
   let active = new Set();
   let next = 0;
-  let pending = false;
-  return peers => {
+  let pending = null; // The computer to name once no other notice is showing.
+  return (peers, nameOf) => {
     const slow = new Set((peers ?? []).filter(p => p.online && !p.pending_pair && slowerPath(p.route)).map(p => p.id));
     const at = now();
-    if (!slow.size) pending = false;
-    else if (at >= next && [...slow].some(id => !active.has(id))) pending = true;
+    if (!slow.has(pending)) pending = null;
+    if (at >= next) pending ??= [...slow].find(id => !active.has(id)) ?? null;
     active = slow;
-    if (pending && notify?.("A device is using a slower route. The pointer may lag. Connect both devices to the same local network for a direct connection.", { ifIdle: true })) {
-      pending = false;
+    if (pending && notify?.(`${nameOf(pending)} is using a slower route. The pointer may lag. Connect both computers to the same local network for a direct connection.`,
+      { ifIdle: true, panel: "devices", device: pending, connection: true, label: "Connection details" })) {
+      pending = null;
       next = at + 10 * 60 * 1000;
     }
   };

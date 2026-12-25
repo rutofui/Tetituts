@@ -77,10 +77,10 @@ test("only confirmed active Broadcast members are highlighted and Stop stays ava
     const snapshot = { ...state, peers, focus: { ...raw.focus, broadcast_mode: mode } };
     const live = sessionView(snapshot);
     assert.equal(sessionReceiverLabel(snapshot, live), label);
-    assert.equal(live.message, `Broadcasting to 2 devices · ${label}`);
+    assert.equal(live.message, `Broadcasting to 2 computers · ${label}`);
     assert.deepEqual(live.receivers, new Set([one.id, two.id]));
     const partial = sessionView({ ...snapshot, focus: { ...snapshot.focus, evicted: [two.id] } });
-    assert.equal(partial.message, `Broadcasting to 1 device · ${label}`);
+    assert.equal(partial.message, `Broadcasting to 1 computer · ${label}`);
     assert.deepEqual([...partial.receivers], [one.id]);
     assert.deepEqual(partial.command, ["broadcast_stop"]);
   }

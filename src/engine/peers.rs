@@ -24,7 +24,7 @@ impl Engine {
         self.core.trust.get(peer).ok_or_else(|| {
             engine_err(
                 api::codes::UNKNOWN_PEER,
-                "This device is unknown or has been forgotten.",
+                "That computer is unknown or has been forgotten.",
             )
         })
     }
@@ -35,7 +35,7 @@ impl Engine {
         if up {
             Ok(())
         } else {
-            Err(engine_err(err::OFFLINE, "The device is not connected."))
+            Err(engine_err(err::OFFLINE, "The computer is not connected."))
         }
     }
 
@@ -205,7 +205,7 @@ impl Engine {
             }
             _ => Err(engine_err(
                 api::codes::SETTINGS_CONFLICT,
-                "These device settings changed. Review the current values before trying again.",
+                "These settings changed. Review the current values before trying again.",
             )),
         }
     }
@@ -280,7 +280,7 @@ impl Engine {
             || (files.allow_drop && !candidate.perms.files_receive)
             || (files.accept_direct && !candidate.perms.files_receive)
         {
-            return Err(invalid("Allow the corresponding file permissions first."));
+            return Err(invalid("Allow the matching file access first."));
         }
         candidate.options.files = files;
         self.commit_peers(Some(candidate), None)

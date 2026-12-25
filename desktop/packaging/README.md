@@ -17,7 +17,7 @@ These scripts cover local development and testing. See [desktop releases and upd
 | `run-profile.sh <profile> <port> [VAR=value…]` | Launch the installed bundle through `open -n --env …` with `--profile` and `--port`. |
 | `selftest.sh [--expect-identity <name> \| --allow-adhoc] [--timeout <seconds>] <mode> [VAR=value…]` | Launch the installed bundle with `--self-test <mode> --report <file>`, verify its bundle identifier and signing identity, then read the report. The Authority and `certificate leaf = H"<SHA-1>"` must match the current identity with that exact name. Set `TETITUTS_KEYCHAIN=<path>` to search one keychain. Exit codes are 0 for pass, 1 for a failed action, 2 for a prerequisite failure, 3 for a missing or invalid report or timeout, and 4 for an inconclusive result with skipped actions. |
 
-The desktop uses `--port` when initializing a profile without saved settings. An existing profile keeps its saved port on relaunch and upgrade. Use **Settings → General → This computer → Change connection port** to update it.
+The desktop uses `--port` when initializing a profile without saved settings. An existing profile keeps its saved port on relaunch and upgrade. Use **Settings → Network → Connection port** to update it.
 
 The bundle executable is always `Contents/MacOS/tetituts-desktop`, regardless of the source filename. `Info.plist` includes `NSLocalNetworkUsageDescription`, `NSBonjourServices` (`_tetituts._tcp`), `NSBluetoothAlwaysUsageDescription`, `LSMinimumSystemVersion` 11.0, and `NSHighResolutionCapable`. Development bundles omit entitlements and hardened runtime.
 

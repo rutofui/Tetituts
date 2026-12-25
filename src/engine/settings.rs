@@ -84,15 +84,15 @@ pub(super) fn invalid_device_name_char(c: char) -> bool {
 /// Validasi `Settings` dari UI sebelum dipakai.
 pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
     if s.name.trim().is_empty() {
-        return Err(invalid("The device name cannot be empty."));
+        return Err(invalid("The computer name cannot be empty."));
     }
     if s.name.chars().any(invalid_device_name_char) {
         return Err(invalid(
-            "Remove control or directional characters from the device name.",
+            "Remove control or directional characters from the computer name.",
         ));
     }
     if s.name.len() > MAX_NAME_BYTES {
-        return Err(invalid("The device name is too long."));
+        return Err(invalid("The computer name is too long."));
     }
     if !s.chord.is_valid() {
         return Err(invalid(

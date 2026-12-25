@@ -10,6 +10,7 @@ use tauri::{generate_handler, Manager};
 mod app_rt;
 mod cmd_control;
 mod cmd_drag;
+mod cmd_help;
 mod cmd_layout;
 mod cmd_net;
 mod cmd_pairing;
@@ -55,6 +56,7 @@ macro_rules! app_handler {
             cmd_state::app_state,
             cmd_diagnostics::copy_diagnostics,
             cmd_diagnostics::open_log_folder,
+            cmd_help::help_text,
             cmd_state::set_listening,
             cmd_state::retry_listening,
             cmd_state::set_controller,

@@ -31,23 +31,24 @@
 
 Install the same version on both computers and connect them to the same local network. Use **A** for the computer with your keyboard and **B** for the one you want to control. On a Mac, allow Local Network access and check **Settings → System permissions** for input control.
 
-1. On B, choose **Allow pairing for 60 seconds** in **Home**. On A, choose **Find nearby computers**, then **Pair** beside B.
-2. Compare the six digits on both screens. Decline unexpected requests or mismatched codes. On A, select **Mouse & keyboard**, then **Codes match · Pair**. On B, review the request and choose **Codes match · Allow and pair**.
-3. Follow the highlighted edge and cross back. To move B to a different side, choose **Change position** and **Apply**.
+1. Select **Connect a computer** on both. On A, select **Connect** next to B’s name.
+2. Compare the six digits. If both screens show the same code, select **Codes match** on both. Otherwise select **Codes don’t match**.
+3. On A, choose **Mouse & keyboard**, then **Allow and pair**. On B, review the request and select **Allow and pair**.
+4. Tell A which side B is on, then follow the highlighted edge across and back.
 
-If your build shows pairing in **Devices**, follow the [earlier pairing steps](docs/getting-started.md#v0133-alpha-and-pairing-in-devices).
+If your build shows **Add device** in **Devices**, follow the [earlier pairing steps](docs/getting-started.md#v0133-alpha-and-pairing-in-devices).
 
-The outlined computer receives your input. Choose **Return to this computer** on A or **Take back control** on B. [More pairing options](docs/getting-started.md#pair-computers) · [Trouble connecting?](docs/troubleshooting.md#connect-two-computers)
+The outlined computer receives your input. Select **Return to this computer** on A or **Take back control** on B. [More pairing options](docs/getting-started.md#pair-computers) · [Trouble connecting?](docs/troubleshooting.md#connect-two-computers)
 
 ## Features
 
 - **Mouse and keyboard.** Find nearby computers or connect by address. Cross a screen edge or choose a computer on Home. [Control and recovery](docs/getting-started.md#mouse-and-keyboard)
 - **Display layouts.** Arrange screens, undo or redo a move, and apply the layout. Reconnect a monitor to recall the arrangement for that setup. [How layouts work](docs/troubleshooting.md#switch-between-display-arrangements)
-- **Clipboard.** Choose which devices can send or receive text. Pause sharing when you need to keep copies local. [Clipboard permissions](docs/troubleshooting.md#clipboard-sharing)
+- **Clipboard.** Choose which computers can send or receive text. Pause sharing when you need to keep copies local. [Clipboard permissions](docs/troubleshooting.md#clipboard-sharing)
 - **Files and folders.** Review the recipient and selection, track preparation and delivery, and resolve name conflicts in Sharing. [Send files](docs/getting-started.md#clipboard-and-files)
 - **Shared pointer.** Use the keyboards and mice of paired Macs and Windows PCs with one visible pointer. [Set up Shared pointer](docs/getting-started.md#shared-pointer)
 - **Broadcast.** Review which computers and displays will receive the same input before you start. [Broadcast controls](docs/getting-started.md#broadcast)
-- **Connections and desktop integration.** Use LAN or an existing [Tailscale network](desktop/TAILSCALE.md). Enable Bluetooth LE, Wayland or drag and drop where available. [Device integrations](docs/getting-started.md#device-integrations)
+- **Connections and desktop integration.** Use LAN or an existing [Tailscale network](desktop/TAILSCALE.md). Turn on Bluetooth LE, Wayland or drag and drop where available. [Experimental features](docs/getting-started.md#experimental-features)
 
 Availability depends on each computer, desktop session, route and permissions. Before relying on a setup, check the [physical validation records](docs/matriks-kemampuan.md). A working build alone cannot establish how real hardware behaves.
 
@@ -57,14 +58,14 @@ Availability depends on each computer, desktop session, route and permissions. B
 | --- | --- | --- |
 | macOS | Universal DMG | Supports Apple silicon and Intel. Check input permissions on each Mac. |
 | Windows x64 | Setup EXE | Requires WebView2. Windows may show an unknown publisher. |
-| Linux x64 | AppImage or .deb | X11 is the default. Enable Wayland in Settings → General → Device integrations. |
+| Linux x64 | AppImage or .deb | X11 is the default. Turn on Wayland in Settings → Advanced. |
 
 [Get the installers](https://github.com/rutofui/Tetituts/releases) · [Platform limits and testing status](docs/matriks-kemampuan.md)
 
 ## Documentation and support
 
 - [Installation, pairing and updates](docs/getting-started.md)
-- [Device integrations](docs/getting-started.md#device-integrations) and [test builds](docs/getting-started.md#getting-a-test-build)
+- [Experimental features](docs/getting-started.md#experimental-features) and [test builds](docs/getting-started.md#getting-a-test-build)
 - [Troubleshooting](docs/troubleshooting.md) · [Discussions](https://github.com/rutofui/Tetituts/discussions) · [Report an issue](https://github.com/rutofui/Tetituts/issues/new/choose)
 
 ## Build from source

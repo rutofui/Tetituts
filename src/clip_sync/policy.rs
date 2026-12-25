@@ -8,13 +8,13 @@ pub(super) fn missing_permission(
     files: bool,
 ) -> Option<&'static str> {
     if !sender.clip_read {
-        Some("The sending device needs clipboard read permission")
+        Some("The sending computer needs clipboard read access")
     } else if !receiver.clip_write {
-        Some("The receiving device needs clipboard write permission")
+        Some("The receiving computer needs clipboard write access")
     } else if files && !sender.files_send {
-        Some("The sending device needs permission to send files")
+        Some("The sending computer needs access to send files")
     } else if files && !receiver.files_receive {
-        Some("The receiving device needs permission to receive files")
+        Some("The receiving computer needs access to receive files")
     } else {
         None
     }

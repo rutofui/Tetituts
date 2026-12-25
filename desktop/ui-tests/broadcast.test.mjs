@@ -55,7 +55,7 @@ test("Wayland needs capture before starting Broadcast and retains the selected r
   assert.equal(calls(m, "broadcast_start").length, 0);
   m.panel.update({ ...state, focus:{mode:"remote", peer:A} });
   assert.ok(!isOff(start()));
-  assert.match(start().textContent, /1 device/);
+  assert.match(start().textContent, /1 computer/);
   m.panel.update(state);
   assert.ok(isOff(start()));
   m.panel.update({ ...state, backends:{session:"x11", caps:["control_source"]} });
@@ -66,13 +66,16 @@ test("Wayland needs capture before starting Broadcast and retains the selected r
 test("Broadcast reports physical verification separately from input capture", async () => {
   const { m, raw } = await idle();
   const badge = m.root.querySelector('[data-support="broadcast"]');
-  assert.equal(badge.textContent, "Hardware checks pending");
-  assert.match(badge.getAttribute("aria-label"), /Unverified on physical devices/);
-  assert.equal(badge.getAttribute("tabindex"), "0");
+  // Nothing has passed yet, so a badge here would not single out Broadcast.
+  assert.equal(badge.hidden, true);
+  assert.equal(badge.getAttribute("tabindex"), null);
   const cell = { os: "windows", role: "controller", route: "lan", status: "passed" };
   const state = { ...raw.state, backends: { session: "windows" } };
   m.panel.update({ ...state, support: [{ ...cell, feature: "capture" }] });
-  assert.equal(badge.textContent, "Hardware checks pending");
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "Not tested on this system yet");
+  assert.match(badge.getAttribute("aria-label"), /Not yet verified on real computers/);
+  assert.equal(badge.getAttribute("tabindex"), "0");
   m.panel.update({ ...state, support: [{ ...cell, feature: "broadcast" }] });
   assert.equal(badge.hidden, true);
   assert.equal(badge.getAttribute("tabindex"), null);
@@ -190,11 +193,11 @@ test("perangkat offline/tanpa izin tidak dikirim; status tidak tersedia", async 
   peer.their_perms.broadcast = false;
   m.panel.update(raw.state);
   assert.equal(row(m.root, A).getAttribute("data-status"), "unavailable");
-  assert.ok(text(row(m.root, A)).includes("Allow broadcasting for this computer on Office PC"));
+  assert.ok(text(row(m.root, A)).includes("On Office PC, open Devices and allow broadcasting for this computer"));
   peer.their_perms.broadcast = true;
   peer.their_perms.control = false;
   m.panel.update(raw.state);
-  assert.ok(text(row(m.root, A)).includes("Allow control for this computer on Office PC"));
+  assert.ok(text(row(m.root, A)).includes("On Office PC, open Devices and allow control for this computer"));
 });
 
 test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari focus.members", async () => {
@@ -205,7 +208,7 @@ test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari fo
   // engine menerbitkan Broadcast dengan kedua anggota
   m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
   assert.equal(row(m.root, A).getAttribute("data-status"), "ready");
-  assert.ok(text(m.root).includes("Broadcasting to 2 devices"));
+  assert.ok(text(m.root).includes("Broadcasting to 2 computers"));
   assert.ok(isOff(btn(m.root, "start")));
   assert.ok(!isOff(btn(m.root, "stop")));
   // C gagal: dikeluarkan, A lanjut
@@ -227,7 +230,7 @@ test("fixture asli (focus broadcast): anggota terdaftar tampil aktif", async () 
   const m = await mountPanel("broadcast");
   const state = structuredClone(m.raw.state);
   m.panel.update(state);
-  assert.ok(text(m.root).includes("Broadcasting to 1 device")); // fixture masih memuat B yang sudah luring
+  assert.ok(text(m.root).includes("Broadcasting to 1 computer")); // fixture masih memuat B yang sudah luring
   assert.equal(row(m.root, B).querySelector("input").checked, false);
   assert.equal(row(m.root, A).getAttribute("data-status"), "unavailable"); // fixture asli: izin tujuan tidak diberikan
   assert.equal(row(m.root, B).getAttribute("data-status"), "unavailable"); // offline
@@ -526,7 +529,7 @@ test("Mulai siaran nonaktif menyebut apa yang kurang", async () => {
   const { m, raw } = await idle();
   const why = () => byAttr(m.root, "data-role", "start-why")[0];
   assert.ok(!why().hidden);
-  assert.match(why().textContent, /Select at least one available target device/);
+  assert.match(why().textContent, /Select at least one available target computer/);
   assert.equal(btn(m.root, "start").getAttribute("aria-describedby"), "bc-start-why");
   pick(m, A);
   assert.ok(why().hidden);
@@ -545,7 +548,7 @@ test("monitor terakhir perangkat terpilih hilang: petunjuk tidak menyuruh memili
   st.peers[0].monitors = [];
   m.panel.update(st);
   const why = byAttr(m.root, "data-role", "start-why")[0];
-  assert.match(why.textContent, /No monitors are detected on Office PC\. Deselect the device or reconnect its monitor/);
+  assert.match(why.textContent, /No monitors are detected on Office PC\. Deselect the computer or reconnect its monitor/);
   assert.doesNotMatch(why.textContent, /Choose another monitor/);
   assert.ok(isOff(btn(m.root, "start")));
 });
@@ -627,20 +630,21 @@ test("review names each monitor and input, and only confirmed receivers count af
   monitor.dispatch("change");
   const review = () => text(m.root.querySelector("[data-broadcast-review]"));
   assert.match(review(), /Office PC · Monitor 3.*Laptop Tamu · Monitor 5/);
-  assert.equal(btn(m.root, "start").textContent, "Start keyboard broadcast to 2 devices");
+  assert.equal(btn(m.root, "start").textContent, "Start keyboard broadcast to 2 computers");
   btn(m.root, "start").click();
   await tick();
   btn(m.root, "start").click();
   assert.equal(calls(m, "broadcast_start").length, 1);
-  assert.match(text(m.root), /Waiting for the devices/);
+  assert.match(text(m.root), /Waiting for the computers/);
   assert.doesNotMatch(text(m.root), /Broadcasting to/);
   const next = setActive(structuredClone(raw.state), [{ peer: A, monitor: 1 }, { peer: C, monitor: 0 }]);
   next.focus.evicted = [C];
   next.focus.broadcast_mode = "keyboard";
   m.panel.update(next);
-  assert.match(text(m.root), /Broadcasting to 1 device · Keyboard · 2 requested/);
+  assert.match(text(m.root), /Broadcasting to 1 computer · Keyboard · 2 requested/);
   assert.match(review(), /Office PC · Monitor 3/);
   assert.ok(m.root.querySelector("[data-broadcast-live]"));
+  assert.equal(m.root.querySelector("[data-broadcast-live]").getAttribute("tabindex"), "0", "the live list can be scrolled from the keyboard");
   assert.ok(m.root.querySelector('[data-number="3"]'));
   assert.doesNotMatch(review(), /Laptop Tamu/);
   assert.equal(row(m.root, C).getAttribute("data-status"), "removed");
@@ -672,7 +676,7 @@ test("a local snapshot before the first grant keeps Broadcast cancellable", asyn
     cancel.click();
     await tick();
     assert.equal(calls(m, "broadcast_stop").length, 1);
-    assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+    assert.doesNotMatch(text(m.root), /Waiting for the computers/);
     assert.equal(btn(m.root, "start").hidden, false);
     assert.equal(m.doc.activeElement, btn(m.root, "start"));
     m.panel.update({ ...raw.state, broadcast_finished: 1 });
@@ -694,7 +698,7 @@ test("a Broadcast rejection ends the wait even when the first snapshot arrives b
     await tick();
     assert.equal(isOff(btn(m.root, "start")), false);
     assert.equal(btn(m.root, "stop").hidden, true);
-    assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+    assert.doesNotMatch(text(m.root), /Waiting for the computers/);
     assert.equal(calls(m, "broadcast_stop").length, 0);
     m.panel.unmount();
   }
@@ -1015,7 +1019,7 @@ test("Stop stays available when active input arrives before the start reply", as
   confirm();
   await tick();
   assert.equal(btn(m.root, "stop").hidden, true);
-  assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+  assert.doesNotMatch(text(m.root), /Waiting for the computers/);
 });
 
 for (const reply of ["resolve", "reject", "lost"]) {
@@ -1040,7 +1044,7 @@ for (const reply of ["resolve", "reject", "lost"]) {
       assert.ok(!isOff(cancel));
       assert.equal(m.doc.activeElement, cancel);
       assert.match(text(m.root), /Still waiting for confirmation/);
-      assert.doesNotMatch(text(m.root), /Broadcasting to 1 device/);
+      assert.doesNotMatch(text(m.root), /Broadcasting to 1 computer/);
       start.click();
       btn(m.root, "start").click();
       assert.equal(calls(m, "broadcast_start").length, 1);
@@ -1360,7 +1364,7 @@ test("Broadcast keeps the active stop and ignores a rejected start after confirm
   refuse({ message: "Outdated rejection" });
   await new Promise(setImmediate);
   t.mock.timers.tick(6000);
-  assert.match(text(m.root), /Broadcasting to 1 device/);
+  assert.match(text(m.root), /Broadcasting to 1 computer/);
   assert.doesNotMatch(text(m.root), /Outdated rejection|Still waiting/);
   assert.equal(btn(m.root, "stop").textContent, "Stop Broadcast");
   assert.ok(!isOff(btn(m.root, "stop")));

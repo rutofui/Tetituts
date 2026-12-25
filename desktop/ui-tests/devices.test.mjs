@@ -42,7 +42,23 @@ async function open(state = base(), ctx) {
   await remount(m, state, NOOPS);
   return m;
 }
+// Requests start in Connect a computer. Devices shows the code and the outcome.
+async function withConnect(m, state = base()) {
+  const root = m.doc.createElement("section");
+  const panel = (await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href)).mount(root, m.ctx);
+  panel.update(structuredClone(state));
+  const pair = name => root.querySelector(`[data-candidate="${name}"]`).querySelector('[data-action="pair"]');
+  return { root, panel, pair, text: role => root.querySelector(`[data-role="${role}"]`).textContent };
+}
 const prompt = (o = {}) => ({ type: "pairing_prompt", attempt: 3, name: "Office PC", code: "482913", fingerprint: "ab12cd34ef567890".repeat(4), initiator: false, ...o });
+// Step 1 compares the code. The access choices follow once it matches.
+const matched = m => q(m, '[data-action="pair-match"]')?.click();
+const asked = (m, ev) => { m.ipc["emit"](PAIRING, ev); matched(m); };
+// Approve what is selected, or pair without access when nothing is.
+const approve = m => {
+  const accept = q(m, '[data-action="pair-accept"]');
+  (accept.getAttribute("aria-disabled") === "true" ? q(m, '[data-action="pair-none"]') : accept).click();
+};
 const flags = (m, attr) => Object.fromEntries(qa(m, `[${attr}]`).map((e) => [e.getAttribute(attr), e.checked]));
 
 test("Devices distinguishes direct, relayed, unknown and offline routes and updates latency", async () => {
@@ -91,24 +107,30 @@ test("Tailscale lease timing alone cannot trigger a lag warning", async () => {
   const messages = [];
   const check = slowRouteNotice(message => messages.push(message));
   const peer = direct => ({ online: true, id: P3, route: { kind: "tailscale", direct, class: "slow" } });
-  for (const direct of [undefined, true, undefined]) check([peer(direct)]);
+  const see = direct => check([peer(direct)], () => "Office PC");
+  for (const direct of [undefined, true, undefined]) see(direct);
   assert.equal(messages.length, 0);
-  check([peer(false)]);
+  see(false);
   assert.equal(messages.length, 1);
-  check([peer(true)]);
-  check([peer(false)]);
+  see(true);
+  see(false);
   assert.equal(messages.length, 1);
 });
 
 test("slow route notice waits for idle, survives snapshots and cools down across reconnects", async () => {
   const { slowRouteNotice } = await import(pathToFileURL(path.join(UI_DIR, "panels/devices/route.js")).href);
-  const messages = [];
+  const messages = [], targets = [];
   let now = 0, busy = true;
-  const check = slowRouteNotice((message, opts) => {
+  const notice = slowRouteNotice((message, opts) => {
     assert.equal(opts.ifIdle, true);
-    return busy ? 0 : messages.push(message);
+    assert.equal(opts.panel, "devices");
+    assert.ok(opts.connection);
+    if (busy) return 0;
+    targets.push(opts.device);
+    return messages.push(message);
   }, () => now);
-  const peer = { online: true, id: P3, name: "private", addresses: ["private"], route: {class: "slow"} };
+  const check = peers => notice(peers, id => `Desk · ID ${id.slice(0, 8)}`);
+  const peer = { online: true, id: P3, name: "Desk", addresses: ["private"], route: {class: "slow"} };
   check([peer]);
   assert.equal(messages.length, 0);
   busy = false;
@@ -120,13 +142,18 @@ test("slow route notice waits for idle, survives snapshots and cools down across
   check([peer]);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /pointer may lag.*same local network.*direct/);
+  assert.ok(messages[0].startsWith(`Desk · ID ${P3.slice(0, 8)} `), "Duplicate names keep their ID");
   assert.doesNotMatch(messages[0], /private/);
   check([]);
   check([peer]);
   assert.equal(messages.length, 2);
+  // The computer that became slow is named, not one that already was.
+  now += 600001;
+  check([peer, { ...peer, id: P2 }]);
+  assert.deepEqual(targets, [P3, P3, P2]);
 });
 
-test("peer dan kandidat fixture dirender", async () => {
+test("peer fixture dirender", async () => {
   const m = await open();
   const p3 = q(m, `[data-peer="${P3}"]`), p2 = q(m, `[data-peer="${P2}"]`);
   assert.equal(p3.querySelector('[data-field="name"]').textContent, "Office PC");
@@ -146,10 +173,6 @@ test("peer dan kandidat fixture dirender", async () => {
   active.peers[1].online = true;
   m.panel.update(active);
   assert.match(q(m, `[data-peer="${P2}"] [data-field="controlling"]`).textContent, /Controlling this computer/);
-  assert.equal(qa(m, "[data-candidate]").length, 2);
-  assert.equal(q(m, '[data-candidate="0"] [data-field="name"]').textContent, "Linux Laptop");
-  assert.ok(q(m, '[data-candidate="0"] [data-field="paired"]') === null, "kandidat 0 tanpa lencana");
-  assert.equal(q(m, '[data-candidate="1"] [data-field="paired"]').textContent, "Already paired");
 });
 
 test("pending_pair tampil", async () => {
@@ -184,23 +207,29 @@ test("state null/kosong aman dan update berulang tidak menggandakan", async () =
   const m = await open();
   m.panel.update(null);
   assert.equal(qa(m, "[data-peer]").length, 0);
-  const s = base(); s.peers = []; s.candidates = [];
+  const s = base(); s.peers = [];
   m.panel.update(s);
-  assert.equal(qa(m, "[data-candidate]").length, 0);
+  assert.match(q(m, '[class="ui-empty"]').textContent, /No computers yet/);
   for (let i = 0; i < 3; i++) m.panel.update(base());
   assert.equal(qa(m, "[data-peer]").length, 2);
-  assert.equal(qa(m, "[data-candidate]").length, 2);
-  assert.equal(qa(m, '[data-action="pairing-open"]').length, 1);
+  assert.equal(qa(m, '[data-action="add-device"]').length, 1);
   m.panel.unmount();
 });
 
-test("first discovery offers a manual address without requiring a trip to Settings", async () => {
-  const targets = [];
-  const s = base(); s.peers = []; s.candidates = []; s.me.controller = false;
-  const m = await open(s, { show: (name) => targets.push(name) });
-  q(m, '[data-action="connect-address"]').click();
+test("without a saved computer, Devices leads to the one place that connects computers", async () => {
+  const shown = [];
+  const s = base(); s.peers = []; s.pairing = {}; s.me.controller = false;
+  const m = await open(s, { show: (...args) => shown.push(args) });
   assert.ok(q(m, '[data-hint="controller"]').closest("[hidden]"));
-  assert.deepEqual(targets, ["connect"]);
+  const add = q(m, '[data-action="add-device"]');
+  add.click();
+  s.pairing = { open_until: Date.now() + 60000 };
+  m.panel.update(structuredClone(s));
+  add.click();
+  assert.deepEqual(shown, [["connect", { start: true }], ["connect", {}]]);
+  m.panel.update(null);
+  assert.ok(add.hidden);
+  m.panel.unmount();
 });
 
 test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", async () => {
@@ -214,8 +243,12 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
   assert.match(q(m, '[data-field="name_note"]').textContent, /unverified/);
   assert.equal(q(m, '[data-field="fingerprint"]').textContent, prompt().fingerprint);
   assert.ok(q(m, "summary"));
+  assert.ok(!q(m, '[data-action="pair-accept"]'), "the code step offers no access");
+  matched(m);
+  assert.equal(cmds(m, "pairing_confirm").length, 0, "a matching code decides nothing on its own");
+  assert.equal(q(m, '[data-field="code"]').textContent, "482913");
   q(m, '[data-preset="control"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   await tick();
   assert.deepEqual(cmds(m, "pairing_confirm")[0].args, {
     attempt: 3, accept: true, make_controller: false,
@@ -228,6 +261,36 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
   assert.equal(qa(m, '[class="dev-backdrop"]').length, 0);
   assert.equal(q(m, '[data-device-status]').textContent, "Pairing succeeded");
 });
+
+test("one held key or double-click never runs through both pairing steps", () => withDom(async focused => {
+  const m = await open(localState());
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  assert.ok(focused.at(-1) === q(m, '[data-step="code"]'));
+  matched(m);
+  assert.ok(focused.at(-1) === q(m, '[data-step="access"]'), "a repeated Enter must land on the dialog, not on a button");
+  assert.equal(q(m, '[data-field="step"]').textContent, "Step 2 of 2");
+  // The second click of a double-click carries its click count.
+  for (const action of ["pair-none", "pair-reject"]) q(m, `[data-action="${action}"]`).dispatch("click", { detail: 2 });
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+  q(m, '[data-action="pair-none"]').click();
+  const { accept, perms, request } = cmds(m, "pairing_confirm")[0].args;
+  assert.ok(accept && ![...Object.values(perms), ...Object.values(request)].some(Boolean));
+  m.panel.unmount();
+}));
+
+test("a request that arrives while the code is compared waits for the second step", () => withDom(async focused => {
+  const m = await open({ ...localState(), peers: [] });
+  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  const match = q(m, '[data-action="pair-match"]');
+  m.doc.activeElement = match;
+  const before = focused.length;
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
+  assert.ok(q(m, '[data-action="pair-match"]') === match && focused.length === before, "the review moved the focus");
+  match.click();
+  assert.equal(q(m, '[id="dev-dlg-title"]').textContent, "Review access for Office PC");
+  assert.ok(q(m, '[data-preset="control"]') && !q(m, '[data-preset="files"]'));
+  m.panel.unmount();
+}));
 
 test("a finished request cannot reopen a prompt or overwrite a later decision", async t => {
   const m = await open();
@@ -280,25 +343,32 @@ test("device status cannot be overwritten by malformed results or retired attemp
   assert.ok(q(m, '[role="dialog"]'));
 });
 
-test("Devices replaces the previous timeout immediately and waits for its own command ID", async t => {
+test("a new request replaces the previous timeout immediately and waits for its own command ID", async t => {
   const m = await open();
   t.after(() => m.panel.unmount());
   let reply;
   await remount(m, base(), { pair_with: () => new Promise(resolve => { reply = resolve; }) });
+  const c = await withConnect(m);
   const status = () => q(m, "[data-device-status]").textContent;
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 1, ok: false, why: "connection_timeout" });
-  assert.match(status(), /timed out/);
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
+  const emit = event => m.ipc.emit(PAIRING, { type: "pairing_result", ...event });
+  c.pair("Linux Laptop").click();
   await tick();
-  assert.match(status(), /Sending pairing request/);
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 5, ok: true });
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: false, why: "rejected" });
-  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 2, ok: true });
-  assert.match(status(), /Sending pairing request/);
+  reply({ attempt: 1 });
+  await tick();
+  emit({ attempt: 1, ok: false, why: "connection_timeout" });
+  assert.match(status(), /timed out/);
+  c.pair("Linux Laptop").click();
+  await tick();
+  assert.equal(status(), "", "the old outcome does not stay beside the new request");
+  assert.match(c.text("status"), /Sending pairing request/);
+  emit({ attempt: 5, ok: true });
+  emit({ attempt: 2, ok: false, why: "rejected" });
+  emit({ attempt: 2, ok: true });
+  assert.match(c.text("status"), /Sending pairing request/);
   reply({ attempt: 2 });
   await tick();
-  assert.equal(status(), "Pairing was declined.");
-  assert.ok(!q(m, '[data-candidate="0"] [data-action="pair"]').hasAttribute("aria-disabled"));
+  assert.equal(c.text("error"), "Pairing was declined.");
+  assert.ok(!c.pair("Linux Laptop").hasAttribute("aria-disabled"));
 });
 
 for (const accepted of [true, false]) {
@@ -310,20 +380,22 @@ for (const accepted of [true, false]) {
       ...NOOPS,
       pair_with: () => new Promise(resolve => { ack = resolve; }),
     });
-    q(m, '[data-candidate="0"] [data-action="pair"]').click();
+    const c = await withConnect(m);
+    c.pair("Linux Laptop").click();
     await tick();
-    m.ipc.emit(PAIRING, prompt({ attempt: 45, initiator: true }));
-    q(m, accepted ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+    asked(m, prompt({ attempt: 45, initiator: true }));
+    if (accepted) approve(m);
+    else q(m, '[data-action="pair-reject"]').click();
     await tick();
     const status = () => q(m, "[data-device-status]").textContent;
     const decision = status();
-    assert.match(decision, accepted ? /Waiting for the other device/ : /declined/);
+    assert.match(decision, accepted ? /Waiting for the other computer/ : /declined/);
     ack({ attempt: 45 });
     await tick();
     assert.equal(status(), decision);
     assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args.accept), [accepted]);
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 45, ok: accepted, why: accepted ? null : "rejected" });
-    assert.ok(!q(m, '[data-candidate="0"] [data-action="pair"]').hasAttribute("aria-disabled"));
+    assert.ok(!c.pair("Linux Laptop").hasAttribute("aria-disabled"));
     assert.match(status(), accepted ? /succeeded/ : /declined/);
   });
 }
@@ -341,11 +413,12 @@ for (const [accept, why] of [[true, null], [true, "rejected"], [true, "gagal_sim
             : resolve(reply === "invalid" ? { attempt: -1 } : {});
         }),
       });
-      const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+      const button = (await withConnect(m)).pair("Linux Laptop");
       button.click();
       await tick();
-      m.ipc.emit(PAIRING, prompt({ attempt: 48, initiator: true }));
-      q(m, accept ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+      asked(m, prompt({ attempt: 48, initiator: true }));
+      if (accept) approve(m);
+      else q(m, '[data-action="pair-reject"]').click();
       await tick();
       m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 48, ok: !why, why });
       const status = () => q(m, "[data-device-status]").textContent;
@@ -369,7 +442,8 @@ test("a prompt result releases its start request while the original reply is sti
     ...NOOPS,
     pair_with: () => id === 61 ? new Promise((_, reject) => { release = reject; }) : { attempt: id },
   });
-  const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+  const c = await withConnect(m);
+  const button = c.pair("Linux Laptop");
   button.click();
   await tick();
   m.ipc.emit(PAIRING, prompt({ attempt: id, initiator: true }));
@@ -381,7 +455,7 @@ test("a prompt result releases its start request while the original reply is sti
   release(new Error("late start"));
   await tick();
   assert.ok(button.hasAttribute("aria-disabled"));
-  assert.match(q(m, "[data-device-status]").textContent, /Pairing with/);
+  assert.match(c.text("status"), /Pairing request sent/);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: id, ok: true });
   assert.equal(q(m, "[data-device-status]").textContent, "Pairing succeeded");
   assert.ok(!button.hasAttribute("aria-disabled"));
@@ -392,12 +466,13 @@ test("malformed pairing command IDs never block the next explicit retry", async 
   t.after(() => m.panel.unmount());
   let id;
   await remount(m, base(), { pair_with: () => ({ attempt: id }) });
-  const button = q(m, '[data-candidate="0"] [data-action="pair"]');
+  const c = await withConnect(m);
+  const button = c.pair("Linux Laptop");
   for (id of [0, -1, 0.5, "3", 2 ** 53, null]) {
     button.click();
     await tick();
     assert.ok(!button.hasAttribute("aria-disabled"));
-    assert.match(q(m, "[data-device-status]").textContent, /try again/i);
+    assert.match(c.text("error"), /try again/i);
   }
   id = 46;
   button.click();
@@ -425,8 +500,8 @@ test("pairing outcomes give a next step without exposing internal errors", async
   t.after(() => m.panel.unmount());
   let attempt = 3;
   for (const [why, txt] of [["rejected", /^Pairing was declined\.$/], ["failed", /Pairing did not finish.*Check.*connection/],
-    ["connection_timeout", /timed out before a code appeared.*Allow pairing/],
-    ["target_window_closed", /Select Allow pairing.*select Pair again/]]) {
+    ["connection_timeout", /timed out before a code appeared.*Connect a computer/],
+    ["target_window_closed", /isn’t accepting requests.*Connect a computer/]]) {
     m.ipc.emit(PAIRING, prompt({ attempt }));
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt, ok: false, peer: null, why });
     assert.match(q(m, '[data-device-status]').textContent, txt);
@@ -434,7 +509,7 @@ test("pairing outcomes give a next step without exposing internal errors", async
   }
   m.ipc.emit(PAIRING, prompt({ attempt }));
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt, ok: false, peer: null, why: "expired" });
-  assert.match(q(m, '[data-device-status]').textContent, /pairing code expired.*Allow pairing.*new code/);
+  assert.match(q(m, '[data-device-status]').textContent, /pairing code expired.*Connect a computer.*new code/);
 });
 
 test("unknown pairing results use a safe message in the panel and the notification", async t => {
@@ -455,12 +530,11 @@ test("unknown pairing results use a safe message in the panel and the notificati
 test("Tidak cocok: accept false, semua false; prompt baru menggantikan dan menolak attempt lama (n-N5)", async () => {
   const m = await open();
   const none = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false };
-  m.ipc.emit(PAIRING, prompt({ attempt: 1, code: "111111" }));
-  m.ipc.emit(PAIRING, prompt({ attempt: 2, code: "222222", initiator: true }));
+  asked(m, prompt({ attempt: 1, code: "111111" }));
+  asked(m, prompt({ attempt: 2, code: "222222", initiator: true }));
   assert.equal(qa(m, '[role="dialog"]').length, 1);
   assert.equal(q(m, '[data-field="code"]').textContent, "222222");
-  q(m, '[data-dperm="control"]').checked = true;
-  q(m, '[data-dperm="control"]').dispatch("change");
+  assert.ok(!q(m, "[data-dperm]"), "a new code starts again at the comparison");
   q(m, '[data-action="pair-reject"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pairing_confirm").map((c) => c.args), [
@@ -472,33 +546,33 @@ test("Tidak cocok: accept false, semua false; prompt baru menggantikan dan menol
 test("n-N5: prompt ulang attempt sama atau setelah Cocok tidak mengirim penolakan", async () => {
   const m = await open();
   await remount(m, base(), { pairing_confirm: () => new Promise(() => {}) });
-  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
-  m.ipc.emit(PAIRING, prompt({ attempt: 1 }));
+  asked(m, prompt({ attempt: 1 }));
+  asked(m, prompt({ attempt: 1 }));
   await tick();
   assert.equal(cmds(m, "pairing_confirm").length, 0);
-  q(m, '[data-action="pair-accept"]').click();
-  m.ipc.emit(PAIRING, prompt({ attempt: 2 }));
+  approve(m);
+  asked(m, prompt({ attempt: 2 }));
   await tick();
   assert.deepEqual(cmds(m, "pairing_confirm").map((c) => [c.args.attempt, c.args.accept]), [[1, true]]);
 });
 
 test("bawaan sakelar penjawab dan pemrakarsa; perubahan ikut terkirim", async () => {
   const m = await open();
-  m.ipc.emit(PAIRING, prompt());
+  asked(m, prompt());
   assert.deepEqual(flags(m, "data-dperm"), { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false });
   assert.ok(q(m, '[data-dperm="make_controller"]') === null, "penjawab tanpa make_controller");
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "rejected" });
-  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
+  asked(m, prompt({ attempt: 4, initiator: true }));
   assert.deepEqual(flags(m, "data-dperm"), { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false, make_controller: false });
   const s = base(); s.me.controller = false;
   m.panel.update(s);
-  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
+  asked(m, prompt({ attempt: 4, initiator: true }));
   assert.equal(flags(m, "data-dperm").make_controller, false);
   q(m, '[data-preset="control"]').click();
   assert.equal(flags(m, "data-dperm").make_controller, true);
   const f = q(m, '[data-dperm="clip_read"]'); f.checked = true; f.dispatch("change");
   m.panel.update(s); // update tidak mengubah dialog
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   await tick();
   const a = cmds(m, "pairing_confirm")[0].args;
   assert.equal(a.make_controller, true);
@@ -508,60 +582,27 @@ test("bawaan sakelar penjawab dan pemrakarsa; perubahan ikut terkirim", async ()
 
 test("make_controller false bila me.controller true", async () => {
   const m = await open();
-  m.ipc.emit(PAIRING, prompt({ initiator: true }));
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt({ initiator: true }));
+  approve(m);
   await tick();
   assert.equal(cmds(m, "pairing_confirm")[0].args.make_controller, false);
 });
 
-test("jendela tertutup: alasan tampil", async () => {
-  for (const [r, t] of [
-    ["expired", "The pairing window expired. Select Allow pairing to try again."],
-    ["attempts_exhausted", "No pairing attempts left. Select Allow pairing to start again."],
-    ["closed", "The pairing window closed. Select Allow pairing to try again."],
-    ["paired", "Paired successfully"],
-  ]) {
-    const s = base(); s.pairing = { open_until: null, attempts_left: 0, closed_reason: r };
-    const m = await open(s);
-    assert.equal(q(m, '[data-field="closed_reason"]').textContent, t);
-    assert.ok(q(m, '[data-action="pairing-open"]'));
-  }
-});
-
-test("panel dibiarkan terbuka tidak memanggil pairing_open; klik memanggil sekali", async () => {
-  mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795940000000 });
+test("Devices notices when the open pairing window ends without a new snapshot", async () => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1795949950000 });
   try {
     const m = await open();
-    m.panel.update(base());
-    mock.timers.tick(130000);
-    m.panel.update(base());
-    assert.equal(cmds(m, "pairing_open").length, 0);
-    const closed = base(); closed.pairing = { open_until: Date.now() - 1000, attempts_left: 0, closed_reason: "expired" };
-    m.panel.update(closed);
-    mock.timers.tick(130000);
-    assert.equal(cmds(m, "pairing_open").length, 0);
-    q(m, '[data-action="pairing-open"]').click();
-    await tick();
-    assert.equal(cmds(m, "pairing_open").length, 1);
-    assert.equal(cmds(m, "pairing_open")[0].args, undefined);
-    m.panel.unmount();
-  } finally { mock.timers.reset(); }
-});
-
-test("hitung mundur, sisa percobaan, penutupan, tutup jendela", async () => {
-  mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795949950000 });
-  try {
-    const m = await open();
-    assert.match(q(m, '[data-field="countdown"]').textContent, /50 s/);
-    assert.match(q(m, '[data-field="attempts"]').textContent, /2/);
-    mock.timers.tick(5000);
-    assert.match(q(m, '[data-field="countdown"]').textContent, /45 s/);
-    q(m, '[data-action="pairing-close"]').click();
-    await tick();
-    assert.equal(cmds(m, "pairing_close").length, 1);
-    mock.timers.tick(50000);
-    assert.ok(q(m, '[data-field="countdown"]') === null, "hitung mundur hilang");
-    assert.ok(q(m, '[data-action="pairing-open"]'));
+    const add = q(m, '[data-action="add-device"]');
+    assert.match(add.textContent, /Accepting requests/);
+    assert.ok(!add.hidden);
+    m.doc.activeElement = add;
+    let moves = 0;
+    q(m, '[id="dev-h-peers"]').focus = () => { moves++; };
+    mock.timers.tick(55000);
+    // The tab above already offers Connect a computer. Do not repeat it here.
+    assert.ok(add.hidden);
+    assert.equal(moves, 1);
+    assert.equal(cmds(m, "pairing_open").length + cmds(m, "pairing_close").length, 0);
     m.panel.unmount();
   } finally { mock.timers.reset(); }
 });
@@ -587,8 +628,7 @@ test("aksi peer memakai argumen K-5", async () => {
   assert.deepEqual(cmds(m, "peer_set_options")[0].args, {
     peer: P3, auto_connect: true, swap_ctrl_cmd: false, before: { auto_connect: true, swap_ctrl_cmd: true },
   });
-  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
-  assert.ok(grants.querySelectorAll("li").some(item => /read the clipboard/.test(item.textContent)));
+  assert.equal(q(m, `[data-peer="${P3}"] [data-their="clip_read"]`).textContent, "Allowed");
   // lupakan: dua langkah
   await click("forget");
   assert.equal(cmds(m, "peer_forget").length, 0);
@@ -633,44 +673,42 @@ test("Shortcut help names the keys on both computers and stays specific to the s
 
 test("Pairing waits for the matching result before admitting another candidate", async () => {
   const s = base();
-  s.candidates.push({ name: "Kosong", addresses: [], source: "lan", paired_hint: false, ble_id: null });
+  s.settings.experimental.ble = true;
   const m = await open(s);
   let attempt = 0;
   await remount(m, s, { pair_with: () => ({ attempt: ++attempt }) });
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
-  q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  const c = await withConnect(m, s);
+  c.pair("Linux Laptop").click();
+  c.pair("Phone").click();
   await tick();
   assert.equal(cmds(m, "pair_with").length, 1);
-  m.panel.update({ ...s, candidates: s.candidates.slice(0, 2) });
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 99, ok: false, why: "closed" });
-  assert.match(q(m, '[data-device-status]').textContent, /Pairing with/);
-  assert.equal(q(m, '[data-candidate="1"] [data-action="pair"]').getAttribute("aria-disabled"), "true");
-  q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  assert.match(c.text("status"), /Pairing request sent/);
+  assert.equal(c.pair("Phone").getAttribute("aria-disabled"), "true");
+  c.pair("Phone").click();
   await tick();
   assert.equal(cmds(m, "pair_with").length, 1);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 1, ok: false, why: "closed" });
-  m.panel.update(s);
-  assert.ok(!q(m, '[data-candidate="1"] [data-action="pair"]').hasAttribute("aria-disabled"));
-  q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  assert.ok(!c.pair("Phone").hasAttribute("aria-disabled"));
+  c.pair("Phone").click();
   await tick();
-  assert.deepEqual(cmds(m, "pair_with").map((c) => c.args), [
+  assert.deepEqual(cmds(m, "pair_with").map((x) => x.args), [
     { endpoint: { type: "ip", value: "192.168.1.31:24832" } },
     { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } },
   ]);
-  assert.equal(q(m, '[data-candidate="2"] [data-action="pair"]').getAttribute("disabled"), "");
 });
 
 test("bukan pengendali: petunjuk tampil dan reject bukan_pengendali", async () => {
   const s = base(); s.me.controller = false;
   const m = await open(s);
-  assert.match(q(m, '[data-hint="controller"]').textContent, /Control other devices/);
+  assert.match(q(m, '[data-hint="controller"]').textContent, /Control other computers/);
   assert.ok(q(m, `[data-peer="${P2}"] [data-action="connect"]`));
   const m2 = await open();
   assert.equal(q(m2, '[data-hint="controller"]').textContent, "");
   await remount(m2, base(), { peer_connect: () => { throw { code: "bukan_pengendali", message: "x" }; } });
   q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
-  assert.match(q(m2, '[data-device-status]').textContent, /Control other devices/);
+  assert.match(q(m2, '[data-device-status]').textContent, /Control other computers/);
   await remount(m2, base(), { peer_connect: () => { throw { code: "lain", message: "Gagal total" }; } });
   q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
@@ -699,33 +737,17 @@ test("aria: status polite; tanpa __TAURI__ di devices.js", async () => {
   assert.ok(!src.includes("__TAURI__"));
 });
 
-test("kedaluwarsa dan percobaan habis: transisi dari jendela terbuka menampilkan alasan", async () => {
-  mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795949950000 });
-  try {
-    const m = await open();
-    assert.ok(q(m, '[data-field="countdown"]'));
-    const s = base(); s.pairing = { open_until: null, attempts_left: 0, closed_reason: "attempts_exhausted" };
-    m.panel.update(s);
-    assert.match(q(m, '[data-field="closed_reason"]').textContent, /No pairing attempts left.*Allow pairing/);
-    assert.ok(q(m, '[data-field="countdown"]') === null, "hitung mundur hilang");
-    mock.timers.tick(5000);
-    assert.equal(cmds(m, "pairing_open").length, 0);
-    m.ipc.emit(PAIRING, prompt());
-    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why: "attempts_exhausted" });
-    assert.match(q(m, '[data-device-status]').textContent, /No pairing attempts left.*Allow pairing/);
-    m.panel.unmount();
-  } finally { mock.timers.reset(); }
-});
-
 test("fingerprint penuh ada di <details>; penjelasan pengendali hanya di pemrakarsa", async () => {
   const m = await open();
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
   const det = q(m, '[data-field="fingerprint_box"]');
   assert.equal(det.querySelector('[data-field="fingerprint"]').textContent, prompt().fingerprint);
   assert.ok(det.querySelector("summary"));
+  matched(m);
   assert.match(q(m, '[data-field="controller_note"]').textContent, /can read the data it forwards/);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "rejected" });
-  m.ipc.emit(PAIRING, prompt({ attempt: 4 }));
+  asked(m, prompt({ attempt: 4 }));
+  assert.ok(q(m, '[data-field="customize"]'));
   assert.ok(q(m, '[data-field="controller_note"]') === null, "penjawab tanpa penjelasan pengendali");
 });
 
@@ -733,8 +755,13 @@ test("Cocok tidak terkirim ganda; gagal mengaktifkan kembali; Tidak cocok menutu
   const m = await open();
   let fail = true;
   await remount(m, base(), { pairing_confirm: () => { if (fail) throw { code: "x", message: "Gagal kirim" }; } });
-  m.ipc.emit(PAIRING, prompt());
+  asked(m, prompt());
   const acc = () => q(m, '[data-action="pair-accept"]');
+  assert.equal(acc().getAttribute("aria-disabled"), "true");
+  acc().click();
+  assert.equal(cmds(m, "pairing_confirm").length, 0, "nothing was selected");
+  q(m, '[data-preset="files"]').click();
+  assert.ok(!acc().hasAttribute("aria-disabled"));
   acc().click(); acc().click();
   assert.equal(cmds(m, "pairing_confirm").length, 1);
   assert.equal(acc().getAttribute("disabled"), "");
@@ -754,15 +781,13 @@ test("nama tak tepercaya hanya lewat textContent; field opsional null aman", asy
   const s = base();
   s.peers[0].name = evil; s.peers[0].caps = null; s.peers[0].options = null;
   s.peers[0].my_perms = null; s.peers[0].their_perms = null; s.peers[0].route = null;
-  s.candidates[0].name = evil; s.candidates[0].addresses = null;
   const m = await open(s);
   assert.equal(q(m, `[data-peer="${P3}"] [data-field="name"]`).textContent, evil);
-  assert.equal(q(m, '[data-candidate="0"] [data-field="name"]').textContent, evil);
   assert.equal(qa(m, "img").length, 0);
   assert.match(q(m, `[data-peer="${P3}"] [data-field="caps"]`).textContent, /unknown/);
   m.ipc.emit(PAIRING, prompt({ name: evil }));
   assert.equal(qa(m, "img").length, 0);
-  assert.equal(q(m, '[data-field="peer_name"]').textContent, `Device name: ${evil}`);
+  assert.equal(q(m, '[data-field="peer_name"]').textContent, `Computer name: ${evil}`);
 });
 
 test("errors without detail use the English fallback", async () => {
@@ -773,17 +798,14 @@ test("errors without detail use the English fallback", async () => {
   assert.equal(q(m, '[data-device-status]').textContent, "Something went wrong.");
 });
 
-test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", async () => {
+test("fokus pulih setelah render ulang", async () => {
   mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795949950000 });
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); };
   try {
     const m = await open();
-    const closeBtn = q(m, '[data-action="pairing-close"]');
-    mock.timers.tick(3000);
-    assert.ok(q(m, '[data-action="pairing-close"]') === closeBtn, "tombol tidak boleh dibangun ulang");
-    assert.match(q(m, '[data-field="countdown"]').textContent, /47 s/);
-    const details = () => q(m, `[data-peer="${P3}"] details`);
+    m.panel.showDevice(P3);
+    const details = () => q(m, `[data-peer="${P3}"] [data-pane="diagnostics"]`);
     assert.ok(!details().hasAttribute("open"));
     details().setAttribute("open", "");
     const old = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
@@ -793,8 +815,9 @@ test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", a
     const renamed = base();
     renamed.peers[0].name = "Office desktop";
     m.panel.update(renamed);
-    assert.ok(details().hasAttribute("open"), "izin tetap terbuka setelah pembaruan perangkat");
-    assert.ok(!q(m, `[data-peer="${P2}"] details`).hasAttribute("open"));
+    assert.ok(details().hasAttribute("open"), "an open section survives a state update");
+    assert.equal(q(m, '[id="dev-h-peers"]').textContent, "Office desktop");
+    assert.ok(!q(m, `[data-peer="${P2}"] [data-pane="diagnostics"]`).hasAttribute("open"));
     const fresh = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
     assert.ok(fresh !== old);
     assert.ok(focused.length === 1 && focused[0] === fresh);
@@ -832,12 +855,12 @@ test("permintaan pemasangan ditampilkan di dialog tanpa pemberitahuan kedua", as
 test("M-1: dialog tetap di DOM panel saat section disembunyikan dan benar saat ditampilkan lagi", async () => {
   const m = await open();
   m.root.hidden = true;
-  m.ipc.emit(PAIRING, prompt({ code: "135790" }));
+  asked(m, prompt({ code: "135790" }));
   m.panel.update(base());
   m.root.hidden = false;
   assert.equal(q(m, '[data-field="code"]').textContent, "135790");
   assert.ok(q(m, '[data-action="pair-accept"]') && q(m, '[data-action="pair-reject"]'));
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   await tick();
   assert.equal(cmds(m, "pairing_confirm")[0].args.attempt, 3);
 });
@@ -846,12 +869,11 @@ test("M-2: hasil gagal tanpa prompt (pair_with -> attempt 7) tetap tampil; notif
   const seen = [];
   const m = await open(base(), { notify: (t, o) => seen.push([t, o]) });
   await remount(m, base(), { pair_with: () => ({ attempt: 7 }) });
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
+  (await withConnect(m)).pair("Linux Laptop").click();
   await tick();
-  assert.match(q(m, '[data-device-status]').textContent, /Pairing with/);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "closed" });
   const closed = q(m, '[data-device-status]').textContent;
-  assert.match(closed, /pairing window closed.*Allow pairing/);
+  assert.match(closed, /too late.*Connect a computer/);
   // Panel terlihat: baris status sudah diumumkan; pemberitahuan shell tidak menggandakannya.
   assert.deepEqual(seen, []);
   m.root.hidden = true;
@@ -977,7 +999,7 @@ test("an unconfirmed change keeps repeat pairing on hold until a saved permissio
   edit(true);
   saves[0].resolve();
   await tick();
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
   assert.ok(q(m, '[data-action="pair-accept"]').disabled);
   apply(0);
@@ -1063,8 +1085,8 @@ test("unverified device settings keep keyboard focus on the safe recovery action
     m.doc.activeElement = check;
     check.click();
     await tick();
-    const summary = row().querySelector('[data-action="details"]');
-    assert.ok(focused.at(-1) === summary);
+    // Back to the switches that can be changed again, never to Forget.
+    assert.ok(focused.at(-1) === row().querySelector("[data-perm]"));
     assert.doesNotMatch(row().querySelector('[data-field="change-status"]').textContent, /Saving changes/);
   } finally { m.panel.unmount(); mock.timers.reset(); }
 }));
@@ -1192,7 +1214,7 @@ test("m-5: fokus awal dialog = dialog, bukan Cocok; Enter tidak mengirim apa pun
   await withDom(async (focused) => {
     const m = await open();
     focused.length = 0;
-    m.ipc.emit(PAIRING, prompt());
+    asked(m, prompt());
     const last = focused.at(-1);
     assert.equal(last.getAttribute("role"), "dialog");
     assert.ok(!focused.some((e) => e.getAttribute("data-action") === "pair-accept"));
@@ -1201,7 +1223,7 @@ test("m-5: fokus awal dialog = dialog, bukan Cocok; Enter tidak mengirim apa pun
   });
 });
 
-test("m-6: fokus pulih untuk jendela pemasangan, kandidat, kembali, lupakan", async () => {
+test("m-6: fokus pulih untuk kembali dan lupakan", async () => {
   await withDom(async (focused) => {
     mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795949950000 });
     try {
@@ -1219,30 +1241,12 @@ test("m-6: fokus pulih untuk jendela pemasangan, kandidat, kembali, lupakan", as
         assert.ok(fresh !== old, `${label}: dibangun ulang`);
         assert.ok(focused.length === 1 && focused[0] === fresh, label);
       };
-      check(() => q(m, '[data-action="pairing-close"]'), "Tutup jendela");
-      // Kandidat yang tidak berubah tidak dibangun ulang: elemen dan fokusnya tetap.
-      {
-        const pair = q(m, '[data-candidate="0"] [data-action="pair"]');
-        m.root.ownerDocument.activeElement = pair;
-        focused.length = 0;
-        m.panel.update(base());
-        assert.ok(q(m, '[data-candidate="0"] [data-action="pair"]') === pair, "Pasangkan: dipertahankan");
-        assert.ok(focused.length === 0, "Pasangkan: tidak difokus ulang");
-      }
       assert.ok(!q(m, '[data-action="focus-local"]'));
-      // Seperti pengguna: rincian dibuka dulu (kontrol di rincian tertutup tidak dapat difokus).
-      q(m, `[data-peer="${P3}"] details`).setAttribute("open", "");
+      // Open the computer first. Controls on a hidden page cannot take focus.
+      m.panel.showDevice(P3);
       q(m, `[data-peer="${P3}"] [data-action="forget"]`).click();
-      check(() => q(m, '[data-action="forget-confirm"]'), "Yes, forget device");
+      check(() => q(m, '[data-action="forget-confirm"]'), "Yes, forget computer");
       check(() => q(m, '[data-action="forget-cancel"]'), "Cancel");
-      const closed = base(); closed.pairing = { open_until: null, attempts_left: 0, closed_reason: "closed" };
-      m.panel.update(closed);
-      const old = q(m, '[data-action="pairing-open"]');
-      m.root.ownerDocument.activeElement = old;
-      focused.length = 0;
-      closed.pairing.closed_reason = "expired";
-      m.panel.update(closed);
-      assert.ok(focused.length === 1 && focused[0] === q(m, '[data-action="pairing-open"]'));
       m.panel.unmount();
     } finally { mock.timers.reset(); }
   });
@@ -1268,7 +1272,7 @@ for (const os of ["windows", "macos", "linux"]) for (const initiator of [false, 
     let fail;
     await remount(m, base(), { pairing_confirm: () => new Promise((_, reject) => { fail = reject; }) });
     const event = prompt({ initiator });
-    m.ipc.emit(PAIRING, event);
+    asked(m, event);
     const controls = qa(m, "[data-dperm]");
     for (const input of controls) {
       input.checked = !input.checked;
@@ -1303,7 +1307,7 @@ for (const os of ["windows", "macos", "linux"]) for (const initiator of [false, 
     const control = q(m, '[data-dperm="control"]');
     control.checked = !control.checked;
     control.dispatch("change");
-    q(m, '[data-action="pair-accept"]').click();
+    approve(m);
     assert.equal(cmds(m, "pairing_confirm")[1].args.perms.control, !submitted.control);
     m.panel.unmount();
   }));
@@ -1315,10 +1319,10 @@ test("a failed confirmation after Close restores the same code and choices for a
     const m = await open(base(), { show: panel => { shown.push(panel); m.root.hidden = false; } });
     let reject;
     await remount(m, base(), { pairing_confirm: () => new Promise((_, fail) => { reject = fail; }) });
-    m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+    asked(m, prompt({ supports_requests: true }));
     m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { files: true, clipboard: true } });
-    q(m, '[data-preset="files"]').click();
-    q(m, '[data-action="pair-accept"]').click();
+    q(m, '[data-preset="text"]').click();
+    approve(m);
     q(m, '[data-action="pair-close"]').click();
     m.root.hidden = hidden;
     reject({ message: "Could not confirm. Try again." });
@@ -1330,7 +1334,7 @@ test("a failed confirmation after Close restores the same code and choices for a
     assert.equal(q(m, '[data-preset="files"]').getAttribute("aria-pressed"), "false");
     assert.equal(q(m, '[data-preset="text"]').getAttribute("aria-pressed"), "true");
     assert.equal(cmds(m, "pairing_confirm").length, 1);
-    q(m, '[data-action="pair-accept"]').click();
+    approve(m);
     assert.deepEqual(cmds(m, "pairing_confirm")[1].args, cmds(m, "pairing_confirm")[0].args);
     m.panel.unmount();
   }
@@ -1340,8 +1344,8 @@ test("a late command failure cannot restore a closed dialog after a final pairin
   const m = await open();
   let reject;
   await remount(m, base(), { pairing_confirm: () => new Promise((_, fail) => { reject = fail; }) });
-  m.ipc.emit(PAIRING, prompt());
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt());
+  approve(m);
   q(m, '[data-action="pair-close"]').click();
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
   reject({ message: "Late failure" });
@@ -1355,11 +1359,11 @@ test("a previous pairing response cannot unlock or overwrite a newer confirmatio
   const m = await open();
   const failures = [];
   await remount(m, base(), { pairing_confirm: () => new Promise((_, reject) => failures.push(reject)) });
-  m.ipc.emit(PAIRING, prompt());
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt());
+  approve(m);
   q(m, '[data-action="pair-close"]').click();
-  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt({ attempt: 4, initiator: true }));
+  approve(m);
   failures[0]({ message: "Old error" });
   await tick();
   assert.ok(qa(m, "[data-dperm]").every((input) => input.disabled));
@@ -1368,29 +1372,6 @@ test("a previous pairing response cannot unlock or overwrite a newer confirmatio
   assert.equal(cmds(m, "pairing_confirm").length, 2);
   m.panel.unmount();
 });
-
-test("first use puts pairing before optional setup and keeps addresses behind a disclosure", () => withDom(async (focused) => {
-  const s = base();
-  s.pairing = {};
-  s.peers = [];
-  s.me.controller = false;
-  s.me.listening = true;
-  s.me.addresses = ["192.168.1.21"];
-  const m = await open(s);
-  const window = q(m, '[data-section="pairing-window"]');
-  assert.ok(window.parent.children[0] === q(m, '[data-section="candidates"]'));
-  assert.ok(!window.parent.hidden);
-  assert.ok(q(m, '[data-action="add-device"]').hidden);
-  assert.ok(!q(m, '[data-action="find-nearby"]'));
-  assert.ok(m.panel.showAddDevice() === q(m, '[data-candidate="0"] [data-action="pair"]'));
-  assert.equal(cmds(m, "pairing_open").length, 0);
-  assert.match(q(m, '[data-field="local-code"]').textContent, /11111111/);
-  assert.equal(q(m, '[data-field="local-id"]').textContent, s.me.id);
-  assert.ok(!window.querySelector("details").hasAttribute("open"));
-  assert.ok(window.querySelector("input[readonly]"));
-  assert.ok(q(m, '[data-action="pairing-open"]'));
-  m.panel.unmount();
-}));
 
 test("pairing stays open for Escape from an input method, a held key or another control", async t => {
   const m = await open();
@@ -1441,17 +1422,17 @@ test("m-R1: within() menelusuri parentNode (DOM nyata): Escape dari anak dialog 
 test("m-7: setelah Cocok ada tombol Tutup lokal dan Escape menutup tanpa kirim lagi", async () => {
   const m = await open();
   await remount(m, base(), { pairing_confirm: () => new Promise(() => {}) });
-  m.ipc.emit(PAIRING, prompt());
+  asked(m, prompt());
   assert.ok(!q(m, '[data-action="pair-close"]'));
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("disabled"), "");
   assert.equal(q(m, '[data-action="pair-reject"]').getAttribute("disabled"), "");
   focusDialog(m);
   m.root.ownerDocument.dispatch("keydown", { key: "Escape" });
   assert.ok(!q(m, '[role="dialog"]'));
   assert.equal(cmds(m, "pairing_confirm").length, 1);
-  m.ipc.emit(PAIRING, prompt({ attempt: 5 }));
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt({ attempt: 5 }));
+  approve(m);
   q(m, '[data-action="pair-close"]').click();
   assert.ok(!q(m, '[role="dialog"]'));
 });
@@ -1460,7 +1441,7 @@ test("m-7: Tab dan Shift+Tab terkurung di dalam dialog", async () => {
   await withDom(async (focused) => {
     const m = await open();
     const doc = m.root.ownerDocument;
-    m.ipc.emit(PAIRING, prompt());
+    asked(m, prompt());
     const first = q(m, '[data-preset="control"]'), last = q(m, '[data-action="pair-reject"]');
     doc.activeElement = last;
     let e = TAB(); focused.length = 0; doc.dispatch("keydown", e);
@@ -1481,10 +1462,80 @@ test("n-9: izin dari lawan jelas arahnya", async () => {
   const s = base();
   s.peers[0].their_perms = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: true, files_receive: true };
   const m = await open(s);
-  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
-  assert.equal(grants.querySelector("strong").textContent, "Access granted by Office PC");
-  assert.deepEqual(grants.querySelectorAll("li").map(item => item.textContent),
-    ["receive files from Office PC", "send files to Office PC"]);
+  const row = q(m, `[data-peer="${P3}"]`);
+  const theirs = Object.fromEntries(row.querySelectorAll("[data-their]").map(e => [e.getAttribute("data-their"), e.textContent]));
+  // This computer allows everything, so only the other side can be missing.
+  assert.deepEqual(theirs, { control: "Not allowed there", broadcast: "Not allowed there",
+    clip_read: "Off on the other computer", clip_write: "Off on the other computer", files_send: "Allowed", files_receive: "Allowed" });
+  assert.ok(row.querySelector('[data-field="their-access-hint"]'));
+  const columns = row.querySelectorAll('th[scope="col"]').map(th => th.children.map(c => c.textContent).join(""));
+  assert.deepEqual(columns, ["Office PC →  to This computer", "This computer →  to Office PC"]);
+  s.peers[0].their_perms = null;
+  m.panel.update(s);
+  assert.equal(q(m, `[data-peer="${P3}"] [data-their="control"]`).textContent, "Checking…");
+});
+
+test("the access table shows both directions and follows a switch at once", async () => {
+  const s = localState();
+  s.peers[0].their_perms = Object.fromEntries(Object.keys(s.peers[0].my_perms).map(k => [k, true]));
+  const m = await open(s);
+  const row = q(m, `[data-peer="${P3}"]`);
+  const state = key => row.querySelector(`[id="dev-access-${key}-${P3}"]`).textContent;
+  assert.equal(row.querySelectorAll("[data-perm]").length, 6);
+  for (const input of row.querySelectorAll("input")) {
+    assert.equal(input.getAttribute("role"), "switch", "one kind of control on the whole page");
+  }
+  assert.equal(state("control"), "Allowed");
+  const control = row.querySelector('[data-perm="control"]');
+  control.checked = false;
+  control.dispatch("change");
+  assert.equal(state("control"), "Off");
+  assert.equal(state("broadcast"), "Needs mouse and keyboard", "broadcast input cannot arrive without control");
+  await tick();
+  assert.equal(cmds(m, "peer_set_perms")[0].args.perms.control, false);
+  m.panel.unmount();
+});
+
+test("one computer gets its own page, and All computers returns to its row", () => withDom(async focused => {
+  const s = localState();
+  const m = await open(s);
+  const row = id => q(m, `[data-peer="${id}"]`);
+  const page = id => row(id).querySelector('[data-pane="access"]').parent;
+  const title = () => q(m, '[id="dev-h-peers"]').textContent;
+  const back = q(m, '[data-action="all-computers"]');
+  assert.equal(title(), "Your computers");
+  assert.ok(back.hidden && page(P3).hidden && page(P2).hidden);
+  row(P3).querySelector('[data-action="details"]').click();
+  assert.equal(title(), "Office PC");
+  assert.ok(focused.at(-1) === q(m, '[id="dev-h-peers"]'));
+  assert.ok(!back.hidden && !page(P3).hidden && row(P2).hidden);
+  assert.ok(row(P3).querySelector('[data-action="details"]').hidden);
+  assert.ok(row(P3).querySelector('[data-field="name"]').hidden, "the title already names it");
+  // Sections most people set once start closed and say what is on.
+  assert.ok(!row(P3).querySelector('[data-pane="shortcuts"]').hasAttribute("open"));
+  assert.ok(row(P3).querySelector('[data-field="shortcuts-state"]').textContent);
+  assert.match(row(P3).querySelector('[data-field="diagnostics-state"]').textContent, /^Connects/);
+  back.click();
+  assert.equal(title(), "Your computers");
+  assert.ok(back.hidden && !row(P2).hidden && page(P3).hidden);
+  assert.ok(focused.at(-1) === row(P3).querySelector('[data-action="details"]'));
+  m.panel.showPage(P2);
+  assert.equal(m.panel.page, P2);
+  // The page closes by itself when its computer is no longer paired.
+  m.panel.update({ ...s, peers: s.peers.filter(p => p.id !== P2) });
+  assert.ok(m.panel.page === null);
+  assert.equal(title(), "Your computers");
+  m.panel.unmount();
+}));
+
+test("the slower route notice opens the connection section of that computer", async () => {
+  const m = await open(localState());
+  const target = m.panel.showDevice(P3, undefined, true);
+  const pane = q(m, `[data-peer="${P3}"] [data-pane="diagnostics"]`);
+  assert.ok(target === pane.querySelector("summary"));
+  assert.ok(pane.hasAttribute("open"));
+  assert.equal(m.panel.page, P3);
+  m.panel.unmount();
 });
 
 test("Pairing uses English terminology in visible and accessible labels", async () => {
@@ -1494,12 +1545,10 @@ test("Pairing uses English terminology in visible and accessible labels", async 
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
   assert.equal(q(m, '[data-state="pending"]').textContent, "Waiting for pairing confirmation");
   const dialog = q(m, '[role="dialog"]');
-  assert.equal(dialog.querySelector('[id="dev-dlg-title"]').textContent, "Compare pairing codes");
+  assert.equal(dialog.querySelector('[id="dev-dlg-title"]').textContent, "Compare the pairing codes");
   const digits = dialog.querySelector('[data-field="code"]');
   assert.equal(digits.getAttribute("aria-hidden"), "true");
   assert.equal(digits.parent.querySelector('[class="sr-only"]').textContent, "Pairing code 4 8 2 9 1 3");
-  const w = await open();
-  assert.equal(q(w, '[id="dev-h-win"]').textContent, "Incoming pairing");
 });
 
 // ---- perbaikan putaran 2: M-N1, M-N2, m-N3
@@ -1614,21 +1663,22 @@ test("n-R2: permintaan berganti memberi penanda dan menahan Cocok 1 detik; Tidak
     const m = await open();
     m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
     assert.ok(q(m, '[data-field="changed_note"]') === null);
-    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
-    m.ipc.emit(PAIRING, prompt({ attempt: 3 })); // attempt sama: bukan pergantian
+    assert.ok(q(m, '[data-action="pair-match"]').getAttribute("aria-disabled") === null);
+    m.ipc.emit(PAIRING, prompt({ attempt: 3 })); // the same attempt is not a replacement
     assert.ok(q(m, '[data-field="changed_note"]') === null);
-    m.ipc.emit(PAIRING, prompt({ attempt: 4, name: "Lain", code: "111111" }));
+    asked(m, prompt({ attempt: 4, name: "Lain", code: "111111" }));
     assert.ok(q(m, '[data-field="changed_note"]') !== null);
-    const accept = q(m, '[data-action="pair-accept"]');
-    assert.equal(accept.getAttribute("aria-disabled"), "true");
-    assert.ok(!accept.hasAttribute("disabled"), "tidak boleh disabled: fokus jatuh ke body");
-    accept.click();
-    assert.equal(cmds(m, "pairing_confirm").filter((c) => c.args.accept).length, 0);
+    const match = q(m, '[data-action="pair-match"]');
+    assert.equal(match.getAttribute("aria-disabled"), "true");
+    assert.ok(!match.hasAttribute("disabled"), "a disabled button would drop the focus to the body");
+    match.click();
+    assert.ok(!q(m, '[data-action="pair-accept"]'), "a click for the old code opened the access step");
     mock.timers.tick(999);
-    assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
+    assert.equal(q(m, '[data-action="pair-match"]').getAttribute("aria-disabled"), "true");
     mock.timers.tick(1);
-    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
-    q(m, '[data-action="pair-accept"]').click();
+    assert.ok(q(m, '[data-action="pair-match"]').getAttribute("aria-disabled") === null);
+    matched(m);
+    approve(m);
     await tick();
     const acc = cmds(m, "pairing_confirm").filter((c) => c.args.accept);
     assert.ok(acc.length === 1 && acc[0].args.attempt === 4);
@@ -1640,14 +1690,14 @@ test("n-R2: pergantian ketiga memulai jeda baru; timer lama tidak membuka Cocok 
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1795949950000 });
   try {
     const m = await open();
-    m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
-    m.ipc.emit(PAIRING, prompt({ attempt: 4 }));
+    asked(m, prompt({ attempt: 3 }));
+    asked(m, prompt({ attempt: 4 }));
     mock.timers.tick(600);
-    m.ipc.emit(PAIRING, prompt({ attempt: 5 }));
-    mock.timers.tick(500); // timer attempt 4 jatuh tempo, attempt 5 belum
-    assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
+    asked(m, prompt({ attempt: 5 }));
+    mock.timers.tick(500); // the hold for attempt 4 is over, the one for attempt 5 is not
+    assert.equal(q(m, '[data-action="pair-match"]').getAttribute("aria-disabled"), "true");
     mock.timers.tick(500);
-    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
+    assert.ok(q(m, '[data-action="pair-match"]').getAttribute("aria-disabled") === null);
     m.panel.unmount();
   } finally { mock.timers.reset(); }
 });
@@ -1676,12 +1726,12 @@ test("label izin menyebut siapa melakukan apa ke siapa", async () => {
   const m = await open();
   const row = q(m, `[data-peer="${P3}"]`);
   const labelOf = (scope, sel) => scope.querySelectorAll("label").find((l) => l.querySelector(sel)).querySelector("span").textContent;
-  const label = (k) => labelOf(row, `[data-perm="${k}"]`);
+  const label = (k) => row.querySelector(`[data-perm="${k}"]`).getAttribute("aria-label");
   assert.equal(label("control"), "Allow Office PC to control this computer");
   assert.equal(label("files_send"), "Allow this computer to send files to Office PC");
   assert.equal(label("files_receive"), "Allow Office PC to send files to this computer");
-  assert.match(row.querySelector("legend").textContent, /Permissions for Office PC/);
-  m.ipc.emit(PAIRING, prompt());
+
+  asked(m, prompt());
   const d = q(m, '[role="dialog"]');
   assert.equal(labelOf(d, '[data-dperm="control"]'), "Allow Office PC to control this computer");
 });
@@ -1748,11 +1798,11 @@ test("perangkat offline: tanpa Kendalikan mati; Hentikan percobaan mengikuti sta
   s2.peers[1].connecting = true;
   m.panel.update(s2);
   assert.deepEqual(row().querySelectorAll('[data-field="status"]').map(n => n.textContent), ["Connecting…"]);
-  assert.ok(diagnostics().hasAttribute("open") && !row().querySelector('[data-pane="details"]').hasAttribute("open"));
+  assert.ok(diagnostics().hasAttribute("open") && !row().querySelector('[data-pane="shortcuts"]').hasAttribute("open"));
   const cancel = row().querySelector("[data-connection]");
   assert.ok(!cancel.closest("details"));
   assert.equal(cancel.textContent, "Cancel connection attempt");
-  assert.ok(m.panel.showDevice(P2) === cancel);
+  assert.ok(m.panel.showDevice(P2) === row().querySelector("[data-connection]"));
   row().querySelector('[data-action="disconnect"]').click();
   await tick();
   assert.deepEqual(cmds(m, "peer_disconnect").at(-1).args, { peer: P2 });
@@ -1930,23 +1980,6 @@ test("tombol Kendalikan yang nonaktif tidak mengirim focus_set", async () => {
   assert.equal(cmds(m, "focus_set").length, 0);
 });
 
-test("kandidat dengan beberapa alamat: alamat lain bisa dipilih setelah gagal", async () => {
-  const s = base();
-  s.candidates = [{ name: "Laptop", source: "lan", addresses: ["10.0.0.5", "fe80::9", "192.168.1.30"], paired_hint: false }];
-  const m = await open(s);
-  const sel = q(m, '[data-candidate="0"] [data-action="address"]');
-  assert.deepEqual(sel.children.map((o) => o.getAttribute("value")), ["10.0.0.5", "192.168.1.30", "fe80::9"]);
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
-  await tick();
-  sel.value = "192.168.1.30";
-  sel.dispatch("change");
-  m.panel.update(structuredClone(s)); // render ulang tidak melupakan pilihan
-  assert.equal(q(m, '[data-candidate="0"] [data-action="address"]').value, "192.168.1.30");
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
-  await tick();
-  assert.deepEqual(cmds(m, "pair_with").map((c) => c.args.endpoint.value), ["10.0.0.5:24832", "192.168.1.30:24832"]);
-});
-
 test("galat tidak diumumkan dua kali saat panel terlihat", async () => {
   const s = base();
   s.peers[0].their_perms = { ...s.peers[0].their_perms, control: true };
@@ -1970,138 +2003,6 @@ test("dialog pemasangan: rincian teknis dikelompokkan di Detail keamanan", async
   assert.ok(box.querySelector('[data-field="fingerprint"]'));
   assert.ok(box.querySelector('[data-field="stale_note"]'));
   assert.ok(!box.hasAttribute("open"));
-});
-
-test("kandidat dipasangkan lewat alamat IPv4 sebelum link-local", async () => {
-  const s = base();
-  s.candidates = [{ name: "Laptop", source: "lan", addresses: ["fe80::1", "169.254.2.3", "192.168.1.30"], paired_hint: false }];
-  const m = await open(s);
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
-  await tick();
-  assert.deepEqual(cmds(m, "pair_with")[0].args.endpoint, { type: "ip", value: "192.168.1.30:24832" });
-});
-
-test("dua kandidat bernama sama: pilihan alamat tiap baris tidak saling menimpa", async () => {
-  const s = base();
-  s.candidates = [
-    { name: "laptop", source: "lan", addresses: ["10.0.0.1", "laptop-a.ts.net"], paired_hint: false },
-    { name: "laptop", source: "lan", addresses: ["10.0.0.2", "laptop-b.ts.net"], paired_hint: false },
-  ];
-  const m = await open(s);
-  const sel = (i) => q(m, `[data-candidate="${i}"] [data-action="address"]`);
-  sel(0).value = "laptop-a.ts.net"; sel(0).dispatch("change");
-  sel(1).value = "laptop-b.ts.net"; sel(1).dispatch("change");
-  m.panel.update(structuredClone(s));
-  assert.equal(sel(0).value, "laptop-a.ts.net");
-  assert.equal(sel(1).value, "laptop-b.ts.net");
-  q(m, '[data-candidate="0"] [data-action="pair"]').click();
-  await tick();
-  assert.equal(cmds(m, "pair_with").at(-1).args.endpoint.value, "laptop-a.ts.net:24832");
-});
-
-test("alamat pilihan bertahan saat discovery menambah alamat atau mengubah urutan kandidat", async () => {
-  const s = base();
-  const lap = { name: "Laptop", source: "lan", addresses: ["10.0.0.5", "192.168.1.30"], paired_hint: false };
-  const other = { name: "Lain", source: "lan", addresses: ["10.0.0.9"], paired_hint: false };
-  s.candidates = [lap, other];
-  const m = await open(s);
-  const row = () => m.root.querySelectorAll("[data-cand-id]").find((r) => r.getAttribute("data-cand-id").startsWith("lan|Laptop|"));
-  const sel = () => row().querySelector('[data-action="address"]');
-  sel().value = "192.168.1.30"; sel().dispatch("change");
-  const s2 = structuredClone(s);
-  s2.candidates = [other, { ...lap, addresses: ["10.0.0.5", "192.168.1.30", "10.0.0.6"] }];
-  m.panel.update(s2);
-  assert.equal(sel().value, "192.168.1.30");
-  row().querySelector('[data-action="pair"]').click();
-  await tick();
-  assert.equal(cmds(m, "pair_with").at(-1).args.endpoint.value, "192.168.1.30:24832");
-});
-
-test("fokus pemilih alamat mengikuti kandidat yang sama walau urutan berubah", async () => {
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
-  try {
-    const s = base();
-    const a = { name: "A", source: "lan", addresses: ["10.0.0.1", "10.0.0.2"], paired_hint: false };
-    const b = { name: "B", source: "lan", addresses: ["10.0.0.3", "10.0.0.4"], paired_hint: false };
-    s.candidates = [a, b];
-    const m = await open(s);
-    m.panel.showAddDevice();
-    const selOf = (name) => m.root.querySelectorAll("[data-cand-id]").find((r) => r.getAttribute("data-cand-id").startsWith(`lan|${name}|`)).querySelector('[data-action="address"]');
-    m.root.ownerDocument.activeElement = selOf("A");
-    const s2 = structuredClone(s);
-    s2.candidates = [b, a];
-    m.panel.update(s2);
-    assert.ok(focused.at(-1) === selOf("A"), "fokus tetap pada kandidat A");
-  } finally {
-    delete Element.prototype.focus;
-  }
-});
-
-test("fokus Pasangkan tidak berpindah ke kandidat lain bernama sama saat daftar berubah", async () => {
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
-  try {
-    const s = base();
-    const lap = (ip) => ({ name: "laptop", source: "lan", addresses: [ip], paired_hint: false });
-    s.candidates = [lap("100.64.0.1"), lap("100.64.0.2"), lap("100.64.0.3")];
-    const m = await open(s);
-    m.panel.showAddDevice();
-    const pairOf = (ip) => m.root.querySelectorAll("[data-cand-id]").find((r) => r.getAttribute("data-cand-id").endsWith(`|${ip}`))?.querySelector('[data-action="pair"]');
-    m.root.ownerDocument.activeElement = pairOf("100.64.0.2");
-    const s2 = structuredClone(s);
-    s2.candidates = [lap("100.64.0.2"), lap("100.64.0.3")]; // kandidat pertama offline
-    m.panel.update(s2);
-    assert.ok(focused.at(-1) === pairOf("100.64.0.2"), "fokus tetap pada kandidat 100.64.0.2");
-    const s3 = structuredClone(s);
-    s3.candidates = [lap("100.64.0.3")]; // kandidat terfokus hilang
-    m.panel.update(s3);
-    assert.equal(focused.at(-1).getAttribute("id"), "dev-h-cand", "bukan kandidat lain bernama sama");
-  } finally {
-    delete Element.prototype.focus;
-  }
-});
-
-test("fokus pada judul Perangkat terdekat bertahan pada snapshot berikutnya", async () => {
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
-  try {
-    const s = base();
-    const lap = (ip) => ({ name: "laptop", source: "lan", addresses: [ip], paired_hint: false });
-    s.candidates = [lap("100.64.0.1"), lap("100.64.0.2")];
-    const m = await open(s);
-    m.panel.showAddDevice();
-    const pair = m.root.querySelectorAll("[data-cand-id]").find((r) => r.getAttribute("data-cand-id").endsWith("|100.64.0.1")).querySelector('[data-action="pair"]');
-    m.root.ownerDocument.activeElement = pair;
-    const s2 = structuredClone(s);
-    s2.candidates = [lap("100.64.0.2")];
-    m.panel.update(s2);
-    m.panel.update(structuredClone(s2)); // snapshot identik berikutnya
-    const heading = m.root.ownerDocument.activeElement;
-    assert.equal(heading.getAttribute("id"), "dev-h-cand");
-    assert.ok(m.root.contains(heading), "judul yang terfokus adalah elemen yang sedang tampil");
-  } finally {
-    delete Element.prototype.focus;
-  }
-});
-
-test("fokus pemilih alamat bertahan saat perangkat yang sama mendapat alamat tambahan", async () => {
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
-  try {
-    const s = base();
-    s.candidates = [{ name: "Laptop", source: "lan", addresses: ["10.0.0.5", "192.168.1.30"], paired_hint: false }];
-    const m = await open(s);
-    m.panel.showAddDevice();
-    const sel = () => q(m, '[data-candidate="0"] [data-action="address"]');
-    m.root.ownerDocument.activeElement = sel();
-    const s2 = structuredClone(s);
-    s2.candidates[0].addresses = ["10.0.0.5", "192.168.1.30", "10.0.0.6"];
-    m.panel.update(s2);
-    assert.ok(focused.at(-1) === sel(), "fokus tetap pada pemilih alamat perangkat itu");
-  } finally {
-    delete Element.prototype.focus;
-  }
 });
 
 test("fokus Kendalikan pindah ke kontrol aktif di baris yang sama saat izin dicabut", async () => {
@@ -2132,8 +2033,7 @@ test("pemulihan fokus melewati kontrol di rincian tertutup", async () => {
     const m = await open(s);
     // Konfirmasi Lupakan dibiarkan terbuka, lalu rincian ditutup tanpa menjawab.
     q(m, `[data-peer="${P3}"] [data-action="forget"]`).click();
-    const det = q(m, `[data-peer="${P3}"] details`);
-    det.removeAttribute("open");
+
     m.root.ownerDocument.activeElement = q(m, `[data-peer="${P3}"] [data-action="focus"]`);
     const s2 = structuredClone(s);
     s2.peers[0].their_perms.control = false;
@@ -2147,25 +2047,15 @@ test("pemulihan fokus melewati kontrol di rincian tertutup", async () => {
 
 test("transfer and clipboard progress preserve the actual device controls during a click", async () => {
   const s = base();
-  s.pairing = { open_until: null };
-  s.candidates = [{ name: "Laptop", source: "lan", addresses: ["10.0.0.5", "192.168.1.30"], paired_hint: false }];
   const m = await open(s);
-  const sel = q(m, '[data-candidate="0"] [data-action="address"]');
   const permission = q(m, '[data-perm="control"]');
   const link = q(m, '[data-connection]');
-  const pairing = q(m, '[data-action="pairing-open"]');
   const s2 = structuredClone(s);
   s2.transfers = (s2.transfers ?? []).map((t) => ({ ...t, done: (t.done ?? 0) + 1 }));
   s2.clipboard.status = "sending";
   m.panel.update(s2);
   assert.ok(q(m, '[data-perm="control"]') === permission);
   assert.ok(q(m, '[data-connection]') === link);
-  assert.ok(pairing && q(m, '[data-action="pairing-open"]') === pairing);
-  assert.ok(q(m, '[data-candidate="0"] [data-action="address"]') === sel, "elemen pemilih (dan menunya) dipertahankan");
-  const s3 = structuredClone(s2);
-  s3.candidates[0].addresses.push("10.0.0.6");
-  m.panel.update(s3);
-  assert.ok(q(m, '[data-candidate="0"] [data-action="address"]') !== sel, "daftar alamat berubah: dibangun ulang");
 });
 
 test("galat saat baris status tergulir keluar layar tampil sebagai pemberitahuan, diumumkan sekali", async () => {
@@ -2176,9 +2066,9 @@ test("galat saat baris status tergulir keluar layar tampil sebagai pemberitahuan
   status.getBoundingClientRect = () => ({ top: -486, bottom: -466 }); // tergulir ke atas
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 9, ok: false, peer: null, why: "target_window_closed" });
   assert.equal(seen.length, 1);
-  assert.match(seen[0][0], /Allow pairing/);
+  assert.match(seen[0][0], /isn’t accepting requests/);
   assert.equal(status.getAttribute("aria-live"), "off", "baris status tidak ikut mengumumkan");
-  assert.match(status.textContent, /Allow pairing/);
+  assert.match(status.textContent, /isn’t accepting requests/);
   // Terlihat lagi: hanya baris status (live) yang dipakai.
   status.getBoundingClientRect = () => ({ top: 40, bottom: 60 });
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 10, ok: false, peer: null, why: "closed" });
@@ -2207,7 +2097,7 @@ test("visibilitas status memakai irisan wadah gulir dan viewport; diukur sesudah
   status.getBoundingClientRect = () => ({ top: -314, bottom: -294 });
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 9, ok: false, peer: null, why: "target_window_closed" });
   assert.equal(seen.length, 1);
-  assert.match(seen[0][0], /Allow pairing/);
+  assert.match(seen[0][0], /isn’t accepting requests/);
   // Baris status kosong tidak tampil (0 × 0); sesudah teks ditulis ia terlihat: tanpa pemberitahuan,
   // diumumkan lewat baris status. Pemberitahuan percobaan sebelumnya ditarik.
   main.getBoundingClientRect = () => ({ top: 10, bottom: 552 });
@@ -2238,33 +2128,6 @@ test("baris status yang hanya terlihat sebagian dianggap tidak terlihat", async 
 });
 
 // ---- audit UI/UX 3 ----
-test("koneksi masuk mati: Allow pairing nonaktif dengan alasannya dan Open Settings membuka Pengaturan", async () => {
-  const s = base();
-  s.me.listening = false;
-  s.pairing = { open_until: null, attempts_left: 0, closed_reason: null };
-  const shown = [];
-  const m = await open(s, { show: (p) => shown.push(p) });
-  const win = q(m, '[data-section="pairing-window"]');
-  const allow = win.querySelector('[data-action="pairing-open"]');
-  const note = win.querySelector('[data-field="listening-off"]');
-  assert.ok(allow.hasAttribute("disabled"));
-  assert.match(note.textContent, /Incoming connections are off/);
-  assert.equal(allow.getAttribute("aria-describedby"), note.getAttribute("id"));
-  allow.click();
-  await tick();
-  assert.equal(cmds(m, "pairing_open").length, 0);
-  win.querySelector('[data-action="settings"]').click();
-  assert.deepEqual(shown, ["settings"]);
-  // Koneksi masuk dinyalakan lagi: tombol aktif, tanpa jalan pintas dan tanpa rujukan ke catatan yang hilang.
-  m.panel.update({ ...s, me: { ...s.me, listening: true } });
-  const again = win.querySelector('[data-action="pairing-open"]');
-  assert.equal(again.hasAttribute("disabled"), false);
-  assert.ok(!again.getAttribute("aria-describedby"));
-  assert.ok(!win.querySelector('[data-action="settings"]'));
-  assert.ok(!win.querySelector('[data-field="listening-off"]'));
-  m.panel.unmount();
-});
-
 test("Devices shows only the reported receiver and leaves session recovery to the shell", async () => {
   const s = localState();
   const m = await open(s, { os: "macos" });
@@ -2279,7 +2142,7 @@ test("Devices shows only the reported receiver and leaves session recovery to th
   assert.equal(focus(P3).textContent, "Receiving input");
   m.panel.update({ ...s, focus: base().focus });
   assert.equal(focus(P3).textContent, "Broadcast · Mouse & keyboard");
-  assert.ok(!focus(P2), "disconnected device does not receive a broadcast");
+  assert.ok(!focus(P2), "disconnected computer does not receive a broadcast");
   assert.ok(!q(m, '[data-action="focus-local"]'));
   assert.equal(cmds(m, "focus_set").length, 0);
   m.panel.unmount();
@@ -2291,7 +2154,7 @@ test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belu
   s.settings.shared_pointer = true;
   const m = await open(s, { os: "macos" });
   const note = q(m, '[data-role="pointer-note"]');
-  assert.match(note.textContent, /Connect a compatible device/);
+  assert.match(note.textContent, /Connect a compatible computer/);
   s.peers[0].caps.push("shared_pointer");
   s.peers[0].their_perms.control = true;
   s.backends = { session:"macos", caps:["control_target"] };
@@ -2304,7 +2167,7 @@ test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belu
   m.panel.update({ ...s, pointer_on: s.peers[0].id });
   assert.ok(note.hidden, "shell announces the receiver once");
   const linux = await open({ ...s, backends: { session: "x11" } }, { os: "linux" });
-  assert.match(linux.root.querySelector('[data-hint="controller"]').textContent, /to use your mouse and keyboard on another device/);
+  assert.match(linux.root.querySelector('[data-hint="controller"]').textContent, /to use your mouse and keyboard on another computer/);
   m.panel.unmount(); linux.panel.unmount();
 });
 
@@ -2331,14 +2194,14 @@ test("Devices labels remote control for the exact target and route while retaini
   s.support = [{os: p.os, role: "target", feature: "inject", route: p.route.kind, status: "pending-validation"}];
   const m = await open(s);
   const label = () => q(m, `[data-peer="${p.id}"] [data-field="control-support"]`);
-  assert.match(label().textContent, /Unverified on physical devices/);
+  assert.match(label().textContent, /Not yet verified on real computers/);
   assert.ok(q(m, `[data-peer="${p.id}"] [data-state="pending"]`));
   s.support[0].status = "passed";
   m.panel.update(s);
   assert.ok(label() === null);
   p.route.kind = "tailscale";
   m.panel.update(s);
-  assert.match(label().textContent, /Unverified/);
+  assert.match(label().textContent, /Not yet verified/);
   m.panel.unmount();
 });
 
@@ -2359,45 +2222,19 @@ test("success, decline and Escape return keyboard focus after pairing", async ()
   });
 });
 
-test("Add device exposes discovery without accepting connections and can be addressed repeatedly", () => withDom(async (focused) => {
-  const s = localState();
-  s.pairing = {};
-  const shown = [];
-  const m = await open(s, { os: "macos", show: (...args) => shown.push(args) });
-  const add = q(m, '[data-action="add-device"]');
-  const area = q(m, '[id="dev-add"]');
-  assert.ok(area.hidden);
-  add.click();
-  assert.ok(!area.hidden && focused.at(-1) === q(m, '[data-candidate="0"] [data-action="pair"]'));
-  assert.equal(add.getAttribute("aria-expanded"), "true");
-  assert.ok(m.panel.showAddDevice() === focused.at(-1) && !area.hidden);
-  assert.equal(cmds(m, "pairing_open").length + cmds(m, "pair_with").length, 0);
-  s.candidates = [];
-  s.os_permissions.local_network = "denied";
-  m.panel.update(s);
-  assert.ok(m.panel.showAddDevice() === q(m, '[id="dev-h-cand"]'));
-  q(m, '[data-action="connect-address"]').click();
-  q(m, '[data-action="network-permission"]').click();
-  q(m, '[data-action="network"]').click();
-  assert.deepEqual(shown, [["connect", { manual: true }], ["onboarding"], ["connect"]]);
-  add.click();
-  assert.ok(area.hidden && focused.at(-1) === add);
-  m.panel.unmount();
-}));
-
 test("Devices resolves peer and both clipboard permission shortcuts by stable identity", async () => {
   const s = localState();
   s.peers[1].name = s.peers[0].name;
   const m = await open(s);
-  const a = q(m, `[data-peer="${P3}"]`), b = q(m, `[data-peer="${P2}"]`);
-  assert.ok(m.panel.showDevice(P2) === b.querySelector('[data-action="connect"]'));
-  assert.ok(!b.querySelector("details").hasAttribute("open") && !a.querySelector("details").hasAttribute("open"));
+  const row = id => q(m, `[data-peer="${id}"]`);
+  assert.ok(m.panel.showDevice(P2) === row(P2).querySelector('[data-action="connect"]'));
+  assert.equal(m.panel.page, P2);
   for (const direction of ["read", "write"]) {
-    assert.ok(m.panel.showClipboardPermission(P2, direction) === b.querySelector(`[data-perm="clip_${direction}"]`));
-    assert.ok(b.querySelector("details").hasAttribute("open") && !a.querySelector("details").hasAttribute("open"));
+    assert.ok(m.panel.showClipboardPermission(P2, direction) === row(P2).querySelector(`[data-perm="clip_${direction}"]`));
+    assert.ok(!row(P2).hidden && row(P3).hidden);
   }
-  assert.ok(m.panel.showDevice(P3) === a.querySelector("summary"));
-  assert.ok(a.querySelector("details").hasAttribute("open"));
+  assert.ok(m.panel.showDevice(P3) === q(m, '[id="dev-h-peers"]'));
+  assert.equal(m.panel.page, P3);
   assert.ok(m.panel.showDevice("removed") === q(m, '[id="dev-h-peers"]'));
   assert.equal(cmds(m, "peer_set_perms").length + cmds(m, "focus_set").length, 0);
   m.panel.unmount();
@@ -2439,17 +2276,17 @@ for (const initiator of [true, false]) {
     const none = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false };
     const m = await open(s, { os: "macos" });
     const e = prompt({ initiator });
-    m.ipc.emit(PAIRING, e);
+    asked(m, e);
     const summary = () => q(m, '[id="dev-pair-summary"]').textContent;
     const pick = key => q(m, `[data-preset="${key}"]`).click();
     const expected = (selected, make = false) => {
       assert.deepEqual(flags(m, "data-dperm"), { ...none, ...selected, ...(initiator ? { make_controller: make } : {}) });
     };
     expected({});
-    assert.match(summary(), /without granting access/);
+    assert.match(summary(), /Nothing is selected/);
     pick("control");
     expected({ control: !initiator }, initiator);
-    assert.match(summary(), initiator ? /other paired devices/ : /Office PC to control this computer/);
+    assert.match(summary(), initiator ? /other paired computers/ : /Office PC to control this computer/);
     pick("shared");
     expected({ control: true });
     assert.match(summary(), /both computers/);
@@ -2473,16 +2310,19 @@ for (const initiator of [true, false]) {
     assert.match(summary(), /clipboard/);
     pick("files");
     expected({ control: !initiator, ...text, broadcast: true }, initiator);
-    pick("none");
+    pick("control");
+    pick("text");
+    custom.checked = false;
+    custom.dispatch("change");
     expected({});
     pick("files");
     expected(initiator ? { files_send: true } : { files_receive: true });
     assert.match(summary(), initiator ? /send files to Office PC/ : /send files to this computer/);
     assert.doesNotMatch(summary(), /clipboard|control|broadcast/);
-    m.ipc.emit(PAIRING, e); // repeated event for the same attempt preserves the choice
+    asked(m, e); // repeated event for the same attempt preserves the choice
     assert.equal(q(m, '[data-preset="files"]').getAttribute("aria-pressed"), "true");
     assert.equal(cmds(m, "pairing_confirm").length, 0);
-    q(m, '[data-action="pair-accept"]').click();
+    approve(m);
     pick("control");
     assert.deepEqual(cmds(m, "pairing_confirm").map(c => c.args), [{
       attempt: 3, accept: true, make_controller: false, perms: { ...none, [initiator ? "files_send" : "files_receive"]: true },
@@ -2498,9 +2338,9 @@ test("one request carries all three features even when this computer already con
   s.me.controller = true;
   s.peers = [];
   const m = await open(s, { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  asked(m, prompt({ initiator: true, supports_requests: true }));
   for (const key of ["control", "files", "text"]) q(m, `[data-preset="${key}"]`).click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   const { request, perms, make_controller } = cmds(m, "pairing_confirm")[0].args;
   assert.deepEqual(request, { control: true, clipboard: true, files: true, shared_pointer: false });
   assert.equal(make_controller, false);
@@ -2514,7 +2354,7 @@ test("review is bound to the current code, requires explicit consent and can be 
   const m = await open(s, { os: "windows" });
   const e = prompt({ supports_requests: true });
   const review = { type: "pairing_review", attempt: e.attempt, request: { control: true, clipboard: true, files: true, shared_pointer: false } };
-  m.ipc.emit(PAIRING, e);
+  asked(m, e);
   m.ipc.emit(PAIRING, { ...review, attempt: 99 });
   const accept = () => q(m, '[data-action="pair-accept"]');
   assert.equal(accept().disabled, true);
@@ -2523,10 +2363,13 @@ test("review is bound to the current code, requires explicit consent and can be 
   assert.equal(qa(m, "[data-preset]").length, 0);
   m.ipc.emit(PAIRING, review);
   assert.equal(q(m, '[data-field="code"]').textContent, e.code);
-  assert.deepEqual(flags(m, "data-dperm"), { control: true, broadcast: false, clip_write: true, clip_read: false, files_send: false, files_receive: true });
-  q(m, '[data-preset="text"]').click();
+  // A request is shown, never selected. Each person allows access themselves.
+  assert.ok(Object.values(flags(m, "data-dperm")).every(v => !v));
+  assert.deepEqual(qa(m, "[data-preset]").map(b => b.getAttribute("aria-label")),
+    ["Mouse & keyboard", "Clipboard", "Files"].map(label => `${label} from Office PC to ${s.me.name}, requested`));
+  for (const key of ["control", "files"]) q(m, `[data-preset="${key}"]`).click();
   m.ipc.emit(PAIRING, review);
-  m.ipc.emit(PAIRING, e);
+  asked(m, e);
   assert.equal(cmds(m, "pairing_confirm").length, 0);
   assert.equal(cmds(m, "peer_set_perms").length, 0);
   assert.doesNotMatch(q(m, '[id="dev-pair-summary"]').textContent, /clipboard/);
@@ -2541,12 +2384,13 @@ test("review is bound to the current code, requires explicit consent and can be 
 test("waiting can be declined, manual review stays empty and Linux never substitutes classic control", async () => {
   for (const request of [undefined, null, { control: false, shared_pointer: true, clipboard: false, files: false }]) {
     const m = await open(localState(), { os: "linux" });
-    m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+    asked(m, prompt({ supports_requests: true }));
     if (request !== undefined) {
       m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
-      assert.equal(q(m, '[data-preset="none"]').getAttribute("aria-pressed"), "true");
+      assert.ok(Object.values(flags(m, "data-dperm")).every(v => !v));
       assert.ok(!q(m, '[data-preset="shared"]'));
-      assert.ok(!q(m, '[data-action="pair-accept"]').disabled);
+      assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
+      assert.ok(!q(m, '[data-action="pair-none"]').hidden);
     }
     q(m, '[data-action="pair-reject"]').click();
     const { accept, perms } = cmds(m, "pairing_confirm")[0].args;
@@ -2558,7 +2402,7 @@ test("waiting can be declined, manual review stays empty and Linux never substit
 
 test("Linux shared pointer warning stays accurate after an explicit control grant", async () => {
   const m = await open(localState(), { os: "linux" });
-  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  asked(m, prompt({ supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
   const control = q(m, '[data-dperm="control"]');
   assert.equal(control.checked, false);
@@ -2567,7 +2411,7 @@ test("Linux shared pointer warning stays accurate after an explicit control gran
   const warning = q(m, '[role="dialog"] [aria-live="assertive"]').textContent;
   assert.equal(warning, "Shared pointer isn’t supported on this computer.");
   assert.match(q(m, '[id="dev-pair-summary"]').textContent, /Allow Office PC to control this computer/);
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   assert.equal(cmds(m, "pairing_confirm")[0].args.perms.control, true);
   m.panel.unmount();
 });
@@ -2577,7 +2421,7 @@ test("when only the receiver remembers the peer, it compares the request without
   const saved = s.peers[0].my_perms;
   Object.assign(saved, { control: true, broadcast: true, files_receive: false });
   const m = await open(s);
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   const accept = () => q(m, '[data-action="pair-accept"]');
   assert.ok(accept().disabled);
   accept().click();
@@ -2587,7 +2431,7 @@ test("when only the receiver remembers the peer, it compares the request without
   assert.match(comparison("saved"), /Mouse & keyboard.*Receive broadcasts/);
   assert.doesNotMatch(comparison("saved"), /Receive files/);
   assert.deepEqual(flags(m, "data-dperm"), saved);
-  q(m, '[data-preset="none"]').click();
+  for (const input of qa(m, "[data-dperm]")) if (input.checked) { input.checked = false; input.dispatch("change"); }
   q(m, '[data-preset="files"]').click();
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
   assert.equal(comparison("requested"), "Receive files");
@@ -2606,24 +2450,24 @@ test("a repeat initiator sends selected features without forwarding reverse gran
     control: true, broadcast: true, clip_read: false, clip_write: true, files_send: false, files_receive: true,
   });
   const m = await open(s);
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
   q(m, '[data-preset="files"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   const { request, perms } = cmds(m, "pairing_confirm")[0].args;
   assert.deepEqual(request, { control: false, clipboard: false, files: true, shared_pointer: false });
   assert.deepEqual(perms, { ...s.peers[0].my_perms, files_send: true });
   m.panel.unmount();
 });
 
-test("a Pair only request and a manual confirmation preserve saved access until the user decides", async () => {
+test("a request without access and a manual confirmation preserve saved access until the user decides", async () => {
   for (const request of [{}, null]) {
     const s = localState();
     const m = await open(s);
-    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+    asked(m, prompt({ fingerprint: P3, supports_requests: true }));
     m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
     assert.deepEqual(flags(m, "data-dperm"), s.peers[0].my_perms);
     const requested = q(m, '[data-field="requested"]')?.textContent;
-    assert.equal(requested, request ? "Pair only" : undefined);
+    assert.equal(requested, request ? "No access" : undefined);
     assert.equal(cmds(m, "pairing_confirm").length, 0);
     q(m, '[data-action="pair-reject"]').click();
     assert.equal(cmds(m, "pairing_confirm")[0].args.accept, false);
@@ -2635,7 +2479,7 @@ test("a saved control grant keeps the shared pointer guidance on repeat pairing"
   const s = localState();
   s.peers[0].my_perms.control = true;
   const m = await open(s, { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
   assert.equal(q(m, '[data-field="requested"]').textContent, "Shared pointer");
   assert.equal(q(m, '[data-preset="shared"]').getAttribute("aria-pressed"), "true");
@@ -2651,7 +2495,7 @@ test("the first snapshot resolves saved permissions even when review arrives bef
       const m = await open(s);
       m.panel.update(null);
       const review = { type: "pairing_review", attempt: 3, request: { files: true } };
-      m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+      asked(m, prompt({ fingerprint: P3, supports_requests: true }));
       if (early) m.ipc.emit(PAIRING, review);
       assert.equal(q(m, '[data-action="pair-accept"]').disabled, true);
       m.panel.update(s);
@@ -2660,9 +2504,10 @@ test("the first snapshot resolves saved permissions even when review arrives bef
       if (known) {
         assert.deepEqual(actual, s.peers[0].my_perms);
         assert.equal(q(m, '[data-field="requested"]').textContent, "Receive files");
-        assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces this device/);
+        assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces the access saved/);
       } else {
-        assert.deepEqual(Object.keys(actual).filter(k => actual[k]), ["files_receive"]);
+        assert.ok(Object.values(actual).every(v => !v));
+        assert.deepEqual(qa(m, "[data-preset]").map(b => b.getAttribute("data-preset")), ["files"]);
       }
       assert.equal(cmds(m, "pairing_confirm").length, 0);
       m.panel.unmount();
@@ -2673,9 +2518,9 @@ test("the first snapshot resolves saved permissions even when review arrives bef
 test("partial approval reports unavailable features alongside the actual next step", async () => {
   const s = localState();
   const m = await open(s, { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  asked(m, prompt({ initiator: true, supports_requests: true }));
   for (const key of ["shared", "text", "files"]) q(m, `[data-preset="${key}"]`).click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   s.settings.shared_pointer = false;
   const peer = s.peers[0];
   peer.my_perms = cmds(m, "pairing_confirm")[0].args.perms;
@@ -2698,7 +2543,7 @@ test("partial approval reports unavailable features alongside the actual next st
   assert.match(message(), /hasn’t allowed mouse and keyboard control/);
   peer.their_perms.control = peer.their_perms.clip_write = true;
   m.panel.update(s);
-  assert.match(message(), /Turn on “Share one pointer.*on this computer/);
+  assert.match(message(), /Turn on “Shared pointer.*on this computer/);
   assert.doesNotMatch(message(), /hasn’t allowed/);
   m.panel.unmount();
 });
@@ -2713,10 +2558,10 @@ test("shared pointer guides both new computers to Settings, then identifies whic
     const m = await open({ ...s, peers: [] }, {
       os: initiator ? "windows" : "macos", show: (...args) => shown.push(args),
     });
-    m.ipc.emit(PAIRING, prompt({ initiator, fingerprint: P3, supports_requests: true }));
-    if (initiator) q(m, '[data-preset="shared"]').click();
-    else m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
-    q(m, '[data-action="pair-accept"]').click();
+    asked(m, prompt({ initiator, fingerprint: P3, supports_requests: true }));
+    if (!initiator) m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+    q(m, '[data-preset="shared"]').click();
+    approve(m);
     const peer = s.peers[0];
     peer.my_perms = cmds(m, "pairing_confirm")[0].args.perms;
     peer.their_perms.control = true;
@@ -2725,14 +2570,14 @@ test("shared pointer guides both new computers to Settings, then identifies whic
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
     const next = q(m, '[data-section="after-pairing"]');
     const message = () => next.querySelector("p").textContent;
-    assert.match(message(), /Turn on “Share one pointer across devices” in Settings on both computers/);
+    assert.match(message(), /Turn on “Shared pointer” in Settings on both computers/);
     assert.ok(q(m, '[data-hint="controller"]').closest("[hidden]"));
     assert.ok(!next.querySelector('[data-action="next-permissions"]'));
     next.querySelector('[data-action="next-settings"]').click();
     assert.deepEqual(shown, [["settings", { sharedPointer: true }]]);
     s.settings.shared_pointer = true;
     m.panel.update(s);
-    assert.match(message(), /On Office PC, check.*Settings.*input permissions/);
+    assert.match(message(), /On Office PC, check.*Settings.*system permissions/);
     assert.ok(!next.querySelector('[data-action="next-settings"]'));
     peer.caps.push("shared_pointer");
     m.panel.update(s);
@@ -2772,7 +2617,7 @@ test("pairing again waits for a pending revocation to reach the saved snapshot",
   const input = q(m, `[data-peer="${P3}"] [data-perm="control"]`);
   input.checked = false;
   input.dispatch("change");
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
   complete();
   await tick();
@@ -2786,7 +2631,7 @@ test("pairing again waits for a pending revocation to reach the saved snapshot",
 
 test("restoring an incoming shared pointer grant keeps its mode and never adds other shortcuts", async () => {
   const m = await open(localState(), { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  asked(m, prompt({ supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
   assert.ok(!q(m, '[data-preset="control"]'));
   const control = q(m, '[data-dperm="control"]');
@@ -2823,7 +2668,7 @@ test("only a complete comparison can offer an approval or replace a valid dialog
 test("a malformed permission review never enables consent or consumes the valid review", async t => {
   const m = await open(localState());
   t.after(() => m.panel.unmount());
-  m.ipc.emit(PAIRING, prompt({ fingerprint: "b".repeat(64), supports_requests: true }));
+  asked(m, prompt({ fingerprint: "b".repeat(64), supports_requests: true }));
   const review = request => m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
   const accept = () => q(m, '[data-action="pair-accept"]');
   for (const bad of [undefined, true, 0, "", [], { files: "true" }, { control: 1 },
@@ -2835,21 +2680,21 @@ test("a malformed permission review never enables consent or consumes the valid 
   assert.equal(cmds(m, "pairing_confirm").length, 0);
   review({ control: false, clipboard: false, shared_pointer: false, files: true });
   assert.ok(!accept().disabled);
-  assert.ok(q(m, '[data-dperm="files_receive"]').checked);
+  assert.ok(q(m, '[data-preset="files"]'));
   assert.equal(cmds(m, "pairing_confirm").length, 0);
 });
 
 test("a known fingerprint preserves prior grants, never a name or short device code", async () => {
   const s = localState();
   const m = await open(s, { os: "linux" });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  asked(m, prompt({ fingerprint: P3 }));
   assert.deepEqual(flags(m, "data-dperm"), s.peers[0].my_perms);
-  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces this device/);
+  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces the access saved/);
   assert.ok(!q(m, '[data-preset="shared"]'));
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
-  m.ipc.emit(PAIRING, prompt({ attempt: 4, fingerprint: P3.slice(0, 8) }));
+  asked(m, prompt({ attempt: 4, fingerprint: P3.slice(0, 8) }));
   assert.ok(!q(m, '[role="dialog"]'));
-  m.ipc.emit(PAIRING, prompt({ attempt: 5, name: s.peers[0].name }));
+  asked(m, prompt({ attempt: 5, name: s.peers[0].name }));
   assert.ok(q(m, '[role="dialog"]'));
   assert.ok(Object.values(flags(m, "data-dperm")).every(v => !v));
   m.panel.unmount();
@@ -2860,9 +2705,9 @@ test("Files only waits for the matching peer after confirmation and opens Sharin
   s.peers = [];
   const shown = [];
   const m = await open(s, { os: "macos", show: panel => shown.push(panel) });
-  m.ipc.emit(PAIRING, prompt({ initiator: true }));
+  asked(m, prompt({ initiator: true }));
   q(m, '[data-preset="files"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   q(m, '[data-action="pair-close"]').click();
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 4, ok: true, peer: P2 });
   const next = q(m, '[data-section="after-pairing"]');
@@ -2892,15 +2737,15 @@ test("Files only waits for the matching peer after confirmation and opens Sharin
 test("post-pair guidance follows confirmed permission edits in both directions", async () => {
   const s = localState();
   const m = await open(s, { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
-  q(m, '[data-preset="none"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt({ fingerprint: P3 }));
+  assert.match(q(m, '[id="dev-pair-none"]').textContent, /removes the access saved/);
+  q(m, '[data-action="pair-none"]').click();
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
   const next = q(m, '[data-section="after-pairing"]');
   const message = () => next.querySelector("p").textContent;
-  assert.match(message(), /Checking permissions/, "the old session still grants control");
+  assert.match(message(), /Checking access/, "the old session still grants control");
   m.panel.update({ ...s, clipboard: { paused: true } });
-  assert.match(message(), /Checking permissions/, "an unrelated update still carries the previous permissions");
+  assert.match(message(), /Checking access/, "an unrelated update still carries the previous permissions");
   s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
   m.panel.update({ ...s, controlled_by: { peer: P3, broadcast: false } });
   assert.match(message(), /Waiting for the previous control session/);
@@ -2916,9 +2761,9 @@ test("post-pair guidance follows confirmed permission edits in both directions",
     const input = q(m, `[data-peer="${P3}"] [data-perm="${key}"]`);
     input.checked = checked;
     input.dispatch("change");
-    assert.match(message(), /Checking permissions/);
+    assert.match(message(), /Checking access/);
     m.panel.update(s);
-    assert.match(message(), /Checking permissions/, "unrelated state cannot confirm an edit");
+    assert.match(message(), /Checking access/, "unrelated state cannot confirm an edit");
     s.peers[0].my_perms = cmds(m, "peer_set_perms").at(-1).args.perms;
     m.panel.update(s);
     assert.match(message(), status);
@@ -2934,9 +2779,10 @@ test("a Mac receiving control needs Accessibility but can leave Input Monitoring
   s.os_permissions = { accessibility: "granted", post_events: "granted", listen_events: "denied" };
   const shown = [];
   const m = await open({ ...s, peers: [] }, { os: "macos", show: (...args) => shown.push(args) });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
-  q(m, '[data-action="pair-accept"]').click();
+  q(m, '[data-preset="control"]').click();
+  approve(m);
   s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
   m.panel.update(s);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
@@ -2963,8 +2809,8 @@ test("a late permission or forget reply cannot hide the reason pairing stopped",
   for (const forget of [true, false]) {
     const s = localState();
     const m = await open(s);
-    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
-    q(m, '[data-action="pair-accept"]').click();
+    asked(m, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
+    approve(m);
     q(m, '[data-action="pair-close"]').click();
     await tick();
     const row = () => q(m, `[data-peer="${P3}"]`);
@@ -2987,10 +2833,11 @@ test("a late permission or forget reply cannot hide the reason pairing stopped",
 test("revoking a grant from the mouse and keyboard preset ends the incoming trial", async () => {
   const s = localState();
   const m = await open(s, { os: "windows" });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, initiator: false }));
-  q(m, '[data-preset="none"]').click();
+  for (const key in s.peers[0].my_perms) s.peers[0].my_perms[key] = false;
+  m.panel.update(structuredClone(s));
+  asked(m, prompt({ fingerprint: P3, initiator: false }));
   q(m, '[data-preset="control"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
   m.panel.update(s);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
@@ -3009,12 +2856,12 @@ test("an independent broadcast choice explains the control prerequisite without 
   const s = localState();
   s.me.controller = false;
   const m = await open({ ...s, peers: [] }, { os: "macos" });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  asked(m, prompt({ fingerprint: P3 }));
   const broadcast = q(m, '[data-dperm="broadcast"]');
   broadcast.checked = true;
   broadcast.dispatch("change");
   assert.match(q(m, '[id="dev-pair-summary"]').textContent, /Broadcast also needs/i);
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   const saved = cmds(m, "pairing_confirm")[0].args.perms;
   assert.ok(saved.broadcast && !saved.control);
   s.peers = [{ ...s.peers[0], my_perms: saved }];
@@ -3027,14 +2874,93 @@ test("an independent broadcast choice explains the control prerequisite without 
   m.panel.unmount();
 });
 
+test("after pairing, one question places the new computer before the first trial", () => withDom(async focused => {
+  const s = controlReadyState();
+  s.peers[0].their_perms.control = true;
+  const shown = [], placed = [];
+  let side = "right", finish;
+  const sides = ["left", "right", "above", "below"].map(name => ({ side: name, taken: name === "above" ? "Office Linux" : null }));
+  const m = await open(s, {
+    os: "windows", show: (...args) => shown.push(args),
+    sideChoices: id => id === P3 ? { side, sides } : null,
+    placeDevice: (id, to) => { placed.push([id, to]); return new Promise(resolve => { finish = resolve; }); },
+  });
+  asked(m, prompt({ initiator: true }));
+  q(m, '[data-preset="control"]').click();
+  approve(m);
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(structuredClone(s));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const next = q(m, '[data-section="after-pairing"]');
+  const text = () => next.querySelector("p").textContent;
+  const button = action => next.querySelector(`[data-action="${action}"]`);
+  assert.match(text(), /Where is Office PC/);
+  assert.ok(!next.querySelector("[data-crossing]"), "the trial waits for the position");
+  assert.equal(button("place-right").getAttribute("aria-pressed"), "true");
+  assert.match(button("place-above").getAttribute("aria-label"), /occupied by Office Linux/);
+  button("place-above").click();
+  assert.equal(placed.length, 0);
+  button("place-left").click();
+  button("place-below").click();
+  assert.deepEqual(placed, [[P3, "left"]]);
+  assert.equal(button("place-left").getAttribute("aria-busy"), "true");
+  assert.ok(focused.at(-1) === button("place-left"));
+  m.doc.activeElement = button("place-left");
+  side = "left";
+  finish(true);
+  await tick();
+  assert.match(text(), /Updating the screen edges/, "the old edge must not be offered as the trial");
+  s.layout.doc.devices[1].x = -1;
+  m.panel.update(structuredClone(s));
+  assert.ok(button("trial-done"));
+  // Changing the position asks again, and choosing the same side needs no write.
+  button("next-position").click();
+  assert.match(text(), /Where is Office PC/);
+  button("place-left").click();
+  assert.ok(button("trial-done"));
+  button("next-position").click();
+  button("place-below").click();
+  finish(false);
+  await tick();
+  assert.match(text(), /Where is|wasn’t saved/);
+  assert.equal(placed.length, 2);
+  assert.equal(cmds(m, "focus_set").length + cmds(m, "layout_apply").length, 0);
+  m.panel.unmount();
+}));
+
+test("the position question can be skipped and follows the display editor", async () => {
+  const s = controlReadyState();
+  s.peers[0].their_perms.control = true;
+  let choices = null;
+  const m = await open(s, { os: "windows", sideChoices: () => choices, placeDevice: async () => true });
+  asked(m, prompt({ initiator: true }));
+  q(m, '[data-preset="control"]').click();
+  approve(m);
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(structuredClone(s));
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const next = q(m, '[data-section="after-pairing"]');
+  const button = action => next.querySelector(`[data-action="${action}"]`);
+  assert.ok(button("trial-done"), "several displays go straight to the trial");
+  // The display editor receives the same snapshot after this panel.
+  choices = { side: "right", sides: [{ side: "left", taken: null }, { side: "right", taken: null }] };
+  m.panel.syncPlacement();
+  assert.ok(button("place-right"));
+  button("place-skip").click();
+  assert.ok(button("trial-done"));
+  m.panel.syncPlacement();
+  assert.ok(button("trial-done"));
+  m.panel.unmount();
+});
+
 test("a first control trial requires a real route and never generates input", async () => {
   const s = localState();
   s.peers[0].their_perms.control = true;
   const shown = [];
   const m = await open(s, { os: "macos", show: (panel, opts) => shown.push(opts ? [panel, opts.device ?? opts.inputRoles] : panel) });
-  m.ipc.emit(PAIRING, prompt({ initiator: true }));
+  asked(m, prompt({ initiator: true }));
   q(m, '[data-preset="control"]').click();
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
   m.panel.update(s);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
@@ -3092,7 +3018,7 @@ test("first pairing offers classic control first and labels shared pointer as an
   s.me.controller = false;
   const m = await open(s, { os: "windows" });
   t.after(() => m.panel.unmount());
-  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  asked(m, prompt({ initiator: true, supports_requests: true }));
   assert.equal(q(m, "[data-preset]").getAttribute("data-preset"), "control");
   const shared = q(m, '[data-preset="shared"]');
   const classic = q(m, '[data-preset="control"]');
@@ -3329,7 +3255,7 @@ test("Finder can send and receive cross-screen without enabling instant edge sen
   const hint = () => row.querySelector('[data-field="edge-hint"]').textContent;
   assert.match(hint(), /off.*left edge/i);
   assert.doesNotMatch(hint(), /Drag from Finder/);
-  assert.match(row.querySelector('[data-action="drag-permissions"]').textContent, /Review Mac permissions/);
+  assert.match(row.querySelector('[data-action="drag-permissions"]').textContent, /Open System permissions/);
   assert.ok(!row.querySelector('[data-option="edge_send"]'));
   for (const key of ["cross_screen", "allow_drop"]) {
     const input = row.querySelector('[data-option="' + key + '"]');
@@ -3366,42 +3292,6 @@ test("Windows explains when the connected Mac needs a newer build", async () => 
   m.panel.unmount();
 });
 
-test("Nearby devices supports search across transports without changing pairing targets", async t => {
-  const s = base();
-  s.peers = [];
-  s.candidates = Array.from({ length: 23 }, (_, i) => ({
-    source: "lan", name: "Studio", addresses: [`192.168.20.${i + 1}`],
-  }));
-  s.candidates.push({ name: "Head office", source: "ble", ble_id: "station-123", addresses: [] });
-  const m = await open(s);
-  t.after(() => m.panel.unmount());
-  const search = q(m, '[data-action="search-nearby"]');
-  const next = q(m, '[data-action="next-nearby"]');
-  const rows = () => qa(m, "[data-candidate]");
-  assert.equal(rows().length, 10);
-  const old = q(m, '[data-candidate="0"] [data-action="pair"]');
-  next.click();
-  next.click();
-  assert.equal(rows().length, 4);
-  assert.equal(next.getAttribute("aria-disabled"), "true");
-  next.click();
-  old.click();
-  search.value = "STATION-123";
-  search.dispatch("input");
-  assert.equal(rows().length, 1);
-  assert.equal(q(m, '[data-candidate="23"] [data-field="name"]').textContent, "Head office");
-  q(m, '[data-candidate="23"] [data-action="pair"]').click();
-  await tick();
-  assert.deepEqual(cmds(m, "pair_with").map(c => c.args.endpoint), [{ type: "ble", value: "station-123" }]);
-  search.dispatch("keydown", { key: "Escape" });
-  assert.equal(rows().length, 10);
-  next.click();
-  next.click();
-  m.panel.update({ ...s, candidates: s.candidates.slice(0, 12) });
-  assert.equal(rows().length, 2);
-  assert.equal(rows()[0].getAttribute("data-candidate"), "10");
-});
-
 test("the displayed review clock follows the current attempt and starts after the request arrives", async t => {
   const now = 1795949950000;
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
@@ -3413,7 +3303,7 @@ test("the displayed review clock follows the current attempt and starts after th
   s.pairing = { open_until: now + 2000, attempts_left: 1, awaiting_decision: true,
     incoming_review: { attempt: 2, until: now + 30000 } };
   m.panel.update(s);
-  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  asked(m, prompt({ supports_requests: true }));
   assert.ok(timer().hidden);
   t.mock.timers.tick(6000);
   s.pairing.open_until = null;
@@ -3444,19 +3334,19 @@ test("outgoing review time disappears on confirmation and does not apply to the 
   const m = await open(s);
   t.after(() => m.panel.unmount());
   const timer = () => q(m, '[data-field="review-time"]');
-  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  asked(m, prompt({ initiator: true, supports_requests: true }));
   assert.equal(timer().hidden, false);
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   assert.ok(timer().hidden);
   await tick();
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
-  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true, attempt: 4 }));
+  asked(m, prompt({ initiator: true, supports_requests: true, attempt: 4 }));
   assert.ok(timer().hidden);
 });
 
 const saveErrorFor = (m, id) => q(m, '[data-peer="' + id + '"] [data-field="save-error"]')?.textContent ?? "";
 
-for (const [group, section] of [["permission", "Permissions"], ["file", "Quick file transfers"], ["option", "Keyboard"]]) {
+for (const [group, section] of [["permission", "Access"], ["file", "File shortcuts"], ["option", "Connection and keyboard"]]) {
   for (const ok of [false, true]) {
     test("a late save error is separate from the pairing outcome " + group + " " + ok, async t => {
       const { m, s, saves, edit, box, apply, expire } = await unconfirmedChange(t, group);
@@ -3464,8 +3354,9 @@ for (const [group, section] of [["permission", "Permissions"], ["file", "Quick f
       m.ctx.notify = (text, opts) => { seen.push({ text, opts }); return seen.length; };
       m.ctx.dismiss_notice = id => removed.push(id);
       edit(true);
-      m.ipc.emit(PAIRING, prompt({ name: "Visitor" }));
-      q(m, ok ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+      asked(m, prompt({ name: "Visitor" }));
+      if (ok) approve(m);
+      else q(m, '[data-action="pair-reject"]').click();
       await tick();
       m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok,
         ...(ok ? { peer: prompt().fingerprint } : { why: "rejected" }) });
@@ -3570,8 +3461,8 @@ test("a re-pair retires a local save error without hiding its own result", async
   saves[0].reject({ message: "Grant failed" });
   await tick();
   assert.match(saveErrorFor(m, P3), /Grant failed/);
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
-  q(m, '[data-action="pair-accept"]').click();
+  asked(m, prompt({ fingerprint: P3 }));
+  approve(m);
   await tick();
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
   m.panel.update(structuredClone(s));
@@ -3724,7 +3615,7 @@ test("forget never offers another removal on an unreadable snapshot without chec
   action("check-settings").click();
   await tick();
   remove();
-  assert.equal(sent.length, 2, "a fresh confirmation can retry once the device is known to be paired");
+  assert.equal(sent.length, 2, "a fresh confirmation can retry once the computer is known to be paired");
 });
 
 test("forget drops a delayed read and its warning when unmounted", async t => {
@@ -3745,8 +3636,8 @@ test("forget drops a delayed read and its warning when unmounted", async t => {
 });
 
 test("forget keeps keyboard focus on a safe action while pending and after removal", t => withDom(async focused => {
-  const { m, action, row, s } = await removalCase(t);
-  row().querySelector("details").setAttribute("open", "");
+  const { m, action, s } = await removalCase(t);
+  m.panel.showDevice(P3);
   m.doc.activeElement = action("forget");
   action("forget").click();
   assert.ok(focused.at(-1) === action("forget-cancel"));
@@ -3782,7 +3673,7 @@ for (const group of ["permission", "file", "option"]) {
       t.mock.timers.tick(700);
       await tick();
       update();
-      assert.ok(warning(), "a refresh from a different device is not proof either");
+      assert.ok(warning(), "a refresh from a different computer is not proof either");
       assert.equal(saves.length, 2);
       t.mock.timers.tick(800);
 
@@ -3823,7 +3714,7 @@ for (const group of ["permission", "file", "option"]) {
       await expire();
       assert.equal(saves.length, 3);
       assert.ok(!box().checked && !box().disabled && !warning());
-      assert.ok(saveErrorFor(m, P2), "the unrelated device error remains visible");
+      assert.ok(saveErrorFor(m, P2), "the unrelated computer error remains visible");
     });
   }
 }
@@ -4059,8 +3950,8 @@ for (const readable of [true, false]) {
     sent[0].reject({ code: "gagal_simpan", message: "private-path" });
     await tick();
     const detail = row().querySelector('[data-field="save-error"]').textContent;
-    assert.match(detail, /could not forget.*access.*storage.*write permissions/i);
-    assert.match(status(), /storage.*write permissions/i);
+    assert.match(detail, /could not forget.*access.*storage.*write access/i);
+    assert.match(status(), /storage.*write access/i);
     assert.doesNotMatch(status(), /private-path/);
     assert.equal(!!box().disabled, !readable);
     assert.equal(sent.length, 1);
@@ -4068,7 +3959,7 @@ for (const readable of [true, false]) {
   });
 }
 
-for (const focus of ["check-settings", "last device", "add-device"]) {
+for (const focus of ["check-settings", "last computer"]) {
   test("late removal restores focus and announces the verified result " + focus, t => withDom(async focused => {
     const { m, s, row, remove, expire, probe, action, status, sent } = await removalCase(t);
     if (focus !== "check-settings") {
@@ -4084,20 +3975,15 @@ for (const focus of ["check-settings", "last device", "add-device"]) {
     let release;
     probe.read = () => new Promise(resolve => { release = resolve; });
     check.click();
-    if (focus === "add-device") {
-      const add = q(m, '[data-action="add-device"]');
-      assert.ok(!add.hidden);
-      m.doc.activeElement = add;
-    }
     s.peers.shift();
     m.panel.update(structuredClone(s));
     assert.ok(!row());
     assert.ok(focused.at(-1) === q(m, '[id="dev-h-peers"]'));
-    assert.match(status(), /device forgotten/i);
+    assert.match(status(), /computer forgotten/i);
     release();
     sent[0].resolve();
     await tick();
-    assert.match(status(), /device forgotten/i);
+    assert.match(status(), /computer forgotten/i);
     assert.equal(probe.reads, 2);
     assert.equal(sent.length, 1);
   }));
@@ -4113,7 +3999,7 @@ for (const initiator of [false, true]) {
       m.panel.update(structuredClone(s));
       edit(false);
       if (order !== "while waiting") await expire();
-      m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator }));
+      asked(m, prompt({ fingerprint: P3, supports_requests: true, initiator }));
       const review = () => {
         if (!initiator) m.ipc.emit(PAIRING, {
           type: "pairing_review", attempt: 3, request: { control: true, clipboard: true },
@@ -4158,14 +4044,14 @@ for (const field of ["control", "files_receive", "broadcast", "clip_write"]) {
     const m = await open(s, { os: "windows" });
     t.after(() => m.panel.unmount());
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+    asked(m, prompt({ fingerprint: P3, supports_requests: true }));
     m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
     const accept = () => q(m, '[data-action="pair-accept"]');
     const old = accept();
     s.peers[0].my_perms[field] = false;
     m.panel.update(structuredClone(s));
     assert.equal(flags(m, "data-dperm")[field], false);
-    assert.match(q(m, '[data-field="access-note"]').textContent, /permissions changed/i);
+    assert.match(q(m, '[data-field="access-note"]').textContent, /access changed/i);
     old.click();
     accept().click();
     assert.equal(cmds(m, "pairing_confirm").length, 0);
@@ -4183,14 +4069,14 @@ test("an open comparison keeps deliberate changes when the saved group is unchan
   s.peers[0].my_perms.control = true;
   const m = await open(s);
   t.after(() => m.panel.unmount());
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  asked(m, prompt({ fingerprint: P3 }));
   const permission = q(m, '[data-dperm="control"]');
   permission.checked = false;
   permission.dispatch("change");
   m.panel.update(structuredClone(s));
   assert.ok(q(m, '[data-dperm="control"]') === permission);
   assert.equal(permission.checked, false);
-  q(m, '[data-action="pair-accept"]').click();
+  approve(m);
   const [{ args }] = cmds(m, "pairing_confirm");
   assert.equal(args.perms.control, false);
   assert.deepEqual(args.before, s.peers[0].my_perms);
@@ -4203,18 +4089,18 @@ test("repeat pairing retires an outdated approval even when the result event is 
   t.after(() => m.panel.unmount());
   await remount(m, s, { ...NOOPS, pairing_confirm: () => { throw { code: "settings_conflict" }; } });
   const request = prompt({ fingerprint: P3 });
-  m.ipc.emit(PAIRING, request);
+  asked(m, request);
   const button = q(m, '[data-action="pair-accept"]');
   button.click();
   await tick();
   assert.ok(!q(m, '[data-action="pair-accept"]'));
-  assert.match(q(m, "[data-device-status]").textContent, /permissions changed.*pair again/i);
-  m.ipc.emit(PAIRING, request);
+  assert.match(q(m, "[data-device-status]").textContent, /access changed.*pair again/i);
+  asked(m, request);
   button.click();
   await tick();
   assert.ok(!q(m, '[data-action="pair-accept"]'));
   assert.equal(cmds(m, "pairing_confirm").length, 1);
-  m.ipc.emit(PAIRING, { ...request, attempt: 4 });
+  asked(m, { ...request, attempt: 4 });
   assert.ok(q(m, '[data-action="pair-accept"]'));
 });
 
@@ -4224,7 +4110,7 @@ test("repeat pairing never applies the request as a default if the saved peer di
   const m = await open(s);
   t.after(() => m.panel.unmount());
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  asked(m, prompt({ fingerprint: P3, supports_requests: true }));
   m.panel.update({ ...s, peers: [] });
   m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true, files: true } });
   assert.ok(!Object.values(flags(m, "data-dperm")).some(Boolean));

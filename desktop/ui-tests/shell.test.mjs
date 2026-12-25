@@ -271,12 +271,71 @@ test("Keyboard navigation skips hidden views and moves focus without activating 
   view("settings").focus();
   view("onboarding").hidden = true;
   move("ArrowRight");
-  assert.equal(doc.activeElement, view("connect"));
+  assert.equal(doc.activeElement, view("settings/input"));
+  move("ArrowRight");
+  assert.equal(doc.activeElement, view("settings/network"), "the hidden permissions tab is skipped");
+  nav("home").click();
+  view("home").focus();
+  view("devices").hidden = true;
+  move("ArrowRight");
+  assert.equal(doc.activeElement, view("layout"));
   move("Home");
-  assert.equal(doc.activeElement, view("settings"));
+  assert.equal(doc.activeElement, view("home"));
   move("End");
   assert.equal(doc.activeElement, view("connect"));
+  assert.ok(visible("home"));
+});
+
+test("Menu shortcuts open each menu, are named on it and give way to everything else", async t => {
+  const { env, shell, doc, visible } = await boot(undefined, { noTransfers: true });
+  t.after(() => shell.stop());
+  for (const b of doc.querySelectorAll("[data-nav]")) b.focus = () => { doc.activeElement = b; };
+  const nav = name => doc.querySelector(`[data-nav="${name}"]`);
+  const mac = shell.ctx.os === "macos";
+  const mod = mac ? { metaKey: true } : { ctrlKey: true };
+  const press = (event) => {
+    let handled = false;
+    doc.dispatch("keydown", { isTrusted: true, ...event, preventDefault() { handled = true; } });
+    return handled;
+  };
+  const menus = ["home", "transfer", "broadcast", "settings"];
+  for (const [i, name] of [...menus.entries()].reverse()) {
+    const label = `${mac ? "Cmd" : "Ctrl"} + ${i + 1}`;
+    assert.ok(nav(name).getAttribute("data-tooltip").startsWith(label));
+    assert.ok(nav(name).getAttribute("aria-keyshortcuts").startsWith(`${mac ? "Meta" : "Control"}+${i + 1}`));
+    assert.ok(press({ ...mod, code: `Digit${i + 1}`, key: String(i + 1) }));
+    assert.ok(visible(name), name);
+    assert.ok(doc.activeElement === nav(name), "focus leaves the panel that was hidden");
+  }
+  assert.ok(press({ ...mod, code: "Comma", key: "," }));
   assert.ok(visible("settings"));
+  assert.match(nav("settings").getAttribute("data-tooltip"), / or (?:Ctrl|Cmd) \+ ,$/);
+
+  const home = { code: "Digit1", key: "1" };
+  for (const [why, event] of [
+    ["no modifier", home], ["the other modifier", { ...home, ...(mac ? { ctrlKey: true } : { metaKey: true }) }],
+    ["AltGr", { ...home, ctrlKey: true, altKey: true }], ["Shift", { ...home, ...mod, shiftKey: true }],
+    ["an input method", { ...home, ...mod, isComposing: true }], ["an input method in WebKit", { ...home, ...mod, keyCode: 229 }],
+    ["a held key", { ...home, ...mod, repeat: true }], ["a handled key", { ...home, ...mod, defaultPrevented: true }],
+    ["another digit", { ...mod, code: "Digit5", key: "5" }],
+  ]) {
+    assert.ok(!press(event), why);
+    assert.ok(visible("settings"), why);
+  }
+  // An older version could save this as the return shortcut. That one wins.
+  const settings = { ...env.raw.state.settings, chord: { ctrl: !mac, alt: false, shift: false, meta: mac, key: "Digit1" } };
+  env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [], settings });
+  assert.ok(!press({ ...home, ...mod }));
+  env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [] });
+  doc.querySelector("[data-sidebar]").setAttribute("inert", "");
+  assert.ok(!press({ ...home, ...mod }), "the menus are blocked during a restart");
+  doc.querySelector("[data-sidebar]").removeAttribute("inert");
+  // The pairing dialog keeps its question on screen.
+  env.ipc.emit(env.ipc.EVENTS.pairing, env.raw.events.event_pairing_prompt);
+  assert.ok(visible("devices"));
+  const focused = doc.activeElement;
+  press({ ...mod, code: "Digit2", key: "2" });
+  assert.ok(visible("devices") && doc.activeElement === focused);
 });
 
 test("Success messages expire independently without clearing a pending transfer notice", async t => {
@@ -497,7 +556,7 @@ function visiblePairingText(root) {
 }
 
 test("an incomplete prompt cannot suppress recovery or an explicit close", async t => {
-  const { devices, calls, emit, peer } = await pairingWorkspace(t, (_, send, prompt) =>
+  const { devices, calls, emit, peer, doc } = await pairingWorkspace(t, (_, send, prompt) =>
     send({ ...prompt, code: "" }), {
     pairing: { awaiting_decision: true }, commands: {
       pairing_refresh(_, deliver, prompt) { deliver({ ...prompt, fingerprint: "" }); },
@@ -505,7 +564,7 @@ test("an incomplete prompt cannot suppress recovery or an explicit close", async
   });
   assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, 1);
   assert.equal(!!devices.querySelector('[role="dialog"]'), false);
-  assert.ok(devices.querySelector('[data-action="pairing-close"]'));
+  assert.ok(doc.querySelector('[data-panel="connect"]').querySelector('[data-action="pairing-close"]'));
   emit(peer);
   assert.ok(devices.querySelector('[role="dialog"]'));
   assert.equal(calls.filter(c => c.cmd === "pairing_confirm").length, 0);
@@ -531,17 +590,23 @@ test("a missing outgoing comparison cannot close a separate receiving window", a
     pairing: { awaiting_decision: true, outgoing_review: { attempt: 4, until: Date.now() + 55000 } },
     commands: { pairing_refresh() {} },
   });
-  for (const panel of ["home", "devices", "connect"]) {
+  for (const [panel, link] of [["home", "pairing-active"], ["devices", "add-device"]]) {
     assert.ok(shell.show(panel));
     const root = doc.querySelector(`[data-panel="${panel}"]`);
-    const close = root.querySelector('[data-action="pairing-close"]');
-    assert.ok(!close || close.closest("[hidden]"), panel);
-    assert.match(visiblePairingText(root), /code is unavailable.*Reopen/i, panel);
+    assert.ok(!root.querySelector('[data-action="pairing-close"]'), panel);
+    const review = root.querySelector(`[data-action="${link}"]`);
+    assert.ok(!review.closest("[hidden]"), panel);
+    assert.match(review.textContent, /Review/, panel);
+    review.click();
+    const connect = doc.querySelector('[data-panel="connect"]');
+    assert.ok(!connect.hidden, panel);
+    assert.ok(connect.querySelector('[data-action="pairing-close"]').closest("[hidden]"));
+    assert.match(visiblePairingText(connect), /code is unavailable.*Reopen/i, panel);
   }
-  assert.ok(!calls.some(c => ["pairing_close", "pairing_confirm"].includes(c.cmd)));
+  assert.ok(!calls.some(c => ["pairing_open", "pairing_close", "pairing_confirm"].includes(c.cmd)));
 });
 
-for (const panel of ["home", "devices", "connect"]) {
+for (const [panel, link] of [["home", "pairing-active"], ["devices", "add-device"], ["connect"]]) {
   test("a paired workspace can retrieve a missing outgoing code from " + panel, async t => {
     let release;
     const delay = new Promise(resolve => { release = resolve; });
@@ -556,7 +621,9 @@ for (const panel of ["home", "devices", "connect"]) {
     });
     assert.equal(reads, 1);
     assert.ok(shell.show(panel));
-    const root = doc.querySelector(`[data-panel="${panel}"]`);
+    if (link) doc.querySelector(`[data-panel="${panel}"]`).querySelector(`[data-action="${link}"]`).click();
+    const root = doc.querySelector('[data-panel="connect"]');
+    assert.ok(!root.hidden);
     assert.match(visiblePairingText(root), /code is unavailable/i);
     const close = root.querySelector('[data-action="pairing-close"]');
     assert.ok(!close || close.closest("[hidden]"));
@@ -576,6 +643,16 @@ for (const panel of ["home", "devices", "connect"]) {
     assert.ok(!calls.some(c => ["pairing_close", "pairing_confirm", "pairing_open", "pair_with"].includes(c.cmd)));
   });
 }
+
+// Step 1 compares the code. The access choices follow once it matches.
+const matched = devices => { devices.querySelector('[data-action="pair-match"]')?.click(); return devices; };
+const approve = devices => {
+  const accept = matched(devices).querySelector('[data-action="pair-accept"]');
+  (accept.getAttribute("aria-disabled") === "true" ? devices.querySelector('[data-action="pair-none"]') : accept).click();
+};
+const filesRequested = devices => /requested/.test(matched(devices)
+  .querySelector('[data-preset="files"]')?.getAttribute("aria-label") ?? "");
+const canDecide = devices => !matched(devices).querySelector('[data-action="pair-accept"]').disabled;
 
 function liveComparison(attempt, incoming, waiting = false) {
   const review = { attempt, until: Date.now() + 110000 };
@@ -609,7 +686,8 @@ for (const incoming of [true, false]) {
       snapshot(both);
       assert.equal(reads, 1);
       if (outcome !== "expired") {
-        dialog().querySelector(`[data-action="pair-${outcome === "accept" ? "accept" : "reject"}"]`).click();
+        if (outcome === "accept") approve(devices);
+        else dialog().querySelector('[data-action="pair-reject"]').click();
       }
       emit({ type: "pairing_result", attempt: 12, ok: outcome === "accept",
         why: outcome === "expired" ? "expired" : "rejected", peer: "b".repeat(64) });
@@ -619,7 +697,7 @@ for (const incoming of [true, false]) {
       await new Promise(setImmediate);
       assert.equal(reads, 2);
       assert.equal(dialog()?.getAttribute("data-attempt"), "11");
-      assert.ok(!dialog().querySelector('[data-action="pair-accept"]').disabled);
+      assert.ok(canDecide(devices));
       assert.deepEqual(calls.filter(c => c.cmd === "pairing_confirm").map(c => [c.args.attempt, c.args.accept]),
         outcome === "expired" ? [] : [[12, outcome === "accept"]]);
     });
@@ -678,8 +756,9 @@ for (const incoming of [true, false]) {
         const old = dialog().querySelector('[data-action="pair-reject"]');
         deliverComparison(emit, peer, 42, incoming);
         old.click();
-        assert.equal(dialog().querySelector('[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
-        dialog().querySelector('[data-action="pair-accept"]').click();
+        assert.equal(dialog().querySelector('[data-action="pair-match"]').getAttribute("aria-disabled"), "true");
+        dialog().querySelector('[data-action="pair-match"]').click();
+        assert.ok(!dialog().querySelector('[data-action="pair-accept"]'));
       } else if (!startup) {
         deliverComparison(emit, peer, 42, incoming);
         deliverComparison(emit, peer, 41, !incoming);
@@ -694,9 +773,11 @@ for (const incoming of [true, false]) {
       await new Promise(setImmediate);
       assert.equal(dialog()?.getAttribute("data-attempt"), "42");
       assert.ok(doc.activeElement === choice);
-      if (incoming) assert.ok(dialog().querySelector('[data-dperm="files_receive"]').checked);
+      // A code that replaced another one is held for a moment.
+      const held = dialog().querySelector('[data-action="pair-match"]').hasAttribute("aria-disabled");
+      if (incoming && !held) assert.ok(filesRequested(devices));
       assert.deepEqual(answers(), []);
-      choice.click();
+      dialog().querySelector('[data-action="pair-reject"]').click();
       remaining = true;
       emit({ type: "pairing_result", attempt: 42, ok: false, why: "rejected" });
       snapshot(older);
@@ -704,7 +785,7 @@ for (const incoming of [true, false]) {
       await new Promise(setImmediate);
       assert.equal(dialog()?.getAttribute("data-attempt"), "41");
       assert.deepEqual(answers(), [[42, false]]);
-      if (!incoming) assert.ok(dialog().querySelector('[data-dperm="files_receive"]').checked);
+      if (!incoming) assert.ok(filesRequested(devices));
       assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length,
         startup || order === "snapshot first" ? 2 : 1);
     });
@@ -731,7 +812,8 @@ for (const preferred of [1, 2, 3, "1", null]) {
     }
     assert.ok(doc.activeElement === choice);
     assert.equal(dialog()?.getAttribute("data-attempt"), String(target));
-    assert.equal(!!dialog().querySelector('[data-action="pair-accept"]').disabled, target === 2);
+    if (target === 2) assert.ok(!canDecide(devices));
+    else assert.equal(dialog().getAttribute("data-step"), "code");
     assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, target === 1 ? 1 : 0);
     assert.ok(!calls.some(c => c.cmd === "pairing_confirm"));
   });
@@ -742,7 +824,7 @@ for (const incoming of [false, true]) {
     const first = { awaiting_decision: true, ...liveComparison(31, !incoming) };
     const both = { ...first, ...liveComparison(32, incoming) };
     let reads = 0;
-    const { devices, calls, snapshot, shell } = await pairingWorkspace(t, (_, send, peer) =>
+    const { devices, calls, snapshot, shell, doc } = await pairingWorkspace(t, (_, send, peer) =>
       deliverComparison(send, peer, 31, !incoming), {
       pairing: first,
       commands: { pairing_refresh(_, send, peer) {
@@ -756,10 +838,7 @@ for (const incoming of [false, true]) {
     await new Promise(setImmediate);
     assert.equal(reads, 1);
     assert.ok(!dialog());
-    assert.ok(shell.show("devices", true));
-    const reload = devices.querySelector('[data-action="pairing-retry"]');
-    assert.ok(reload && !reload.closest("[hidden]"));
-    reload.click();
+    checkPairReload(doc, shell).click();
     await new Promise(setImmediate);
     assert.equal(reads, 2);
     assert.equal(dialog()?.getAttribute("data-attempt"), "32");
@@ -818,15 +897,13 @@ for (const failure of ["rejected", "no reply"]) {
       snapshot(state);
       snapshot(state);
       await new Promise(setImmediate);
-      assert.ok(shell.show("devices", true));
-      const reload = devices.querySelector('[data-action="pairing-retry"]');
-      assert.ok(reload && !reload.closest("[hidden]"));
+      const reload = checkPairReload(doc, shell);
       retry = true;
       reload.click();
       await new Promise(setImmediate);
       const dialog = () => devices.querySelector('[role="dialog"]');
       assert.equal(dialog()?.getAttribute("data-attempt"), "61");
-      assert.ok(dialog().querySelector('[data-action="pair-accept"]').disabled);
+      assert.ok(!canDecide(devices));
       emit({ type: "pairing_result", attempt: 61, ok: false, why: "rejected" });
       snapshot({ awaiting_decision: false });
       deliverComparison(emit, peer, 61, true, true);
@@ -864,7 +941,7 @@ test("a confirmed outgoing request keeps its real result after the local decisio
   const { devices, calls, snapshot, emit, peer } = await pairingWorkspace(t);
   deliverComparison(emit, peer, 70, false);
   snapshot({ awaiting_decision: true, ...liveComparison(70, false) });
-  devices.querySelector('[data-action="pair-accept"]').click();
+  approve(devices);
   snapshot({ awaiting_decision: false });
   await new Promise(setImmediate);
   assert.ok(devices.querySelector('[data-action="pair-close"]'));
@@ -879,7 +956,7 @@ for (const mode of ["failure", "no reply"]) {
     test("a lost decline can be recovered explicitly " + mode + " incoming " + incoming, async t => {
       const state = { awaiting_decision: true, ...liveComparison(71, incoming) };
       let fail, reads = 0;
-      const { shell, devices, calls, snapshot, emit, peer } = await pairingWorkspace(t, (_, send, prompt) =>
+      const { shell, devices, calls, snapshot, emit, peer, doc } = await pairingWorkspace(t, (_, send, prompt) =>
         deliverComparison(send, prompt, 71, incoming), {
         pairing: state,
         commands: {
@@ -904,10 +981,9 @@ for (const mode of ["failure", "no reply"]) {
         deliverComparison(emit, peer, 71, incoming);
       }
       assert.ok(!dialog());
-      assert.ok(shell.show("devices", true));
-      const reload = devices.querySelector('[data-action="pairing-retry"]');
-      assert.ok(reload && !reload.closest("[hidden]"));
-      assert.equal(!!devices.querySelector('[data-action="pairing-close"]'), incoming);
+      const reload = checkPairReload(doc, shell);
+      const close = doc.querySelector('[data-panel="connect"]').querySelector('[data-action="pairing-close"]');
+      assert.equal(!close.closest("[hidden]"), incoming);
       assert.equal(reads, 0);
       reload.click();
       await new Promise(setImmediate);
@@ -949,7 +1025,7 @@ test("a decline followed by a lost result cannot strand the outgoing slot", asyn
 
 test("a late lost decline cannot replace the outcome of the next request", async t => {
   let reject;
-  const { devices, calls, peer, emit, snapshot } = await pairingWorkspace(t, null, {
+  const { devices, calls, peer, emit, snapshot, doc } = await pairingWorkspace(t, null, {
     commands: { pairing_confirm: () => new Promise((_, fail) => { reject = fail; }) },
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -966,9 +1042,17 @@ test("a late lost decline cannot replace the outcome of the next request", async
   await new Promise(setImmediate);
   assert.match(devices.querySelector("[data-device-status]").textContent, /expired/);
   assert.equal(calls.filter(c => c.cmd === "pairing_confirm").length, 1);
-  assert.ok(!devices.querySelector('[data-action="pairing-retry"]'));
+  assert.ok(doc.querySelector('[data-panel="connect"]').querySelector('[data-action="pairing-retry"]').hidden);
 });
 
+// Every request starts in Connect a computer, from the list or an address.
+function dialCandidate(doc, shell, name = "") {
+  shell.show("connect", true);
+  const pair = doc.querySelector('[data-panel="connect"]').querySelectorAll('[data-action="pair"]')
+    .find(b => b.getAttribute("aria-label")?.includes(name));
+  pair.click();
+  return pair;
+}
 function dialFromNetwork(doc, shell) {
   shell.show("connect", true);
   const manual = doc.querySelector('[data-panel="connect"]').querySelector('[data-section="manual"]');
@@ -992,7 +1076,7 @@ for (const incoming of [true, false]) {
       await new Promise(setImmediate);
       deliverComparison(emit, peer, 28, incoming);
       snapshot({ awaiting_decision: true, ...liveComparison(28, incoming) });
-      devices.querySelector('[data-action="pair-accept"]').click();
+      approve(devices);
       const key = incoming ? "incoming_result" : "outgoing_status";
       snapshot({ awaiting_decision: false,
         outgoing_status: { attempt: 28, status: "active" },
@@ -1038,12 +1122,12 @@ for (const command of ["early reply", "late reply", "no reply"]) {
     if (command === "late reply") release({ attempt: 34 });
     await new Promise(setImmediate);
     assert.ok(!pair.hasAttribute("aria-disabled"));
-    assert.match(visiblePairingText(manual), /Allow pairing on the other computer/);
+    assert.match(visiblePairingText(manual), /isn’t accepting requests/);
     assert.ok(!calls.some(c => c.cmd === "diagnose"));
     emit({ type: "pairing_result", attempt: 34, ok: true });
     if (command === "no reply") release({ attempt: 34 });
     await new Promise(setImmediate);
-    assert.match(visiblePairingText(manual), /Allow pairing on the other computer/);
+    assert.match(visiblePairingText(manual), /isn’t accepting requests/);
     assert.ok(!devices.querySelector('[role="dialog"]'));
     assert.equal(calls.filter(c => c.cmd === "pair_with").length, 1);
   });
@@ -1130,7 +1214,7 @@ for (const closed of [false, true]) {
       const next = { awaiting_decision: true, ...liveComparison(63, true) };
       deliverComparison(emit, peer, 62, false);
       snapshot({ awaiting_decision: true, ...liveComparison(62, false), outgoing_status });
-      devices.querySelector('[data-action="pair-accept"]').click();
+      approve(devices);
       if (closed) devices.querySelector('[data-action="pair-close"]').click();
       await new Promise(setImmediate);
       emit({ ...peer, attempt: 63, initiator: false, fingerprint: "c".repeat(64) });
@@ -1166,7 +1250,7 @@ test("a slow approval releases on the first idle snapshot after the fallback dea
   const outgoing_status = { attempt: 64, status: "active" };
   deliverComparison(emit, peer, 64, false);
   snapshot({ awaiting_decision: true, ...liveComparison(64, false), outgoing_status });
-  devices.querySelector('[data-action="pair-accept"]').click();
+  approve(devices);
   snapshot({ awaiting_decision: false, outgoing_status });
   await new Promise(setImmediate);
   t.mock.timers.tick(181000);
@@ -1225,7 +1309,7 @@ for (const lateError of [false, true]) {
       outgoing_status: { attempt: 81, status: "active" } };
     deliverComparison(emit, peer, 81, false);
     snapshot(first);
-    devices.querySelector('[data-action="pair-accept"]').click();
+    approve(devices);
     deliverComparison(emit, peer, 82, true);
     snapshot({ ...first, ...liveComparison(82, true) });
     if (lateError) fail(new Error("unavailable"));
@@ -1238,7 +1322,7 @@ for (const lateError of [false, true]) {
     assert.ok(!devices.querySelector('[role="dialog"]'));
     assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, 0);
     if (lateError) {
-      checkPairReload(doc, shell, "devices").click();
+      checkPairReload(doc, shell).click();
       await new Promise(setImmediate);
       assert.equal(devices.querySelector('[role="dialog"]')?.getAttribute("data-attempt"), "81");
     }
@@ -1257,13 +1341,12 @@ for (const channel of ["event", "snapshot"]) {
       const { doc, devices, shell, snapshot, emit, peer, calls } = await pairingWorkspace(t, null, {
         firstUse: true, commands: { pair_with: () => ({ attempt: 101 }), pairing_confirm() {} },
       });
-      shell.show("devices", true);
-      devices.querySelector('[data-action="pair"]').click();
+      dialCandidate(doc, shell);
       await new Promise(setImmediate);
       deliverComparison(emit, { ...peer, name: "Studio Mac" }, 101, false);
       snapshot({ awaiting_decision: true, ...liveComparison(101, false),
         outgoing_status: { attempt: 101, status: "active" } });
-      devices.querySelector('[data-action="pair-accept"]').click();
+      approve(devices);
       await new Promise(setImmediate);
       devices.querySelector('[data-action="pair-close"]').click();
       const other = { ...peer, name: "Backup PC", code: "212349", attempt: 102, initiator: false,
@@ -1305,17 +1388,15 @@ for (const channel of ["event", "snapshot"]) {
 }
 
 for (const index of [0, 1]) {
-  test("an unacknowledged dial from Devices replaces sending text for candidate " + index, async t => {
+  test("an unacknowledged dial replaces sending text for candidate " + index, async t => {
     let resolve;
-    const { devices, calls, shell } = await pairingWorkspace(t, null, {
+    const { doc, calls, shell } = await pairingWorkspace(t, null, {
       firstUse: true, commands: { pair_with: () => new Promise(done => { resolve = done; }) },
     });
-    shell.show("devices", true);
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const button = devices.querySelectorAll('[data-action="pair"]')[index];
-    button.click();
+    const button = dialCandidate(doc, shell, ["Linux Laptop", "Phone"][index]);
     await new Promise(setImmediate);
-    const status = () => devices.querySelector("[data-device-status]").textContent;
+    const status = () => visiblePairingText(doc.querySelector('[data-panel="connect"]'));
     assert.match(status(), /Sending pairing/);
     assert.ok(button.hasAttribute("aria-disabled"));
     t.mock.timers.tick(5001);
@@ -1347,7 +1428,7 @@ test("a detached pairing action cannot dismiss a newer code or submit a second d
     commands: { pairing_confirm: () => new Promise((_, reject) => { fail = reject; }) },
   });
   deliverComparison(emit, peer, 96, false);
-  const accept = devices.querySelector('[data-action="pair-accept"]');
+  const accept = matched(devices).querySelector('[data-action="pair-none"]');
   accept.click();
   const close = devices.querySelector('[data-action="pair-close"]');
   fail(new Error("Unavailable"));
@@ -1361,21 +1442,20 @@ test("a detached pairing action cannot dismiss a newer code or submit a second d
 
 for (const order of ["older first", "newer first"]) {
   test("two approved pairings keep the newest follow-up and both results " + order, async t => {
-    const { devices, shell, emit, peer, calls } = await pairingWorkspace(t, null, {
+    const { doc, devices, shell, emit, peer, calls } = await pairingWorkspace(t, null, {
       firstUse: true, commands: { pair_with: () => ({ attempt: 104 }), pairing_confirm() {} },
     });
-    shell.show("devices", true);
-    devices.querySelector('[data-action="pair"]').click();
+    dialCandidate(doc, shell);
     await new Promise(setImmediate);
-    const approve = () => devices.querySelector('[data-action="pair-accept"]').click();
     const close = () => devices.querySelector('[data-action="pair-close"]').click();
     const result = (attempt, id) => emit({ type: "pairing_result", ok: true, attempt, peer: id.repeat(64) });
     deliverComparison(emit, { ...peer, name: "Original Mac" }, 104, false);
-    approve();
+    approve(devices);
     close();
     emit({ ...peer, attempt: 105, initiator: false, name: "New PC", fingerprint: "c".repeat(64), supports_requests: true });
     emit({ type: "pairing_review", attempt: 105, request: { files: true } });
-    approve();
+    matched(devices).querySelector('[data-preset="files"]').click();
+    approve(devices);
     await new Promise(setImmediate);
     const primary = () => devices.querySelector("[data-device-status]").textContent;
     if (order === "older first") {
@@ -1397,10 +1477,10 @@ for (const order of ["older first", "newer first"]) {
   });
 }
 
-function checkPairReload(doc, shell, panel) {
-  assert.ok(shell.show(panel, true));
-  const button = doc.querySelector('[data-panel="' + panel + '"]').querySelector('[data-action="pairing-retry"]');
-  assert.ok(button && !button.closest("[hidden]"), "Reload is available in " + panel);
+function checkPairReload(doc, shell) {
+  assert.ok(shell.show("connect", true));
+  const button = doc.querySelector('[data-panel="connect"]').querySelector('[data-action="pairing-retry"]');
+  assert.ok(button && !button.closest("[hidden]"));
   assert.equal(button.textContent, "Reload pairing code");
   assert.ok(!button.hasAttribute("aria-busy") && !button.hasAttribute("aria-disabled"));
   return button;
@@ -1434,8 +1514,7 @@ for (const incoming of [false, true]) {
       await new Promise(setImmediate);
       assert.ok(!devices.querySelector('[role="dialog"]'));
       assert.equal(reads, 0);
-      checkPairReload(doc, shell, "connect");
-      checkPairReload(doc, shell, "devices").click();
+      checkPairReload(doc, shell).click();
       await new Promise(setImmediate);
       assert.equal(reads, 1);
       assert.equal(devices.querySelector('[role="dialog"]')?.getAttribute("data-attempt"), "11");
@@ -1489,7 +1568,7 @@ for (const second of [true, false]) {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     snapshot(first);
     await new Promise(setImmediate);
-    const retry = checkPairReload(doc, shell, "devices");
+    const retry = checkPairReload(doc, shell);
     if (second) snapshot({ ...first, ...liveComparison(12, true) });
     else retry.click();
     await new Promise(setImmediate);
@@ -1503,7 +1582,7 @@ for (const second of [true, false]) {
     t.mock.timers.tick(5600);
     await new Promise(setImmediate);
     checkPairReload(doc, shell, "connect");
-    checkPairReload(doc, shell, "devices");
+    checkPairReload(doc, shell);
     assert.equal(calls.filter(c => c.cmd === "pairing_confirm").length, 1);
   });
 }
@@ -1541,7 +1620,7 @@ for (const late of [true, false]) {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     deliverComparison(emit, peer, 53, false);
     snapshot({ awaiting_decision: true, ...liveComparison(53, false) });
-    devices.querySelector('[data-action="pair-accept"]').click();
+    approve(devices);
     snapshot({ awaiting_decision: false });
     await new Promise(setImmediate);
     t.mock.timers.tick(500);
@@ -1564,20 +1643,19 @@ test("a lost review is recovered once without overwriting a local permission cha
     deliverComparison(send, prompt, 7, true, true), {
     pairing: waiting, commands: { pairing_refresh(_, send, prompt) { deliverComparison(send, prompt, 7, true); } },
   });
-  const accept = () => devices.querySelector('[data-action="pair-accept"]');
-  assert.ok(accept().disabled);
+  assert.ok(!canDecide(devices));
   assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, 0);
   const ready = { awaiting_decision: true, ...liveComparison(7, true) };
   snapshot(ready);
   await new Promise(setImmediate);
-  assert.ok(!accept().disabled);
+  assert.ok(canDecide(devices));
   const files = devices.querySelector('[data-dperm="files_receive"]');
-  assert.equal(files.checked, true);
-  files.checked = false;
+  assert.equal(files.checked, false);
+  files.checked = true;
   files.dispatch("change");
   snapshot(ready);
   snapshot({ ...ready, incoming_review: { attempt: 7, until: Date.now() + 50000 } });
-  assert.equal(devices.querySelector('[data-dperm="files_receive"]').checked, false);
+  assert.equal(devices.querySelector('[data-dperm="files_receive"]').checked, true);
   assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, 1);
 });
 
@@ -1660,7 +1738,7 @@ test("an incomplete review can be reloaded inside its dialog without allowing ac
     } },
   });
   const dialog = () => devices.querySelector('[role="dialog"]');
-  assert.ok(dialog().querySelector('[data-action="pair-accept"]').disabled);
+  assert.ok(!canDecide(devices));
   const button = () => dialog().querySelector('[data-action="pairing-retry"]');
   assert.ok(!button() || button().hidden);
   snapshot({ awaiting_decision: true, ...liveComparison(7, true) });
@@ -1675,7 +1753,7 @@ test("an incomplete review can be reloaded inside its dialog without allowing ac
   assert.equal(reads, 2);
   assert.equal(doc.activeElement, dialog());
   assert.ok(!dialog().querySelector('[data-action="pair-accept"]').disabled);
-  assert.equal(dialog().querySelector('[data-dperm="files_receive"]').checked, true);
+  assert.ok(filesRequested(devices));
   assert.ok(!button() || button().hidden);
   assert.ok(!calls.some(c => c.cmd === "pairing_confirm"));
 });
@@ -1686,11 +1764,7 @@ test("a failed manual code reload gives feedback, keeps focus and re-enables the
     pairing: { awaiting_decision: true, ...liveComparison(33, false) },
     commands: { pairing_refresh() { reads++; throw new Error("private IPC failure"); } },
   });
-  assert.ok(shell.show("home"));
-  const home = doc.querySelector('[data-panel="home"]');
-  const buttons = home.querySelectorAll('[data-action="pairing-retry"]');
-  assert.equal(buttons.length, 1);
-  const [button] = buttons;
+  const button = checkPairReload(doc, shell);
   button.focus();
   button.click();
   button.click();
@@ -1720,7 +1794,7 @@ for (const incoming of [true, false]) {
     const dialog = () => devices.querySelector('[role="dialog"]');
     assert.equal(dialog()?.getAttribute("data-attempt"), "12");
     assert.ok(!calls.some(c => c.cmd === "pairing_confirm" || c.cmd === "pairing_refresh"));
-    if (incoming) assert.ok(dialog().querySelector('[data-dperm="files_receive"]').checked);
+    if (incoming) assert.ok(filesRequested(devices));
     remaining = true;
     emit({ type: "pairing_result", attempt: 12, ok: false, why: "expired" });
     snapshot(older);
@@ -1775,8 +1849,9 @@ test("a lost comparison is retrieved only after the pairing listener is ready", 
   assert.equal(calls.filter(c => c.cmd === "pairing_refresh").length, 1);
   const dialog = devices.querySelector('[role="dialog"]');
   assert.ok(dialog && !devices.hidden && doc.activeElement === dialog);
-  assert.ok(devices.querySelector('[data-dperm="files_receive"]').checked);
-  assert.ok(!devices.querySelector('[data-dperm="control"]').checked);
+  assert.ok(filesRequested(devices));
+  assert.ok(!devices.querySelector('[data-preset="control"]'));
+  assert.ok(![...devices.querySelectorAll("[data-dperm]")].some(input => input.checked));
   assert.ok(!calls.some(c => ["pairing_confirm", "pairing_open", "pair_with", "pairing_close"].includes(c.cmd)));
   assert.equal(shell.show("home"), false);
 });
@@ -1800,7 +1875,7 @@ test("a received pairing prompt never triggers another startup comparison", asyn
   assert.ok(!calls.some(c => c.cmd === "pairing_refresh"));
 });
 
-test("a broken comparison can be closed from Home, Devices or Network without answering", async t => {
+test("a broken comparison can be closed in Connect a computer without answering", async t => {
   const { shell, doc, calls } = await pairingWorkspace(t, null, {
     firstUse: true, pairing: { awaiting_decision: true, open_until: null, closed_reason: "expired" },
     commands: { pairing_refresh() { throw new Error("private native error"); } },
@@ -1809,8 +1884,8 @@ test("a broken comparison can be closed from Home, Devices or Network without an
     assert.ok(shell.show(panel));
     const root = doc.querySelector(`[data-panel="${panel}"]`);
     const close = root.querySelector('[data-action="pairing-close"]');
-    assert.ok(close && !close.closest("[hidden]") && !close.disabled, panel);
     assert.doesNotMatch(visiblePairingText(root), /private native error/);
+    assert.equal(!!close && !close.closest("[hidden]") && !close.disabled, panel === "connect", panel);
     if (panel === "connect") { close.click(); close.click(); }
   }
   assert.deepEqual(calls.filter(c => /^(pairing_|pair_with)/.test(c.cmd)).map(c => c.cmd),
@@ -1871,7 +1946,8 @@ for (const [accept, ok, why, message] of [
     manual.querySelector('[data-action="pair"]').click();
     await new Promise(setImmediate);
     emit({ ...peer, initiator: true });
-    devices.querySelector(accept ? '[data-action="pair-accept"]' : '[data-action="pair-reject"]').click();
+    if (accept) approve(devices);
+    else devices.querySelector('[data-action="pair-reject"]').click();
     const status = () => devices.querySelector("[data-device-status]").textContent;
     emit({ type: "pairing_result", attempt: peer.attempt, ok, why });
     const terminal = status();
@@ -1927,9 +2003,10 @@ test("an incoming code and the first review survive workspace startup without au
     send({ type: "pairing_review", attempt, request: { control: true } });
   });
   assert.ok(!devices.hidden && devices.querySelector('[role="dialog"]'));
-  assert.ok(devices.querySelector('[data-dperm="files_receive"]').checked);
-  assert.ok(!devices.querySelector('[data-dperm="control"]').checked);
-  assert.ok(!devices.querySelector('[data-action="pair-accept"]').disabled);
+  assert.ok(filesRequested(devices));
+  assert.ok(!devices.querySelector('[data-preset="control"]'));
+  assert.ok(![...devices.querySelectorAll("[data-dperm]")].some(input => input.checked));
+  assert.ok(canDecide(devices));
   assert.ok(!calls.some(c => ["pairing_confirm", "pairing_open"].includes(c.cmd)));
 });
 
@@ -2005,7 +2082,7 @@ test("Network never starts a blind pairing when Devices is unavailable", async t
 test("losing Devices after approval never declines or submits the same code again", async t => {
   const { shell, devices, calls, emit, peer } = await pairingWorkspace(t);
   emit({ ...peer, initiator: true });
-  devices.querySelector('[data-action="pair-accept"]').click();
+  approve(devices);
   shell.mounted.devices.unmount();
   emit({ ...peer, initiator: true });
   await new Promise(setImmediate);
@@ -2086,13 +2163,42 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
   } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
 });
 
-test("the network shortcut reveals the port editor before focusing it", async t => {
+test("the network shortcut opens the Network page before focusing the port", async t => {
   const { env, shell, doc } = await boot();
   t.after(() => { shell.stop(); env.state.reset(); });
   const port = doc.querySelector('[data-panel="settings"]').querySelector('[data-field="port"]');
-  port.focus = () => { if (port.closest("details")?.open) doc.activeElement = port; };
+  port.focus = () => { if (!port.closest("[data-page]").hidden) doc.activeElement = port; };
   shell.ctx.show("settings", { network: true });
   assert.ok(doc.activeElement === port);
+});
+
+test("Settings pages are tabs, and Back returns to the page that was left", async t => {
+  const { env, shell, doc, visible } = await boot();
+  t.after(() => { shell.stop(); env.state.reset(); });
+  const settings = doc.querySelector('[data-panel="settings"]');
+  const view = name => doc.querySelector(`[data-view="${name}"]`);
+  const page = () => settings.querySelectorAll("[data-page]").filter(p => !p.hidden).map(p => p.getAttribute("data-page")).join();
+  const current = () => doc.querySelectorAll("[data-view]").filter(b => b.hasAttribute("aria-current")).map(b => b.getAttribute("data-view")).join();
+  doc.querySelector('[data-nav="settings"]').click();
+  assert.equal(page(), "general");
+  for (const [name, wanted] of [["settings/input", "input"], ["settings/network", "network"], ["settings/advanced", "advanced"], ["settings", "general"]]) {
+    view(name).click();
+    assert.ok(visible("settings"));
+    assert.equal(page(), wanted);
+    assert.equal(current(), name);
+    assert.equal(view(name).hidden, false);
+  }
+  view("settings/network").click();
+  settings.querySelector('[data-action="open-connect"]').click();
+  assert.ok(visible("connect"));
+  assert.equal(view("settings/network").hidden, true);
+  doc.querySelector("[data-back]").click();
+  assert.ok(visible("settings"));
+  assert.equal(page(), "network");
+  assert.equal(current(), "settings/network");
+  doc.querySelector('[data-nav="home"]').click();
+  doc.querySelector('[data-nav="settings"]').click();
+  assert.equal(page(), "general", "the main menu always starts on General");
 });
 
 test("Wayland help reveals disabled builds and focuses the switch only when it is available", async t => {
@@ -2609,7 +2715,7 @@ test("state recovery after subscription and snapshot failures keeps one listener
     assert.deepEqual(sent, ["focus_set"]);
     doc.activeElement = retry;
     retry.click(); retry.click();
-    assert.match(status.textContent, /checking device status/i);
+    assert.match(status.textContent, /checking status/i);
     assert.equal(retry.getAttribute("aria-busy"), "true");
     assert.ok(!main.hasAttribute("aria-busy"), "the live message stays available during a retry");
     await new Promise(setImmediate);
@@ -2619,7 +2725,7 @@ test("state recovery after subscription and snapshot failures keeps one listener
     assert.ok(!retry.hasAttribute("aria-busy"));
     assert.equal(doc.activeElement, retry);
     retry.click();
-    assert.match(status.textContent, /checking device status/i);
+    assert.match(status.textContent, /checking status/i);
     await new Promise(setImmediate);
     assert.equal(recovery.hidden, true);
     retry.click();
@@ -2792,7 +2898,7 @@ test("session summary follows pointer, recipient, controller and Broadcast acros
     assert.match(summary(), /Controlled by Office/);
     assert.equal(button.textContent, "Take back control");
     send({ focus: { mode: "broadcast", members: [peer] } });
-    assert.equal(summary(), "Broadcasting to 1 device");
+    assert.equal(summary(), "Broadcasting to 1 computer");
     send({ focus: { mode: "local" }, clipboard: { status: "unconfirmed" } });
     assert.ok(session.hidden);
     assert.match(doc.querySelector("[data-clip-status]").textContent, /not confirmed.*before sending again/);
@@ -2822,18 +2928,17 @@ test("Bluetooth shortcuts preserve consent and focus even when a radio failed to
   assert.ok(visible("settings") && doc.activeElement === toggle && !toggle.checked);
   toggle.checked = true;
   toggle.dispatch("change");
-  assert.ok(link.hidden, "a draft is not consent to start a scan");
+  assert.ok(link.hidden, "not before the change is saved");
   render(true);
   assert.ok(!link.hidden);
-  toggle.checked = false;
-  toggle.dispatch("change");
-  assert.ok(link.hidden);
-  assert.match(doc.querySelector('[data-role="ble-hint"]').textContent, /disconnect Bluetooth/);
-  toggle.checked = true;
-  toggle.dispatch("change");
   link.click();
   assert.ok(visible("connect") && doc.activeElement === scan);
-  assert.deepEqual(env.ipc.calls().filter(c => ["settings_set","ble_browse","app_relaunch"].includes(c.cmd)), []);
+  s.peers[0] = { ...s.peers[0], online: true, route: { kind: "ble" } };
+  render(true);
+  assert.match(doc.querySelector('[data-role="ble-hint"]').textContent, /Turning this off disconnects the computer/);
+  // Turning Bluetooth on is the only write. It never starts a search by itself.
+  assert.deepEqual(env.ipc.calls().filter(c => ["settings_set","ble_browse","app_relaunch"].includes(c.cmd)).map(c => c.args),
+    [{ patch: { exp_ble: { before: false, after: true } } }]);
 });
 
 test("Bluetooth startup failure leads to an explicit retry and clears on recovery", async t => {
@@ -3000,7 +3105,7 @@ test("profile recovery keeps a separate review shortcut for each affected panel"
   t.after(() => shell.stop());
   const items = [
     ["profile_layout", "Screen arrangement recovered.", "layout", "Review layout"],
-    ["profile_devices", "Some devices could not be loaded.", "devices", "Review devices"],
+    ["profile_devices", "Some computers could not be loaded.", "devices", "Open Devices"],
     ["profile_settings", "Automatic sharing paused.", "settings", "Review settings"],
   ];
   for (const [code, message] of items) env.ipc.emit("tetituts://notice", { code, message });
@@ -3038,7 +3143,7 @@ test("unusable destination and reset shortcut notices lead to their settings wit
   t.after(() => shell.stop());
   for (const [code, selector] of [
     ["folder_penerimaan", '[data-action="pick-dir"]'],
-    ["shortcut_reset", '[data-field="chord_key"]'],
+    ["shortcut_reset", '[data-action="record-shortcut"]'],
   ]) {
     const target = doc.querySelector(selector);
     target.focus = () => { doc.activeElement = target; };
@@ -3060,8 +3165,8 @@ test("restart checks include drafts outside the current view and an unsent selec
   const name = settings.querySelector('[data-field="name"]');
   name.value = "My new computer";
   name.dispatch("input");
-  await assert.rejects(restart, /save or discard/i);
-  settings.querySelector('[data-action="discard"]').click();
+  await assert.rejects(restart, /save or cancel/i);
+  settings.querySelector('[data-action="cancel-name"]').click();
   const layout = doc.querySelector('[data-panel="layout"]');
   shell.ctx.show("layout");
   layout.querySelector("[data-monitor]").dispatch("keydown", { key: "ArrowDown", shiftKey: true, preventDefault() {} });
@@ -3076,7 +3181,7 @@ test("restart checks include drafts outside the current view and an unsent selec
   await assert.rejects(restart, /selection/i);
   open();
   assert.ok(visible("transfer"));
-  doc.querySelector('[data-fk="send|cancel"]').click();
+  doc.querySelector('[data-fk="send|clear"]').click();
   assert.equal(commands().length, 0);
   await restart().catch(() => {});
   assert.deepEqual(commands().map(c => c.cmd), ["app_relaunch"]);
@@ -3148,10 +3253,7 @@ for (const channel of ["event", "snapshot"]) {
         const { doc, devices, shell, snapshot, emit, peer, calls } = await pairingWorkspace(t, null, {
           firstUse: true, commands: { pair_with: () => ({ attempt: 111 }), pairing_confirm() {} },
         });
-        shell.show("devices", true);
-        const pair = [...devices.querySelectorAll('[data-action="pair"]')]
-          .find(b => b.getAttribute("aria-label")?.includes(name));
-        pair.click();
+        dialCandidate(doc, shell, name);
         await new Promise(setImmediate);
         assert.equal(calls.find(c => c.cmd === "pair_with").args.endpoint.type, transport);
         const outgoing_status = { attempt: 111, status: "active" };
@@ -3201,22 +3303,21 @@ for (const channel of ["event", "snapshot"]) {
   for (const changed of [false, true]) {
     test("a displaced re-pair compares the approved permissions " + channel + " changed " + changed, async t => {
       const known = { ...readRawFixtures().state.peers[0], id: "b".repeat(64), name: "Office PC", my_perms: {} };
-      const { devices, shell, snapshot, emit, peer, calls } = await pairingWorkspace(t, null, {
+      const { doc, devices, shell, snapshot, emit, peer, calls } = await pairingWorkspace(t, null, {
         peers: [known], commands: { pair_with: () => ({ attempt: 115 }), pairing_confirm() {} },
       });
-      shell.show("devices", true);
-      devices.querySelector('[data-action="add-device"]').click();
-      devices.querySelector('[data-action="pair"]').click();
+      dialCandidate(doc, shell);
       await new Promise(setImmediate);
       deliverComparison(emit, { ...peer, name: known.name }, 115, false);
       const outgoing_status = { attempt: 115, status: "active" };
       snapshot({ awaiting_decision: true, ...liveComparison(115, false), outgoing_status });
+      matched(devices);
       if (changed) {
         const box = devices.querySelector('[data-dperm="files_receive"]');
         box.checked = true;
         box.dispatch("change");
       }
-      devices.querySelector('[data-action="pair-accept"]').click();
+      approve(devices);
       await new Promise(setImmediate);
       const answer = calls.find(c => c.cmd === "pairing_confirm").args;
       assert.equal(answer.perms.files_receive, changed);
@@ -3235,7 +3336,7 @@ for (const channel of ["event", "snapshot"]) {
       await new Promise(setImmediate);
       const followup = () => visiblePairingText(devices.querySelector('[data-section="after-pairing"]'));
       if (changed) {
-        assert.match(followup(), /Checking permissions/);
+        assert.match(followup(), /Checking access/);
         known.my_perms = { ...answer.perms };
         snapshot({ outgoing_status: done });
       }
@@ -3253,12 +3354,11 @@ for (const result of ["missing reply", "command failed", "malformed reply", "ear
   test("a stale dial response cannot take over a receiving decision " + result, async t => {
     let resolve, reject;
     const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
-    const { devices, shell, emit, peer, calls, snapshot } = await pairingWorkspace(t, null, {
+    const { doc, devices, shell, emit, peer, calls, snapshot } = await pairingWorkspace(t, null, {
       firstUse: true, commands: { pair_with: () => pending, pairing_confirm() {} },
     });
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    shell.show("devices", true);
-    devices.querySelector('[data-action="pair"]').click();
+    dialCandidate(doc, shell);
     await new Promise(setImmediate);
     deliverComparison(emit, peer, 122, true);
     await new Promise(setImmediate);
@@ -3288,7 +3388,7 @@ for (const result of ["missing reply", "command failed", "malformed reply", "ear
   });
 }
 
-for (const source of ["devices", "connect"]) {
+for (const source of ["list", "address"]) {
   for (const mode of ["late result", "read unavailable", "still active", "event wins", "code wins"]) {
     test("an unanswered outgoing connection checks status without replay " + source + " " + mode, async t => {
       let reads = 0, release, armed = false;
@@ -3308,16 +3408,13 @@ for (const source of ["devices", "connect"]) {
         },
       });
       t.mock.timers.enable({ apis: ["setTimeout"] });
-      if (source === "connect") dialFromNetwork(doc, shell);
-      else {
-        shell.show("devices", true);
-        devices.querySelector('[data-action="pair"]').click();
-      }
+      if (source === "address") dialFromNetwork(doc, shell);
+      else dialCandidate(doc, shell);
       await new Promise(setImmediate);
       assert.equal(calls.filter(c => c.cmd === "pair_with").length, 1);
       armed = true;
       if (mode !== "late result") snapshot(active);
-      const root = source === "devices" ? devices : doc.querySelector('[data-panel="connect"]');
+      const root = doc.querySelector('[data-panel="connect"]');
       const check = () => root.querySelector('[data-action="check-pairing-status"]');
       t.mock.timers.tick(24999);
       await new Promise(setImmediate);
@@ -3362,7 +3459,7 @@ for (const source of ["devices", "connect"]) {
 }
 
 for (const outcome of ["read", "event", "moved", "changed tab"]) {
-  test("Home keeps a visible focus after checking pairing with a saved device " + outcome, async t => {
+  test("Connect a computer keeps a visible focus after checking pairing with a saved device " + outcome, async t => {
     let armed = false, reads = 0, finish;
     const attempt = 126;
     const final = { outgoing_status: { attempt, status: "connection_timeout" } };
@@ -3375,15 +3472,12 @@ for (const outcome of ["read", "event", "moved", "changed tab"]) {
       },
     });
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    shell.show("devices", true);
-    devices.querySelector('[data-action="add-device"]').click();
-    devices.querySelector('[data-action="pair"]').click();
+    dialCandidate(doc, shell);
     await new Promise(setImmediate);
     assert.equal(calls.filter(c => c.cmd === "pair_with").length, 1);
     armed = true;
     snapshot({ outgoing_status: { attempt, status: "active" } });
-    shell.show("home", true);
-    const root = doc.querySelector('[data-panel="home"]');
+    const root = doc.querySelector('[data-panel="connect"]');
     t.mock.timers.tick(25000);
     await new Promise(setImmediate);
     const check = root.querySelector('[data-action="check-pairing-status"]');
@@ -3392,10 +3486,10 @@ for (const outcome of ["read", "event", "moved", "changed tab"]) {
     check.click();
     await new Promise(setImmediate);
     assert.equal(reads, 2);
-    if (outcome === "moved") root.querySelector('[data-action="toggle-clipboard"]').focus();
+    if (outcome === "moved") root.querySelector('[data-field="host"]').focus();
     if (outcome === "changed tab") {
       shell.show("devices", true);
-      devices.querySelector('[data-action="add-device"]').focus();
+      devices.querySelector('[id="dev-h-peers"]').focus();
     }
     const target = doc.activeElement;
     if (outcome === "event") emit({ type: "pairing_result", attempt, ok: false, why: "connection_timeout" });
@@ -3438,7 +3532,7 @@ test("Expiring the last compact transfer shortcut returns focus to the panel pic
   assert.ok(doc.activeElement === field);
 });
 
-for (const name of ["settings", "connect", "onboarding"]) {
+for (const name of ["settings", "onboarding"]) {
   test(`Resolving system permissions keeps an active view and a keyboard destination in ${name}`, async t => {
     const { env, shell, doc, visible } = await boot(undefined, { noTransfers: true });
     t.after(() => shell.stop());
@@ -3464,7 +3558,7 @@ for (const name of ["settings", "connect", "onboarding"]) {
     if (name === "onboarding") {
       permissions.click();
       assert.ok(visible(name));
-      view("connect").click();
+      view("settings").click();
     }
     assert.ok(permissions.hidden);
     const field = doc.createElement("input");

@@ -1,33 +1,25 @@
 import { validPort } from "./addresses.js";
-import { KEY_LABELS } from "./keyboard.js";
+import { chordProblem } from "./keyboard.js";
 import { utf8Length } from "./validation.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 
-/** Port `Chord::is_valid` + aturan desktop (cmd_settings::validate_for): key dikenal dan minimal
- *  satu dari Ctrl, Alt/Option, atau Meta aktif. Shift saja ditolak karena akan memakan ketikan
- *  huruf besar dan simbol di perangkat yang sedang dikendalikan. */
-export function chordValid(chord) {
-  return !!chord && KEY_LABELS.has(chord.key) && ["ctrl", "alt", "meta"].some((m) => chord[m] === true);
-}
-
-/** Validasi Settings (port boleh berupa string dari kontrol). -> { ok, errors: { <bidang>: pesan } } */
-export function validateSettings(s) {
+/** Checks a complete Settings value. The port may still be text from its field.
+ *  The return shortcut is checked more strictly than in the engine (Chord::is_valid),
+ *  which also has to accept shortcuts saved by earlier versions. */
+export function validateSettings(s, os) {
   const errors = {};
   const rawName = typeof s?.name === "string" ? s.name : "";
   const name = rawName.trim();
-  if (!name) errors.name = "Enter a device name.";
+  if (!name) errors.name = "Enter a computer name.";
   else if (/[\p{Cc}\u00ad\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/u.test(rawName)) {
-    errors.name = "Remove control or directional characters from the device name.";
-  } else if (utf8Length(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
+    errors.name = "Remove control or directional characters from the computer name.";
+  } else if (utf8Length(name) > MAX_NAME_BYTES) errors.name = `Keep the computer name to ${MAX_NAME_BYTES} bytes or less.`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
   if (!validPort(port)) errors.port = "Enter a whole number from 1 to 65535 for the port.";
-  if (!chordValid(s?.chord)) {
-    errors.chord = KEY_LABELS.has(s?.chord?.key) && s?.chord?.shift
-      ? "Add Ctrl, Alt/Option, or Cmd/Win. Using Shift alone interferes with typing capital letters."
-      : "Choose Ctrl, Alt/Option, or Cmd/Win, plus one main key.";
-  }
+  const chord = chordProblem(s?.chord, os);
+  if (chord) errors.chord = chord;
   return { ok: Object.keys(errors).length === 0, errors };
 }
 
@@ -45,6 +37,7 @@ function savedValue(field, src) {
   if (field === "receive_dir") return s.receive_dir ?? "";
   if (field === "name") return s.name ?? "";
   if (field === "port") return String(s.port ?? "");
+  if (field === "theme") return s.theme ?? "system"; // Left out of the JSON while it is the default.
   if (field === "chord_key") return s.chord?.key ?? "";
   if (field.startsWith("chord_")) return !!s.chord?.[field.slice(6)];
   if (field.startsWith("exp_")) return !!s.experimental?.[field.slice(4)];
@@ -73,9 +66,10 @@ function normalize(field, value) {
 
 const revision = value => Number.isFinite(value) ? value : null;
 
+// Every setting is saved on its own, so one write never carries another edit.
 // read(field) supplies the current control value, including edits made while
 // settings_set is in flight. The model never holds DOM nodes or mutates snapshots.
-export function createSettingsDraft(read, enabled = () => true) {
+export function createSettingsDraft(read, enabled = () => true, os) {
   let latest = null;
   let latestRev = null;
   const touched = new Set();
@@ -86,23 +80,25 @@ export function createSettingsDraft(read, enabled = () => true) {
   const baseValue = f => pinned?.fields.has(f) ? pinned.fields.get(f) : savedValue(f, latest);
   const same = f => normalize(f, read(f)) === normalize(f, baseValue(f));
   const changed = f => enabled(f) && !same(f);
-  const hasChanges = () => latest ? [...touched].some(changed) : touched.size > 0;
-  const editing = key => [...touched].some(f => patchKey(f) === key);
+  const fieldsOf = key => [...touched].filter(f => patchKey(f) === key);
+  const editing = key => fieldsOf(key).length > 0;
+  const edited = key => !!latest && fieldsOf(key).some(changed);
 
-  function observe(settings, settingsRev, saving = false) {
+  // savingKey names the setting whose write has not been answered yet.
+  function observe(settings, settingsRev, savingKey = null) {
     const rev = revision(settingsRev);
     if (!settings || (latestRev !== null && (rev === null || rev < latestRev))) return false;
     latest = settings;
     latestRev = rev;
-    if (pinned && !saving) {
+    if (pinned && savingKey === null) {
       const { threshold, exact } = pinned;
       // Older engines provide only a pre-save revision, or no revision at all.
       if (rev === null || threshold === null || (exact ? rev >= threshold : rev > threshold)) pinned = null;
     }
     // A tray action can save the same setting as the draft. Release that
     // exact match so it cannot reappear as an edit on the next snapshot.
-    // During Save the snapshot may still describe the pre-save value.
-    if (!saving) for (const field of touched) edit(field);
+    // While a setting is being saved, the snapshot may still describe the old value.
+    for (const field of touched) edit(field, savingKey);
     return true;
   }
 
@@ -114,10 +110,10 @@ export function createSettingsDraft(read, enabled = () => true) {
     return out;
   }
 
-  function edit(field, saving = false) {
+  function edit(field, savingKey = null) {
     const key = patchKey(field);
     // Whitespace being typed is still a draft, even if it would save unchanged.
-    if (!saving && latest && read(field) === baseValue(field)) {
+    if (key !== savingKey && latest && read(field) === baseValue(field)) {
       touched.delete(field);
       if (!editing(key)) originals.delete(key);
     } else {
@@ -126,26 +122,24 @@ export function createSettingsDraft(read, enabled = () => true) {
     }
   }
 
-  function prepare() {
+  function prepare(key) {
     const before = latest;
     // A reply can pin a value before the corresponding snapshot is published.
     // A state older than that reply must never confirm the next save.
     const sendRev = pinned?.threshold == null ? latestRev : Math.max(latestRev ?? 0, pinned.threshold);
-    const fields = new Set(touched);
+    const fields = new Set(fieldsOf(key));
     const values = effective();
     for (const field of fields) {
       if (enabled(field)) setField(values, field, normalize(field, read(field)));
     }
-    const validation = validateSettings(values);
-    if (!validation.ok) return validation;
+    // An older value of another setting must not block this one.
+    const error = validateSettings(values, os).errors[key];
+    if (error) return { ok: false, error };
     values.port = Number(values.port);
 
-    const base = effective();
     const patch = {};
-    for (const field of fields) {
-      if (!changed(field)) continue;
-      const key = patchKey(field);
-      patch[key] = { before: originals.get(key) ?? patchValue(key, base), after: patchValue(key, values) };
+    if (edited(key)) {
+      patch[key] = { before: originals.get(key) ?? patchValue(key, effective()), after: patchValue(key, values) };
     }
     // Only a newer revision can confirm this operation from an event. When
     // older desktops supplied no initial revision, a separate status check
@@ -168,7 +162,9 @@ export function createSettingsDraft(read, enabled = () => true) {
       if (sendRev === null) result.matched = true;
       return result;
     }
-    return { ok: true, patch, confirmed, accept: reply => accept(reply, { before, sendRev, fields, values }) };
+    // The control has moved on to another value since this write was sent.
+    const superseded = () => [...fields].some(f => normalize(f, read(f)) !== savedValue(f, values));
+    return { ok: true, patch, confirmed, superseded, accept: reply => accept(reply, { before, sendRev, fields, values }) };
   }
 
   function accept(reply, { before, sendRev, fields, values }) {
@@ -204,9 +200,12 @@ export function createSettingsDraft(read, enabled = () => true) {
 
   return {
     get latest() { return latest; },
-    observe, effective, edit, prepare, same, hasChanges,
+    observe, effective, edit, edited, prepare,
     touched: field => touched.has(field),
-    discard() { touched.clear(); originals.clear(); },
-    rebase() { originals.clear(); },
+    discard(key) {
+      for (const field of fieldsOf(key)) touched.delete(field);
+      originals.delete(key);
+    },
+    rebase(key) { originals.delete(key); },
   };
 }

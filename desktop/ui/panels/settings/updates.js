@@ -238,6 +238,7 @@ export function createAppUpdates(section, ctx, {
     /** Check for updates once the panel is ready. */
     start() { void loadInfo(true); },
     /** Keep the explanation current while unfinished edits hold back an installation. */
+    section,
     editsChanged() { if (waitingForEdits) showEditBlock(); },
     setDisabled(disabled) { updateButton.disabled = disabled; },
   };

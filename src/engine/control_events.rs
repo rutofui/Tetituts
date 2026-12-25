@@ -10,12 +10,12 @@ fn edge_text(why: control::EdgeFailure) -> String {
     match why {
         Held => "Release the held key or mouse button, then cross again.",
         Offline => "The destination is offline. Reconnect it and cross again.",
-        Mode => "Turn on pointer sharing on both devices to cross here.",
+        Mode => "Turn on Shared pointer on both computers to cross here.",
         Display => "The destination display is missing. Check the screen layout.",
         Denied(DenyReason::Unsupported) => TARGET_NOT_READY,
         Denied(DenyReason::Locked) => "Unlock the destination computer, then cross again.",
         Denied(DenyReason::NoPermission) => {
-            "Allow control in Devices on the destination computer, then cross again."
+            "Allow control in Devices on the other computer, then cross again."
         }
         Denied(DenyReason::Busy) => {
             "The destination is busy. Finish the current control session and try again."
@@ -25,7 +25,7 @@ fn edge_text(why: control::EdgeFailure) -> String {
         }
         Timeout => "The destination did not answer in time. Check the connection.",
         Layout => "The screen layout changed. Move away from the edge and try again.",
-        Suppress => "Could not capture local input. Check input permissions and try again.",
+        Suppress => "Could not capture local input. Check system permissions and try again.",
         Park => "Could not hold the pointer at the edge. Move away and try again.",
         Relative => "The destination cannot position the pointer. Move the mouse to locate it.",
         Interrupted => "Pointer sharing stopped. Check the connection and try again.",
@@ -35,8 +35,8 @@ fn edge_text(why: control::EdgeFailure) -> String {
 
 pub(super) fn deny_text(why: DenyReason) -> &'static str {
     match why {
-        DenyReason::NoPermission => "permission denied",
-        DenyReason::Busy => "device is busy",
+        DenyReason::NoPermission => "access not allowed",
+        DenyReason::Busy => "the computer is busy",
         DenyReason::Locked => "screen is locked",
         DenyReason::TakenOver => "control was recently taken back",
         DenyReason::Unsupported => "unsupported",
@@ -46,14 +46,14 @@ pub(super) fn deny_text(why: DenyReason) -> &'static str {
 fn unavailable_text(reason: crate::router::UnavailableReason) -> &'static str {
     use crate::router::UnavailableReason as R;
     match reason {
-        R::NoSource => "The input capture source does not support switching devices.",
+        R::NoSource => "The input capture source does not support switching computers.",
         R::NoActivation => "The compositor has not activated input capture yet.",
-        R::PeerOffline => "The destination device is offline.",
+        R::PeerOffline => "The destination computer is offline.",
         R::TargetNotReady => TARGET_NOT_READY,
-        R::NoGeometry => "The destination device is not in the layout yet.",
+        R::NoGeometry => "The destination computer is not in the layout yet.",
         R::Held => "A key or mouse button is still held down, so control did not switch.",
-        R::Busy => "A device switch or broadcast is already in progress.",
-        R::NoMembers => "No devices are ready to join Broadcast.",
+        R::Busy => "A computer switch or broadcast is already in progress.",
+        R::NoMembers => "No computers are ready to join Broadcast.",
     }
 }
 
@@ -62,9 +62,9 @@ pub(super) fn end_text(why: EndReason) -> &'static str {
         EndReason::Released => "control was released",
         EndReason::Takeover => "control was taken back",
         EndReason::Locked => "screen is locked",
-        EndReason::Sleep => "device went to sleep",
+        EndReason::Sleep => "the computer went to sleep",
         EndReason::MonitorsChanged => "monitor arrangement changed",
-        EndReason::Revoked => "permission was revoked",
+        EndReason::Revoked => "access was removed",
         EndReason::Expired => "control lease expired",
         EndReason::Error => "could not apply input",
     }
@@ -157,7 +157,7 @@ impl Engine {
                     LinkFault::Overflow => {
                         self.notice(
                             notice::LINK_STALLED,
-                            "Control ended because the connection to the destination device stalled.",
+                            "Control ended because the connection to the destination computer stalled.",
                         );
                     }
                 }
@@ -232,7 +232,7 @@ impl Engine {
         match state {
             SourceState::Recovering => {
                 self.core.source_recovering = true;
-                self.notice(notice::SOURCE_RECOVERY, "Waiting for local input to be released. Retrying automatically. Device control is paused.");
+                self.notice(notice::SOURCE_RECOVERY, "Waiting for local input to be released. Retrying automatically. Control of other computers is paused.");
             }
             SourceState::Recovered => {
                 self.core.source_recovering = false;
@@ -252,7 +252,7 @@ impl Engine {
                 if active {
                     self.notice(
                         notice::SOURCE_STOPPED,
-                        "Input capture stopped. Retry in Settings → Mouse and keyboard.",
+                        "Input capture stopped. Retry in Settings → Mouse & keyboard.",
                     );
                 }
                 self.dirty();
@@ -268,14 +268,14 @@ impl Engine {
                 });
                 let wayland = self.core.cfg.desktop.is_some_and(|d| d.wayland);
                 let msg = if wayland && kind == io::ErrorKind::PermissionDenied {
-                    "Wayland input capture was declined. Retry in Settings → Mouse and keyboard."
+                    "Wayland input capture was declined. Retry in Settings → Mouse & keyboard."
                         .to_string()
                 } else if wayland && kind == io::ErrorKind::Unsupported {
                     "The Wayland InputCapture portal is unavailable. Check your desktop portal or sign in to an X11 session.".to_string()
                 } else if kind == io::ErrorKind::PermissionDenied {
                     "Enable Input Monitoring in System permissions.".to_string()
                 } else if self.core.source_recovering {
-                    "Input capture did not restart. Retry in Settings → Mouse and keyboard."
+                    "Input capture did not restart. Retry in Settings → Mouse & keyboard."
                         .to_string()
                 } else {
                     format!("Could not start input capture ({kind:?}).")
@@ -389,7 +389,7 @@ impl Engine {
                         self.notice(
                             notice::LEASE_ENDED,
                             format!(
-                                "This device is no longer controlled remotely: {}.",
+                                "This computer is no longer controlled remotely: {}.",
                                 end_text(why)
                             ),
                         );
@@ -437,11 +437,14 @@ fn lease_notice(outcome: LeaseOutcome) -> Option<(&'static str, String)> {
         LeaseOutcome::Granted | LeaseOutcome::Ended(EndReason::Released) => None,
         LeaseOutcome::Denied(why) => Some((
             notice::FOCUS_UNAVAILABLE,
-            format!("The destination device denied control: {}.", deny_text(why)),
+            format!(
+                "The destination computer did not allow control: {}.",
+                deny_text(why)
+            ),
         )),
         LeaseOutcome::Expired => Some((
             notice::LEASE_ENDED,
-            "Control ended because the destination device stopped responding.".into(),
+            "Control ended because the destination computer stopped responding.".into(),
         )),
         LeaseOutcome::Ended(why) => Some((
             notice::LEASE_ENDED,

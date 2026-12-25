@@ -798,7 +798,7 @@ fn snapshot_replies_and_error() {
         "error.json",
         &render(&EngineError::new(
             codes::NOT_CONTROLLER,
-            "This device is not a controller.",
+            "This computer is not set to control other computers.",
         )),
     );
 }

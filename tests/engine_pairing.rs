@@ -1264,7 +1264,7 @@ fn forgotten_peer_is_refused_on_reconnect() {
     });
     let err = sg.peers[0].last_error.clone().unwrap();
     assert!(
-        err.contains("rejected") || err.contains("revoked"),
+        err.contains("rejected") || err.contains("removed the pairing"),
         "alasan penolakan: {err}"
     );
     assert!(host.state().peers.is_empty(), "host tidak menerima kembali");
@@ -1292,10 +1292,10 @@ fn changed_certificate_is_rejected() {
                 && !p.online
                 && p.last_error
                     .as_deref()
-                    // Bukan sisa "the other device shut down" dan bukan koneksi ditolak: dial sampai ke
+                    // Bukan sisa "the other computer shut down" dan bukan koneksi ditolak: dial sampai ke
                     // impostor dan sertifikatnya ditolak (`invalid data`).
                     .is_some_and(|e| {
-                        e != "the other device shut down" && !e.to_lowercase().contains("refused")
+                        e != "the other computer shut down" && !e.to_lowercase().contains("refused")
                     })
         })
     });
@@ -1615,7 +1615,7 @@ fn diagnosis_distinguishes_reachability_from_current_device_trust() {
                 .advice
                 .as_deref()
                 .unwrap()
-                .contains("Allow pairing"));
+                .contains("Connect a computer"));
         }
         assert_eq!(a.state().peers.len(), usize::from(known));
         assert!(a.state().peers.iter().all(|p| !p.pending_pair));

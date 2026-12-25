@@ -7,6 +7,7 @@
     "allow-app-state",
     "allow-copy-diagnostics",
     "allow-open-log-folder",
+    "allow-help-text",
     "allow-set-listening",
     "allow-retry-listening",
     "allow-set-controller",

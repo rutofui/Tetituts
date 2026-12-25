@@ -32,7 +32,7 @@ export function sessionView(state, os) {
   const receivers = new Set();
   const view = (kind, message, label = "", command = null) => ({ kind, message, label, command, receivers });
   const here = state?.me?.id;
-  const name = id => deviceLabel(state, id, "another device");
+  const name = id => deviceLabel(state, id, "another computer");
   const mark = id => {
     if (id && (id === here || !state?.peers?.some(p => p.id === id && p.online === false))) receivers.add(id);
   };
@@ -65,10 +65,10 @@ export function sessionView(state, os) {
     for (const id of broadcastReceivers(state)) receivers.add(id);
     const n = receivers.size;
     const input = inputName(focus.broadcast_mode);
-    const message = n ? `Broadcasting to ${n} device${n === 1 ? "" : "s"}` : "Starting Broadcast";
+    const message = n ? `Broadcasting to ${n} computer${n === 1 ? "" : "s"}` : "Starting Broadcast";
     return view("broadcast", input ? `${message} · ${input}` : message, "Stop Broadcast", ["broadcast_stop"]);
   }
-  if (!here || focus?.mode !== "local") return view("unknown", "Checking device status…");
+  if (!here || focus?.mode !== "local") return view("unknown", "Checking status…");
   if (sharedPointerEnabled(state, os)) return view("unknown", "Pointer location unknown");
   mark(here);
   return view("local", "Using this computer");

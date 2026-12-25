@@ -21,7 +21,7 @@ The source criteria are the Bluetooth-only row in `BUILDING_PLAN.md` section 2 a
 ## Step 0. Build and launch
 
 1. Build with `cargo build --locked --manifest-path desktop/Cargo.toml`. Follow the OS steps in [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), or [GF-WL](GF-WL.md).
-2. On both computers, enable **Settings → General → Device integrations → Bluetooth**, save, and grant access when the OS prompts. Enable incoming connections on the computer acting as a peripheral. In **Settings → Network → Bluetooth**, check incoming availability independently of **Find devices**. Scan from the central. If a device supports only one role, reverse the discovery direction and record that restriction. Either device can subsequently control the other with permission.
+2. On both computers, turn on **Settings → Advanced → Bluetooth** and grant access when the OS prompts. Enable incoming connections on the computer acting as a peripheral. In **Connect a computer → Other ways to connect → Bluetooth**, check incoming availability independently of **Find computers**. Scan from the central. If a device supports only one role, reverse the discovery direction and record that restriction. Either device can subsequently control the other with permission.
 3. Record the adapter, permission status, `AppState.support` labels, `backends.radio.scan` and `backends.radio.advertising`. Check that denying permission, switching off a radio and retrying report the correct role. Confirm that leaving the panel stops scanning while incoming connections remain available. Save Bluetooth off and back on without restarting. A disabled radio must stop scans and advertising, release any active BLE session and leave IP connections usable. A simulated link alone leaves the physical gate pending.
 
 ## Test steps
@@ -91,7 +91,7 @@ Record the step, radio roles and conditions, logs, and OS and adapter versions. 
 Date:                   Commit:               Tester:
 Device 1: OS/version:      adapter:      radio role:
 Device 2: OS/version:      adapter:      radio role:
-Build (ble enabled? dev-hooks for timing?):   Bluetooth enabled under Device integrations?   H-2 permissions:
+Build (ble enabled? dev-hooks for timing?):   Bluetooth on in Settings → Advanced?   H-2 permissions:
 Selected adapter (evidence or "unverified"):
 GF-BLE.1 :       GF-BLE.2 (IP confirmed unavailable?) :       GF-BLE.3 (role pairing) :
 GF-BLE.4 : duration=      GF-BLE.5 : <=5 MiB hash=  throughput=  KiB/s   over limit: message=

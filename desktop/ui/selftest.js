@@ -67,6 +67,22 @@ export async function runUiSelfTest(env) {
     }
   };
 
+  // The native theme decides `prefers-color-scheme`, so only a real WebView can
+  // show that the setting works. Checked on Windows until the others are tried.
+  if (env.theme) await step("theme", async () => {
+    const dark = globalThis.matchMedia("(prefers-color-scheme: dark)");
+    const before = dark.matches, seen = [];
+    for (const theme of ["dark", "light", "dark", "system"]) {
+      await env.theme(theme);
+      const want = theme === "system" ? before : theme === "dark";
+      for (let i = 0; i < 40 && dark.matches !== want; i++) await new Promise(r => setTimeout(r, 25));
+      if (dark.matches !== want) throw new Error(`The page did not follow the ${theme} theme.`);
+      seen.push(`${theme} ${globalThis.getComputedStyle(doc.body).backgroundColor}`);
+    }
+    if (seen[0].slice(5) === seen[1].slice(6)) throw new Error("The colors did not change.");
+    return { detail: seen.join(", ") };
+  });
+
   let raw, pendingConfirmation;
   let pairingAttempt = 700;
   await step("fixtures", async () => {
@@ -105,7 +121,7 @@ export async function runUiSelfTest(env) {
   });
   for (const name of names) {
     await step(`nav:${name}`, async () => {
-      const menu = { devices: "home", layout: "home", onboarding: "settings", connect: "settings" }[name] ?? name;
+      const menu = { devices: "home", layout: "home", onboarding: "settings", connect: "home" }[name] ?? name;
       doc.querySelector(`[data-nav="${menu}"]`).click();
       if (name !== menu) {
         const view = doc.querySelector(`[data-view="${name}"]`);
@@ -213,7 +229,7 @@ export async function runUiSelfTest(env) {
       const calls = () => ipc.calls().filter(c => c.cmd === "files_send" || c.cmd === "transfer_drag").length;
       const before = calls();
       const review = doc.querySelector("[data-send-review]");
-      const cancel = review.querySelector('[data-fk="send|cancel"]');
+      const cancel = review.querySelector('[data-fk="send|clear"]');
       const initial = win.innerWidth;
       const cases = [["home", 1], ["transfer", 1]];
       if (webkit) cases.push(["home", 1.2], ["transfer", 1.2]);
@@ -343,7 +359,7 @@ export async function runUiSelfTest(env) {
         if (!pick("confirm").hasAttribute("aria-disabled") || review.hidden || calls() !== before ||
             !review.textContent.includes("File-999.txt")) throw new Error("A new connection reused a reviewed recipient");
       } finally {
-        pick("cancel").click();
+        pick("clear").click();
         restore();
       }
     });
@@ -553,10 +569,10 @@ export async function runUiSelfTest(env) {
   // must have its own attempt even when it uses the same example code.
   const finishedAttempt = raw.events.event_pairing_result?.attempt;
   const firstDialogAttempt = (finishedAttempt ?? 0) + 1;
-  // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
+  // A pairing_prompt on Connect a computer opens Devices and focuses the dialog.
   await step("pairing-prompt-from-connect", async () => {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
-    doc.querySelector('[data-nav="settings"]').click();
+    doc.querySelector('[data-nav="home"]').click();
     doc.querySelector('[data-view="connect"]').click();
     if (finishedAttempt != null) {
       ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, attempt: finishedAttempt });
@@ -581,7 +597,9 @@ export async function runUiSelfTest(env) {
   await step("pairing-review", async () => {
     const review = raw.events.event_pairing_review;
     if (!review) return { ok: false, detail: "event_pairing_review fixture is missing" };
+    doc.querySelector('[data-action="pair-match"]').click();
     const waiting = doc.querySelector('[role="dialog"]');
+    if (!isFocused(waiting)) return { ok: false, detail: "The access step did not take the focus." };
     const accept = waiting.querySelector('[data-action="pair-accept"]');
     ipc.emit(ipc.EVENTS.state, { ...structuredClone(raw.state),
       pairing: { open_until: null, attempts_left: 0, closed_reason: "expired", awaiting_decision: true } });
@@ -599,12 +617,12 @@ export async function runUiSelfTest(env) {
     await tick();
     const dlg = doc.querySelector('[role="dialog"]');
     const selected = key => dlg.querySelector(`[data-dperm="${key}"]`).checked;
-    if (dlg.querySelector('[data-field="code"]').textContent !== raw.events.event_pairing_prompt.code ||
-        !["control", "clip_write", "files_receive"].every(selected) ||
-        ["broadcast", "clip_read", "files_send"].some(selected)) {
-      return { ok: false, detail: "The review changed the code or suggested the wrong permissions." };
+    const offered = ["control", "text", "files"].every(key => dlg.querySelector(`[data-preset="${key}"]`));
+    if (dlg.querySelector('[data-field="code"]').textContent !== raw.events.event_pairing_prompt.code || !offered ||
+        [...dlg.querySelectorAll("[data-dperm]")].some(input => input.checked)) {
+      return { ok: false, detail: "The review changed the code, hid a request or selected access on its own." };
     }
-    dlg.querySelector('[data-preset="files"]').click();
+    for (const key of ["control", "text"]) dlg.querySelector(`[data-preset="${key}"]`).click();
     const ok = !selected("files_receive") && selected("control") && selected("clip_write") &&
       !ipc.calls().some(c => c.cmd === "pairing_confirm");
     return { ok, detail: ok ? "Reduced a request before confirming." : "Review changed another grant or submitted without consent." };
@@ -615,7 +633,10 @@ export async function runUiSelfTest(env) {
     const before = answers().length;
     for (const initiator of [false, true]) {
       const attempt = firstDialogAttempt + Number(initiator);
-      if (initiator) ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator, supports_requests: true });
+      if (initiator) {
+        ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator, supports_requests: true });
+        doc.querySelector('[data-action="pair-match"]').click();
+      }
       const dlg = doc.querySelector('[role="dialog"]');
       if (initiator) {
         for (const key of ["control", "text", "files"]) dlg.querySelector(`[data-preset="${key}"]`).click();
@@ -647,12 +668,13 @@ export async function runUiSelfTest(env) {
   await step("pairing-repeat-review", async () => {
     const s = structuredClone(raw.state);
     const peer = s.peers[0];
-    Object.assign(peer.my_perms, { control: true, files_receive: false });
+    for (const key in peer.my_perms) peer.my_perms[key] = key === "control";
     ipc.emit(ipc.EVENTS.state, s);
     const prompt = raw.events.event_pairing_prompt;
     const attempt = firstDialogAttempt + 2;
     ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator: false, supports_requests: true,
       fingerprint: peer.id, name: peer.name });
+    doc.querySelector('[data-action="pair-match"]').click();
     if (!doc.querySelector('[data-action="pair-accept"]').disabled) {
       return { ok: false, detail: "Saved access enabled confirmation before the request arrived." };
     }
@@ -664,7 +686,7 @@ export async function runUiSelfTest(env) {
     const requested = dlg.querySelector('[data-field="requested"]');
     const compared = saved?.textContent.includes("Mouse & keyboard") && requested?.textContent === "Receive files" &&
       dlg.querySelector('[data-dperm="control"]').checked && !dlg.querySelector('[data-dperm="files_receive"]').checked;
-    dlg.querySelector('[data-preset="none"]').click();
+    dlg.querySelector('[data-preset="control"]').click();
     dlg.querySelector('[data-preset="files"]').click();
     dlg.querySelector('[data-action="pair-accept"]').click();
     await tick();
@@ -705,8 +727,9 @@ export async function runUiSelfTest(env) {
     ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, supports_requests: true });
     ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_review, attempt });
     await tick();
+    doc.querySelector('[data-action="pair-match"]').click();
     const dlg = panel.querySelector('[role="dialog"]');
-    dlg.querySelector('[data-preset="files"]').click();
+    dlg.querySelector('[data-preset="text"]').click();
     let fail;
     pendingConfirmation = new Promise((_, reject) => { fail = reject; });
     dlg.querySelector('[data-action="pair-accept"]').click();
@@ -743,7 +766,7 @@ export async function runUiSelfTest(env) {
     target.click();
     const devices = doc.querySelector('[data-panel="devices"]');
     const permission = devices.querySelector(`[data-peer="${b.id}"]`).querySelector('[data-perm="files_send"]');
-    if (!isFocused(permission) || !permission.closest("details").hasAttribute("open")) return { ok: false, detail: "Wrong file permission focused." };
+    if (!isFocused(permission) || permission.closest("[hidden]")) return { ok: false, detail: "Wrong file permission focused." };
     const progress = structuredClone(s);
     progress.transfers.find(t => t.state.type === "running").done++;
     ipc.emit(ipc.EVENTS.state, progress);
@@ -751,8 +774,9 @@ export async function runUiSelfTest(env) {
     if (!isFocused(permission) || !devices.contains(permission)) {
       return { ok: false, detail: "Transfer progress replaced the focused permission." };
     }
-    devices.querySelector('[data-action="add-device"]')?.click();
-    devices.querySelector('[data-action="connect-address"]').click();
+    doc.querySelector('[data-view="connect"]').click();
+    if (doc.querySelector('[data-panel="connect"]').hidden) return { ok: false, detail: "Connect a computer did not open." };
+    shell.show("connect", true, { manual: true });
     const host = doc.querySelector('[data-field="host"]');
     return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, permission focus during transfers and manual address focus." };
   });
@@ -779,7 +803,7 @@ export async function runUiSelfTest(env) {
     failure.request_id = ipc.calls().filter(c => c.cmd === "diagnose").at(-1)?.args.request_id;
     ipc.emit(ipc.EVENTS.diagnosis, failure);
     if (check.hidden || check.querySelector('[data-role="verdict"]')?.getAttribute("data-state") !== "failed"
-        || !message.textContent.includes("Allow pairing")) {
+        || !message.textContent.includes("Connect a computer")) {
       throw new Error("The timeout did not show the connection check and retry instructions");
     }
     await pair("rejected");
@@ -787,7 +811,7 @@ export async function runUiSelfTest(env) {
     return { ok: check.hidden && !message.hidden && message.textContent === "Pairing was declined." && count() === before + 1,
       detail: "Checked that a late network diagnosis cannot replace a pairing decision." };
   });
-  await step("pairing-retry-from-devices", async () => {
+  await step("pairing-retry-from-list", async () => {
     const s = structuredClone(raw.state);
     const endpoint = "192.0.2.4:24832";
     s.peers = [];
@@ -800,7 +824,7 @@ export async function runUiSelfTest(env) {
     const network = doc.querySelector('[data-panel="connect"]');
     const devices = doc.querySelector('[data-panel="devices"]');
     const windowHint = network.querySelector('[data-role="pairing-open"]');
-    if (windowHint.hidden || !/No pairing attempts left.*Allow pairing/.test(windowHint.textContent)) {
+    if (windowHint.hidden || !/No attempts left.*Accept requests/.test(windowHint.textContent)) {
       throw new Error("The receiver has no action to reopen the window");
     }
     const manual = network.querySelector('[data-section="manual"]');
@@ -817,8 +841,7 @@ export async function runUiSelfTest(env) {
     const original = latest();
     if (!Number.isSafeInteger(original?.request_id) || original.endpoint !== endpoint) throw new Error("Missing check ID");
     const late = { type: "diagnosis", ...original, steps: [{ name: "tcp", status: "failed" }] };
-    shell.show("devices");
-    devices.querySelector('[data-candidate="0"]').querySelector('[data-action="pair"]').click();
+    network.querySelector('[data-role="lan-list"]').querySelector('[data-action="pair"]').click();
     await tick();
     if (pairingAttempt !== before + 2 || ipc.calls().filter(c => c.cmd === "pair_with").at(-1)?.args.endpoint.value !== endpoint) {
       throw new Error("The retry did not use the original address");
@@ -846,7 +869,7 @@ export async function runUiSelfTest(env) {
     ipc.emit(ipc.EVENTS.diagnosis, { type: "diagnosis", ...checked, steps });
     ipc.emit(ipc.EVENTS.diagnosis, late);
     return { ok: verdict()?.getAttribute("data-state") === "ok" && /paired computer/i.test(verdict().textContent),
-      detail: "Verified that an earlier check cannot overwrite a fresh result after a retry from Devices." };
+      detail: "Verified that an earlier check cannot overwrite a fresh result after a retry from the list." };
   });
   await step("file-offer-expiry", async () => {
     const s = structuredClone(raw.state);
@@ -872,7 +895,7 @@ export function buildReport(actions, errors = []) {
 }
 
 function buildShell(doc, app) {
-  const labels = { ...app.MENUS, devices: "Devices", onboarding: "System permissions", layout: "Arrange displays", connect: "Network" };
+  const labels = { ...app.MENUS, devices: "Devices", onboarding: "System permissions", layout: "Arrange displays", connect: "Connect a computer" };
   const toolbar = doc.createElement("header");
   toolbar.className = "shell-toolbar";
   toolbar.setAttribute("data-toolbar", "");
@@ -909,7 +932,8 @@ async function main() {
   try {
     const app = await import("./app.js"); // belum ada [data-panel]: tidak memulai sendiri
     buildShell(document, app);
-    actions = await runUiSelfTest({ doc: document, app, errors: cap.errors });
+    const theme = localOs() === "windows" && (theme => ipc.invoke("selftest_ui_theme", { theme }));
+    actions = await runUiSelfTest({ doc: document, app, errors: cap.errors, theme });
   } catch (e) {
     actions = [{ name: "selftest", status: "fail", detail: String(e?.stack || e) }];
   }

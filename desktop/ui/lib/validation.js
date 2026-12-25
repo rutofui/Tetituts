@@ -17,3 +17,25 @@ export function publishNameIssue(name) {
   }
   return "";
 }
+
+export const foldName = name => name.normalize("NFC").toLowerCase();
+
+// Suggest "report (2).pdf" for a name that is already taken. The storage
+// layer still refuses to replace files, so a stale suggestion only returns
+// as another conflict. `used` holds folded names to skip.
+export function keepBothName(entry, used = new Set()) {
+  const extension = entry.match(/(?:\.tar)?\.[^. ]{1,12}$/i)?.[0] ?? "";
+  // A name such as ".gitignore" is all stem.
+  const suffix = extension.length < entry.length ? extension : "";
+  const base = entry.slice(0, entry.length - suffix.length);
+  const numbered = base.match(/^(.+) \((\d{1,6})\)$/);
+  const stem = Array.from(numbered ? numbered[1] : base);
+  const first = numbered ? Number(numbered[2]) + 1 : 2;
+  for (let n = first; n <= first + used.size + 1; n++) {
+    const tail = ` (${n})${suffix}`;
+    while (stem.length > 1 && utf8Length(stem.join("") + tail) > 255) stem.pop();
+    const name = stem.join("").trimEnd() + tail;
+    if (name !== entry && !used.has(foldName(name))) return publishNameIssue(name) ? "" : name;
+  }
+  return "";
+}

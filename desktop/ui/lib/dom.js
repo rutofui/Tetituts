@@ -32,9 +32,9 @@ export function listenerScope() {
   function add(unsubscribe) {
     if (typeof unsubscribe === "function") cleanups.push(unsubscribe);
   }
-  function on(node, type, listener) {
-    node.addEventListener(type, listener);
-    add(() => node.removeEventListener(type, listener));
+  function on(node, type, listener, options) {
+    node.addEventListener(type, listener, options);
+    add(() => node.removeEventListener(type, listener, options));
   }
   function clear() {
     for (const unsubscribe of cleanups.splice(0)) unsubscribe();

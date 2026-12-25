@@ -90,7 +90,7 @@ impl Engine {
                 self.apply_pairing(outs);
                 return Err(engine_err(
                     api::codes::SETTINGS_CONFLICT,
-                    "Permissions changed. Pair again to review the current access.",
+                    "Access changed. Pair again to review the current access.",
                 ));
             }
         }
@@ -113,7 +113,9 @@ impl Engine {
                 || r.clipboard != perms.clip_read
                 || r.files != perms.files_send
             {
-                return Err(invalid("Check the pairing request and local permissions."));
+                return Err(invalid(
+                    "Check the pairing request and the access on this computer.",
+                ));
             }
         }
         let now = self.now();
@@ -137,7 +139,7 @@ impl Engine {
             self.apply_pairing(outs);
             return Err(engine_err(
                 err::MANUAL_FULL,
-                "This device already has 8 manual addresses. Remove one before adding another.",
+                "That computer already has 8 manual addresses. Remove one before adding another.",
             ));
         }
         let outs =
@@ -251,7 +253,7 @@ impl Engine {
     pub(super) fn store_paired(&mut self, p: PairedPeer, now: Instant) -> Result<(), EngineError> {
         let id = p.paired.fingerprint;
         if id == self.core.id {
-            return Err(invalid("You cannot pair this device with itself."));
+            return Err(invalid("You cannot pair this computer with itself."));
         }
         let mut tp = TrustedPeer::new(
             p.paired.peer_cert.clone(),
@@ -300,7 +302,7 @@ impl Engine {
             } else {
                 self.notice(
                     notice::MANUAL_FULL,
-                    "This device has reached its manual address limit. The new address was not added.",
+                    "That computer has reached its manual address limit. The new address was not added.",
                 );
             }
         }

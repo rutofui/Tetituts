@@ -8,6 +8,8 @@ export const isActive = (t) => ACTIVE.has(t.state?.type);
 export const transferSignature = (t) => JSON.stringify([t.direction, t.peer, t.counterparty, t.origin?.device, t.relay, t.label, t.total, t.state, t.review?.token]);
 export const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
 export const needsAction = (t) => needsAnswer(t) || t.state?.type === "conflict";
+// Under way without waiting for an answer on this computer.
+export const isOngoing = (t) => isActive(t) && !needsAction(t);
 
 export function fmtBytes(n) {
   if (!Number.isFinite(n) || n < 0) return "0 B";

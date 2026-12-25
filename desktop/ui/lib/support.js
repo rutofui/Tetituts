@@ -1,14 +1,19 @@
 // Label AppState.support mengikuti hasil gerbang perangkat nyata.
-export const LABEL_UNVERIFIED = "Unverified on physical devices";
+export const LABEL_UNVERIFIED = "Not yet verified on real computers";
 export const LABEL_NOT_BUILT = "No verified build for this operating system";
 export const LABEL_NOT_DONE = "Unavailable on this operating system";
 export const LABEL_NOT_IN_BUILD = "Unavailable in this build";
 
-// Availability messages belong next to their control. The QA status is
-// shared by the Settings panel, where many controls can have the same status.
+// While nothing has passed a hardware check, the same note on every control
+// tells nobody what to do. Point out an unverified feature only once others
+// have passed. Settings → Advanced always lists the full status.
+export function supportNotice(support, label) {
+  return label === LABEL_UNVERIFIED && !(support ?? []).some(c => c.status === "passed") ? null : label;
+}
+
 export function renderSupportLabel(node, label) {
   const pending = label === LABEL_UNVERIFIED;
-  const text = pending ? "Hardware checks pending" : label || "";
+  const text = pending ? "Not tested on this system yet" : label || "";
   if (node.textContent !== text) node.textContent = text;
   node.hidden = !label;
   if (pending) {
@@ -92,7 +97,7 @@ export function availableBackends(support = [], os = localOs(), backends) {
 }
 
 export function bleProblem(status, incoming = false) {
-  const action = incoming ? "receive Bluetooth connections" : "search for Bluetooth devices";
+  const action = incoming ? "receive Bluetooth connections" : "search over Bluetooth";
   switch (status) {
     case "unsupported": return incoming
       ? "This adapter cannot receive Bluetooth connections. Try searching from this computer instead."
@@ -108,7 +113,7 @@ export function bleProblem(status, incoming = false) {
 // Advertising and scanning are independent. Never suggest switching roles
 // when the adapter has just reported that both operations are unavailable.
 export function bluetoothHint(radio) {
-  if (!radio) return "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find devices in Network to retry.";
+  if (!radio) return "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find computers in Connect a computer to retry.";
   const incoming = bleProblem(radio.advertising, true);
   const search = bleProblem(radio.scan);
   if (incoming && search) {
@@ -120,5 +125,5 @@ export function bluetoothHint(radio) {
   }
   if (incoming) return incoming;
   const visible = radio.advertising === "active" ? "Discoverable. " : "";
-  return visible + (search || "Open Network to find other computers.");
+  return visible + (search || "Open Connect a computer to find other computers.");
 }

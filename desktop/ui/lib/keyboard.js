@@ -37,6 +37,30 @@ export function formatChord(chord, os) {
   return mods.length ? [...mods, KEY_LABELS.get(chord.key)].join(" + ") : "";
 }
 
+// While another computer is controlled, the return shortcut never reaches its
+// apps. It must not take over typing, a common command or a system shortcut.
+const ONE_MODIFIER_IS_ENOUGH = /^(?:F\d{1,2}|Pause|ScrollLock|CapsLock)$/;
+const SYSTEM_SHORTCUTS = {
+  windows: /^(?:alt\+F4|ctrl\+alt\+Delete|ctrl\+shift\+Escape)$/,
+  linux: /^(?:alt\+F4|ctrl\+alt\+(?:Delete|Backspace|F(?:[1-9]|1[0-2])))$/,
+  macos: /^(?:alt\+meta\+Escape|(?:ctrl|shift)\+meta\+KeyQ|shift\+meta\+Digit[3-6])$/,
+};
+
+/** Why this shortcut can’t be used, or "" when it can. */
+export function chordProblem(chord, os) {
+  const modifiers = ["ctrl", "alt", "shift", "meta"].filter(key => chord?.[key] === true);
+  if (!KEY_LABELS.has(chord?.key) || !modifiers.length) return "Choose Ctrl, Alt/Option, or Cmd/Win, plus one main key.";
+  if (modifiers.join() === "shift") {
+    return "Add Ctrl, Alt/Option, or Cmd/Win. Using Shift alone interferes with typing capital letters.";
+  }
+  const label = formatChord(chord, os);
+  if (SYSTEM_SHORTCUTS[os]?.test([...modifiers, chord.key].join("+"))) return `The system uses ${label}. Choose another shortcut.`;
+  if (modifiers.length === 1 && !ONE_MODIFIER_IS_ENOUGH.test(chord.key)) {
+    return `Many apps use ${label}. Add another modifier, such as Shift.`;
+  }
+  return "";
+}
+
 // Some WebViews clear isComposing on the final keydown but still report
 // the IME processing code (229). Leave that event to the input method.
 export function isComposingKey(event) {

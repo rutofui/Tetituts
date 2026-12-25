@@ -2,7 +2,7 @@ import { connectionIssue, deviceLabel } from "../lib/device-label.js";
 import { displayIndex } from "../lib/displays.js";
 import { broadcastReceivers, sessionView } from "../lib/session.js";
 import { captureFailed, captureIssue, missingControlPermission, needsWaylandEdge, waylandCaptureReason } from "../lib/control.js";
-import { matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
+import { matrixOs, renderSupportLabel, supportFor, supportNotice } from "../lib/support.js";
 import { element } from "../lib/dom.js";
 
 const MODES = [
@@ -16,8 +16,8 @@ const MODES = [
  *  bersama oleh petunjuk tombol Mulai dan pengumuman, supaya keduanya tidak bertentangan. */
 function lostMonitorText(p) {
   return p.monitors?.length
-    ? `The selected monitor for ${p.name} is no longer available. Choose another monitor or deselect the device.`
-    : `No monitors are detected on ${p.name}. Deselect the device or reconnect its monitor.`;
+    ? `The selected monitor for ${p.name} is no longer available. Choose another monitor or deselect the computer.`
+    : `No monitors are detected on ${p.name}. Deselect the computer or reconnect its monitor.`;
 }
 
 export function unavailableReason(p) {
@@ -26,7 +26,7 @@ export function unavailableReason(p) {
   const missing = [];
   if (!p.their_perms?.control) missing.push("control");
   if (!p.their_perms?.broadcast) missing.push("broadcasting");
-  if (missing.length) return `Allow ${missing.join(" and ")} for this computer on ${p.name}. Open Workspace → Devices → Permissions and settings there.`;
+  if (missing.length) return `On ${p.name}, open Devices and allow ${missing.join(" and ")} for this computer.`;
   if (Array.isArray(p.caps) && (!p.caps.includes("control_target") ||
       (!p.caps.includes("broadcast_target") && (p.session || !p.caps.includes("pointer_absolute")))))
     return `${p.name} cannot receive Broadcast in this session. Check input access on that computer.`;
@@ -45,7 +45,7 @@ export function mount(root, ctx) {
   const choose = (p, monitor) => chosen.set(p.id, { monitor, session: p.session });
   const needsReview = p => p.online && chosen.get(p.id)?.monitor === null;
   const reviewHint = p => chosen.get(p.id)?.reconnected && p.monitors?.length
-    ? `${p.name} reconnected. Select a monitor again or deselect the device.`
+    ? `${p.name} reconnected. Select a monitor again or deselect the computer.`
     : lostMonitorText(p);
   let mode = "both";
   // Mark a device as removed only if it was requested and then seen receiving input.
@@ -190,7 +190,7 @@ export function mount(root, ctx) {
         return say("Broadcast cancelled.");
       }
       request.expired = true;
-      say("Stop not confirmed. Check the other devices and try stopping Broadcast again.", true);
+      say("Stop not confirmed. Check the other computers and try stopping Broadcast again.", true);
       // A terminal snapshot may have been missed. Recheck once without
       // sending another command. A newer state event wins over this read.
       ctx.state?.refresh?.().catch(() => {});
@@ -284,7 +284,7 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; hanya isi `body` yang dibangun ulang.
   const stateLive = el("p", "", { "aria-live": "polite", "data-role": "state" });
-  const ctrlHint = el("p", "Turn on “Control other devices” to start broadcasting. ", {
+  const ctrlHint = el("p", "Turn on “Control other computers” to start broadcasting. ", {
     class: "broadcast-hint",
     "data-role": "controller-hint",
     hidden: "",
@@ -294,7 +294,7 @@ export function mount(root, ctx) {
   ctrlHint.append(openSettings);
   const body = el("div");
   const msgLive = el("p", "", { "aria-live": "polite", "data-role": "message" });
-  const support = el("span", "", { "data-role": "support", "data-support": "broadcast" });
+  const support = el("span", "", { class: "ui-badge", "data-role": "support", "data-support": "broadcast" });
   const frame = [support, stateLive, ctrlHint, body, msgLive];
   const setText = (e, t) => { if (e.textContent.replace(/\u00a0$/, "") !== t) e.textContent = t; };
   let lastSig = null;
@@ -319,22 +319,22 @@ export function mount(root, ctx) {
   }
 
   function draw() {
-    renderSupportLabel(support, supportFor(state?.support, {
+    renderSupportLabel(support, supportNotice(state?.support, supportFor(state?.support, {
       os: matrixOs(state?.backends, ctx.os), role: "controller", feature: "broadcast",
-    }));
+    })));
     if (root.children[0] !== frame[0]) root.replaceChildren(...frame);
     const receivers = active() ? broadcastReceivers(state) : new Set();
     const count = receivers.size;
     const currentMode = active() ? state.focus.broadcast_mode : mode;
     const inputName = MODES.find(([v]) => v === currentMode)?.[1];
-    const status = count ? `Broadcasting to ${count} device${count === 1 ? "" : "s"}` : "Starting Broadcast";
+    const status = count ? `Broadcasting to ${count} computer${count === 1 ? "" : "s"}` : "Starting Broadcast";
     // The shell already announces confirmed receivers and mode. Keep the
     // panel summary when it also explains an outstanding request count.
     stateLive.hidden = active() && sessionReturn()?.hidden === false && (!started.size || started.size === count);
     setText(stateLive, active()
       ? [status, inputName, started.size ? `${started.size} requested` : ""].filter(Boolean).join(" · ")
       : waiting?.stopping ? "Stopping Broadcast…"
-      : waiting ? "Waiting for the devices to join Broadcast…"
+      : waiting ? "Waiting for the computers to join Broadcast…"
       : "Send keyboard or mouse input to multiple computers at once.");
     ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
@@ -351,18 +351,18 @@ export function mount(root, ctx) {
     const list = el("ul", undefined, { "aria-labelledby": "bc-targets" });
     const ps = peers();
     if (!ps.length) {
-      const empty = el("li", undefined, { class: "broadcast-empty" });
+      const empty = el("li", undefined, { class: "ui-empty", "data-centered": "" });
       empty.append(el("span", undefined, { class: "ui-empty-art", "aria-hidden": "true" }),
-        el("strong", "No paired devices yet."));
-      const add = el("button", "Add device", { type: "button" });
-      add.addEventListener("click", () => ctx.show("devices", { add: true }));
+        el("strong", "No paired computers yet."));
+      const add = el("button", "Connect a computer", { type: "button" });
+      add.addEventListener("click", () => ctx.show("connect", { start: true }));
       empty.append(add);
       list.append(empty);
     }
     const confirmed = new Map(members().filter(m => receivers.has(m.peer)).map(m => [m.peer, m]));
     ps.forEach((p, index) => list.append(row(p, confirmed.get(p.id), index, displays)));
     const targetsCard = el("section", undefined, { class: "panel-group", "aria-labelledby": "bc-targets" });
-    targetsCard.append(el("h2", "Target devices", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
+    targetsCard.append(el("h2", "Target computers", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
     if (ps.length && ps.every(p => !p.online) && !active() && !waiting) {
       const devices = el("button", "Open Devices", { type: "button", "data-fk": "devices" });
       devices.addEventListener("click", () => ctx.show("devices"));
@@ -390,9 +390,9 @@ export function mount(root, ctx) {
     const off = (b) => b.getAttribute("aria-disabled") === "true";
     const targets = selectedTargets();
     const startLabel = canStart(targets)
-      ? `Start ${inputName.toLowerCase()} broadcast to ${targets.length} device${targets.length === 1 ? "" : "s"}`
+      ? `Start ${inputName.toLowerCase()} broadcast to ${targets.length} computer${targets.length === 1 ? "" : "s"}`
       : "Start broadcast";
-    const go = el("button", startLabel, { type: "button", "data-action": "start", "data-fk": "start" });
+    const go = el("button", startLabel, { type: "button", class: "ui-primary", "data-action": "start", "data-fk": "start" });
     go.hidden = showStop();
     if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
     // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
@@ -404,9 +404,9 @@ export function mount(root, ctx) {
       : lostSel.length ? lostSel.map(reviewHint).join(" ")
       : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
       : targets.length ? ""
-      : !peers().length ? "Pair a device first, then select it here."
-      : peers().every(unavailableReason) ? "No device is ready yet. Check each device for details."
-      : "Select at least one available target device.";
+      : !peers().length ? "Connect a computer first, then select it here."
+      : peers().every(unavailableReason) ? "No computer is ready yet. Check each computer for details."
+      : "Select at least one available target computer.";
     const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
     whyEl.hidden = !why;
     if (why) go.setAttribute("aria-describedby", "bc-start-why");
@@ -432,12 +432,18 @@ export function mount(root, ctx) {
       const preview = el("span", undefined, { class: "broadcast-screen", "aria-hidden": "true" });
       if (screen && screen.h > screen.w) preview.setAttribute("data-portrait", "");
       if (number) preview.setAttribute("data-number", String(number));
-      item.append(preview, el("strong", (peer?.name ?? "Unknown device") + monitor));
+      item.append(preview, el("strong", (peer?.name ?? "Unknown computer") + monitor));
       review.append(item);
     }
     review.hidden = !destinations.length;
     const title = active() ? `Receiving input (${count})` : `Review selection (${chosen.size})`;
-    if (active() && count) controlsCard.setAttribute("data-broadcast-live", "");
+    if (active() && count) {
+      controlsCard.setAttribute("data-broadcast-live", "");
+      // Nothing else on this page takes focus while Broadcast runs, and WebKit
+      // needs a focused element to scroll with the keyboard.
+      controlsCard.setAttribute("tabindex", "0");
+      controlsCard.setAttribute("data-fk", "live");
+    }
     controlsCard.append(el("h2", title, { id: "bc-review", class: "group-title", "data-icon": "broadcast" }), modeField, review);
     if (destinations.length && currentMode !== "pointer") {
       controlsCard.append(el("p", "Avoid typing passwords while broadcasting.", { class: "broadcast-caution" }));
@@ -466,7 +472,7 @@ export function mount(root, ctx) {
         // Never start a smaller broadcast silently after a device is forgotten.
         if (!p && !active()) {
           chosen.clear();
-          message = "A selected device is no longer paired. Select the broadcast targets again.";
+          message = "A selected computer is no longer paired. Select the broadcast targets again.";
           break;
         } else if (!p) chosen.delete(id);
         else if (!p.online || (selection.session && p.session !== selection.session)) {

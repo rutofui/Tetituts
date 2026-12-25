@@ -172,11 +172,11 @@ fn storage_err(e: &io::Error) -> EngineError {
     // OS error messages can include private paths. Only expose recovery steps.
     use io::ErrorKind;
     let action = match e.kind() {
-        ErrorKind::PermissionDenied => "Check that Tetituts has permission to save its settings.",
+        ErrorKind::PermissionDenied => "Check that Tetituts can write to its settings folder.",
         ErrorKind::ReadOnlyFilesystem => "The storage location is read-only.",
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Free up space and try again.",
         ErrorKind::WouldBlock | ErrorKind::ResourceBusy => "The file is busy. Try again shortly.",
-        _ => "Check available storage and write permissions, then try again.",
+        _ => "Check available storage and write access, then try again.",
     };
     EngineError::new(
         api::codes::STORAGE,
@@ -923,7 +923,7 @@ impl Engine {
         } else {
             Err(engine_err(
                 api::codes::NOT_CONTROLLER,
-                "This device is not a controller.",
+                "This computer is not set to control other computers.",
             ))
         }
     }

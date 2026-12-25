@@ -1,8 +1,8 @@
 import { waitForRead } from "./ipc.js";
 import { element, liveStatus } from "./dom.js";
 
-export const PAIR_EXPIRED = "The pairing code expired. Select Allow pairing on the receiving device and compare the new code on both devices.";
-export const PAIR_ACCESS_CHANGED = "Pairing stopped because you changed access or forgot this device.";
+export const PAIR_EXPIRED = "The pairing code expired. Select Connect a computer on both computers and compare the new code.";
+export const PAIR_ACCESS_CHANGED = "Pairing stopped because you changed access or forgot this computer.";
 export const PAIR_SAVE_FAILED = "Could not save the pairing. Check storage and try again.";
 export const PAIR_REVIEW = "Check the pairing code on both computers and finish the current request.";
 
@@ -18,23 +18,23 @@ export function pairingWindow(ctx, view) {
   const canRetry = missing && !!group.listener?.active && ctx.canComparePairing?.() !== false;
   const canStop = reviewing ? missing && incoming : open;
   const message = !missing ? PAIR_REVIEW
-    : incoming ? "The pairing code is unavailable. Close pairing to start over."
+    : incoming ? "The pairing code is unavailable. Select Stop to start over."
     : "The pairing code is unavailable. Reopen Tetituts if you still can’t see it.";
   // A comparison can hide Stop while admission is still open. An incoming
   // decision can also outlive admission. Neither means Close has completed.
   return { open, receiving: open || incoming, reviewing, canStop, missing, canRetry, message };
 }
 
-export const BROADCAST_NEEDS_CONTROL = "Broadcast also needs permission to control this computer.";
+export const BROADCAST_NEEDS_CONTROL = "Broadcast also needs mouse and keyboard access to this computer.";
 
 // The receiving window can close without any pairing_result, including
 // when its local timer expires before the next engine snapshot arrives.
 export function pairingRetryHint(view) {
   const reason = view?.closed_reason ?? (view?.open_until && view.open_until <= Date.now() ? "expired" : null);
   switch (reason) {
-    case "closed": return "The pairing window closed. Select Allow pairing to try again.";
-    case "attempts_exhausted": return "No pairing attempts left. Select Allow pairing to start again.";
-    case "expired": return "The pairing window expired. Select Allow pairing to try again.";
+    case "closed": return "Stopped accepting requests.";
+    case "attempts_exhausted": return "No attempts left. Accept requests again to start over.";
+    case "expired": return "The 60 seconds are over. Accept requests again if you still need to connect.";
     default: return "";
   }
 }
@@ -49,14 +49,14 @@ export function pairingProblem(why, address = null) {
     case "access_changed": return { message: PAIR_ACCESS_CHANGED };
     case "gagal_simpan": return { message: PAIR_SAVE_FAILED };
     case "target_window_closed":
-      return { message: "Select Allow pairing on the other computer, then select Pair again." };
+      return { message: "The other computer isn’t accepting requests. Select Connect a computer there, then try again." };
     case "closed":
-      return { message: "The pairing window closed. Select Allow pairing on the receiving computer to try again." };
+      return { message: "The request arrived too late. Select Connect a computer on both computers and try again." };
     case "attempts_exhausted":
-      return { message: "No pairing attempts left. Select Allow pairing on the receiving computer to start again." };
+      return { message: "No attempts left. Select Connect a computer on both computers to start again." };
     case "connection_timeout": {
       const subject = address ? `Connection to ${address}` : "The connection";
-      return { message: `${subject} timed out before a code appeared. Select Allow pairing on the receiving computer and try again.`, diagnose: true };
+      return { message: `${subject} timed out before a code appeared. Select Connect a computer on the other computer and try again.`, diagnose: true };
     }
     case "failed":
       if (address) return { message: `Could not pair with ${address}.`, diagnose: true };
@@ -282,7 +282,7 @@ function pairingSession(ctx) {
       group.change = null;
     }
     for (const panel of group.roots.keys()) {
-      for (const action of ["pairing-open", "pairing-close", "pairing-active"]) {
+      for (const action of ["pairing-open", "pairing-close"]) {
         const button = panel.querySelector(`[data-action="${action}"]`);
         if (group.change) button?.setAttribute("aria-disabled", "true");
         else button?.removeAttribute("aria-disabled");
@@ -655,14 +655,14 @@ export function watchPairing(ctx) {
   };
 }
 
-// Devices and Network use the same outgoing pairing slot. The IPC reply only
+// Every panel uses the same outgoing pairing slot. The IPC reply only
 // assigns an attempt number. Keep the slot until that attempt actually ends.
-export function pairingRequests(ctx, root, { onOtherPair, onPairing, onWindowChange, onDismiss } = {}) {
+export function pairingRequests(ctx, root, { onOtherPair, onPairing, onWindowChange, onDismiss, onEarlier } = {}) {
   const group = pairingSession(ctx);
   const { receive, requireListener, refresh, syncWindow, clearPrevious } = group;
   // The shell can reuse a root after unmount. Only this registration
   // may receive callbacks for a request it started or remove its listener.
-  const owner = { reset: onOtherPair, onPairing, onWindowChange, onDismiss };
+  const owner = { reset: onOtherPair, onPairing, onWindowChange, onDismiss, onEarlier };
   const mounted = () => group.roots.get(root) === owner;
   group.roots.set(root, owner);
   async function setWindow(open) {
@@ -687,7 +687,8 @@ export function pairingRequests(ctx, root, { onOtherPair, onPairing, onWindowCha
         if (group.change !== change) return;
         group.change = null;
         syncWindow();
-        ctx.notify?.("The pairing window status was not confirmed. Check Devices before trying again.");
+        ctx.notify?.("Could not confirm whether this computer accepts requests. Check Connect a computer before trying again.",
+          { panel: "connect", label: "Connect a computer" });
       }, 5000);
       change.timer.unref?.();
       await ctx.ipc.invoke(open ? "pairing_open" : "pairing_close");
@@ -744,6 +745,11 @@ export function pairingRequests(ctx, root, { onOtherPair, onPairing, onWindowCha
     },
     statusCheck: () => group.recovery.control(root, owner),
     pending: group.pending,
+    // A code from another computer moves the user on to that decision. Say
+    // there how the earlier request ended, even without an engine event.
+    reportEarlier(name, message) {
+      for (const panel of group.roots.values()) panel.onEarlier?.(name, message);
+    },
     ignores: attempt => !!group.request && group.request.attempt !== attempt,
     refresh,
     async start(endpoint, onSent, onResult, name) {
@@ -818,8 +824,14 @@ export function pairingRequests(ctx, root, { onOtherPair, onPairing, onWindowCha
 
 export const pairingChoices = [
   ["control", "Mouse & keyboard"], ["text", "Clipboard"], ["files", "Files"],
-  ["none", "Pair only"], ["shared", "Shared pointer"],
+  ["shared", "Shared pointer"],
 ];
+
+/** What the other computer asked for. This never selects anything here. */
+export function pairingRequested(d, key) {
+  const field = { control: "control", text: "clipboard", files: "files", shared: "shared_pointer" }[key];
+  return d.review?.[field] === true && !(key === "shared" && d.unsupportedShared);
+}
 
 // Each shortcut changes only its own direction. Classic and shared control
 // are alternatives. Keep any independent reverse-direction grant intact.
@@ -887,8 +899,8 @@ export function reviewPairingRequest(d, request, sharedSupported) {
     if (shared && sharedSupported && d.perms.control) d.mode = "shared";
     return;
   }
-  d.mode = shared ? (sharedSupported ? "shared" : null) : request.control === true ? "control" : null;
-  d.perms = allPerms({ control: !!d.mode, clip_write: request.clipboard === true, files_receive: request.files === true });
+  d.mode = null;
+  d.perms = allPerms({});
 }
 
 // These labels describe the receiver's perspective. Include reverse grants
@@ -899,7 +911,7 @@ export function pairingComparison(d) {
   const list = items => items.filter(Boolean).join(" · ");
   return {
     requested: list([r.control && "Mouse & keyboard", r.shared_pointer && "Shared pointer",
-      r.clipboard && "Receive clipboard text", r.files && "Receive files"]) || "Pair only",
+      r.clipboard && "Receive clipboard text", r.files && "Receive files"]) || "No access",
     saved: list([s.control && "Mouse & keyboard", s.broadcast && "Receive broadcasts",
       s.clip_write && "Receive clipboard text", s.clip_read && "Share clipboard",
       s.files_receive && "Receive files", s.files_send && "Send files"]) || "No access",
@@ -910,17 +922,17 @@ export function pairingComparison(d) {
 // never obscure a grant, even if the user edits and collapses the details.
 export function pairingSummary(d) {
   const who = d.name || "the other computer";
-  if (d.loading) return "Checking saved permissions before pairing…";
+  if (d.loading) return "Checking saved access before pairing…";
   if (d.waiting) return `Waiting for ${who} to choose what to share. You’ll have up to 2 minutes to review the request when it arrives.`;
   const lines = PERMS.filter(([key]) => d.perms[key]).map(([, label]) => label(who) + ".");
   if (d.perms.broadcast && !d.perms.control) lines.push(BROADCAST_NEEDS_CONTROL);
   if (d.mode === "control" && d.initiator) {
     lines.push(`Use this keyboard and mouse to control ${who} if it allows control.`);
   }
-  if (d.make) lines.push("Enable “Control other devices” for this computer. This also applies to other paired devices that allow control.");
+  if (d.make) lines.push("Enable “Control other computers” for this computer. This also applies to other paired computers that allow control.");
   if (d.mode === "shared") lines.push("Allow control on both computers and turn on shared pointer in Settings on each one.");
-  if (!lines.length) lines.push("Pair without granting access. You can change permissions in Devices later.");
-  if (d.existing) lines.push("Pairing again replaces this device’s previous permissions with these choices.");
+  if (!lines.length) lines.push(d.sent ? "Pairing without access. You can change access in Devices later." : "Nothing is selected.");
+  if (d.existing) lines.push("Pairing again replaces the access saved for that computer with these choices.");
   return lines.join("\n");
 }
 

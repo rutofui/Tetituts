@@ -611,7 +611,7 @@ fn rejected_clipboard_gives_permission_advice_without_requiring_control() {
     );
     assert_eq!(r.part.view().status, ClipboardStatus::Failed);
     assert!(r.host.events.iter().any(
-        |e| matches!(e, EngineEvent::Notice { message, .. } if message.contains("read and write permissions")
+        |e| matches!(e, EngineEvent::Notice { message, .. } if message.contains("read and write access")
             && !message.to_lowercase().contains("control"))
     ));
 }
@@ -1378,7 +1378,7 @@ fn k3_missing_file_permission_explains_and_recovers() {
     assert!(r.tick(300).is_empty());
     assert_eq!(r.part.status, ClipboardStatus::Failed);
     assert!(r.host.events.iter().any(
-        |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("permission to send files"))
+        |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("access to send files"))
     ));
     r.host.perms.insert(T1, (all(), all()));
     assert!(r.tick(600).is_empty(), "old files stay local after a grant");
@@ -1475,7 +1475,7 @@ fn k2_revoked_file_permission_prevents_verified_publication() {
     assert!(r.h.writes().is_empty());
     assert_eq!(r.part.status, ClipboardStatus::Failed);
     assert!(r.host.events.iter().any(
-        |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("permission to receive files"))
+        |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("access to receive files"))
     ));
 }
 

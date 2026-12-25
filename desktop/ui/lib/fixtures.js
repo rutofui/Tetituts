@@ -14,6 +14,8 @@ export function toFake(raw) {
   const ev = raw?.events ?? {};
   const handlers = {};
   const reply = (name) => () => structuredClone(body(ev[name]));
+  // Enough of docs/troubleshooting.md to open the panel. The real guide has its own test.
+  handlers.help_text = () => "# Help\n\n## Connect two computers\n\nSelect **Connect a computer** on both.\n\n### No computers appear\n\nCheck the network.\n";
   if (ev.settings) {
     handlers.settings_get = () => structuredClone(ev.settings);
     handlers.settings_set = () => undefined;

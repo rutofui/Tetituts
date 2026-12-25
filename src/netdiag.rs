@@ -110,9 +110,9 @@ fn code_for(step: Step, err: &io::Error) -> DiagCode {
 }
 
 fn advice_for(step: Step, code: DiagCode, tailscale: bool) -> String {
-    const TS: &str = "Make sure Tailscale is running on both devices and check the destination \
+    const TS: &str = "Make sure Tailscale is running on both computers and check the destination \
         firewall and tailnet ACL for the app's port.";
-    const LAN: &str = "Make sure Tetituts is running and listening on the destination device, \
+    const LAN: &str = "Make sure Tetituts is running and listening on the other computer, \
         the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.";
     let tail = if tailscale { TS } else { LAN };
     match code {
@@ -133,7 +133,7 @@ fn advice_for(step: Step, code: DiagCode, tailscale: bool) -> String {
             "The connection timed out. Check that Tetituts is running and accepting incoming \
              connections at this address. On the receiving computer, check the firewall for \
              the app’s TCP port and active network profile. If both computers are on the same \
-             Wi-Fi, check whether it isolates devices."
+             Wi-Fi, check whether it isolates them from each other."
                 .to_string()
         }
         DiagCode::Timeout => format!("The connection timed out. The destination did not respond. {tail}"),
@@ -144,7 +144,7 @@ fn advice_for(step: Step, code: DiagCode, tailscale: bool) -> String {
         DiagCode::Reset => format!("The destination reset the connection. {tail}"),
         DiagCode::PermissionDenied => {
             "A local policy or firewall blocked the connection. Check the app's network \
-             permissions and the firewall on this device."
+             permissions and the firewall on this computer."
                 .to_string()
         }
         DiagCode::HandshakeFailed => {
@@ -153,7 +153,7 @@ fn advice_for(step: Step, code: DiagCode, tailscale: bool) -> String {
                 .to_string()
         }
         DiagCode::UntrustedPeer => {
-            "The destination device's identity is unrecognized. Pair it, or pair it again \
+            "The other computer's identity is unrecognized. Pair it, or pair it again \
              if its identity changed."
                 .to_string()
         }

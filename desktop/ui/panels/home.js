@@ -1,14 +1,16 @@
 import { element, liveStatus } from "../lib/dom.js";
 import { isSinglePress } from "../lib/keyboard.js";
-import { captureFailed, controlReason, macInputNeeds, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
+import { captureFailed, controlReason, macInputNeeds, macInputProgress, macInputRoles, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
   sharedCrossingReason, SHARED_START, showControl, waylandCaptureReason, waylandEdgeHint } from "../lib/control.js";
+import { placeCaptions, widen } from "../lib/captions.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
-import { pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
+import { pairingRequests, pairingWindow } from "../lib/pairing.js";
 import { sessionOs } from "../lib/support.js";
 import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
 import { clipboardScope } from "../lib/sharing.js";
+import { slowerPath } from "./devices/route.js";
 
 const idOf = (s, id) => id === "self" ? s.me.id : id;
 const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
@@ -31,123 +33,96 @@ export function mount(root, ctx) {
     return wrap;
   };
   const first = make("div", { class: "home-welcome" });
-  const add = () => ctx.show("devices", { add: true });
+  const connect = () => ctx.show("connect", { start: true });
   const requests = pairingRequests(ctx, root, { onWindowChange: updatePairing });
-  const title = make("h2");
-  const guide = make("p", { ...liveStatus, id: "home-pair-guide" });
-  const countdown = make("span", { class: "home-countdown", role: "timer" });
-  const actions = make("div", { class: "home-pair-actions" });
-  const addFirst = button("add-first", "Find nearby computers", add);
-  let pairingNotice, pairingTimer;
-  const changePairing = open => () => {
-    const b = first.hidden ? pairing : open ? allow : stop;
-    if (root.hidden || (open && first.hidden) || b.hidden || b.disabled || b.hasAttribute("aria-disabled")) return;
-    ctx.dismiss_notice?.(pairingNotice);
-    requests.setWindow(open).catch(e => {
-      pairingNotice = ctx.notify(e?.message || "Could not change the pairing window.");
-    });
-  };
-  const retry = requests.retryButton();
-  const recovery = make("p", { ...liveStatus, class: "home-hint", id: "home-pair-recovery" });
-  const allow = button("pairing-open", "Allow pairing for 60 seconds", changePairing(true));
-  const stop = button("pairing-close", "Close pairing", changePairing(false));
-  for (const b of [allow, stop]) {
-    b.setAttribute("aria-describedby", "home-pair-guide");
-  }
-  actions.append(addFirst, allow, stop, retry);
-  const settings = button("pairing-settings", "Open Settings", () => ctx.show("settings", { listening: true }));
-  const moreConnections = make("details");
-  moreConnections.append(make("summary", {}, "More connection options"),
-    button("manual-first", "Connect by address", () => ctx.show("connect", { manual: true })),
-    button("network-first", "Network & Tailscale", () => ctx.show("connect")));
+  const addFirst = button("add-first", "Connect a computer", connect);
+  addFirst.classList.add("ui-primary");
+  addFirst.setAttribute("aria-describedby", "home-connect-note");
   first.append(make("span", { class: "home-illustration", "aria-hidden": "true" }),
-    title, guide, countdown, actions, settings, moreConnections);
-  const pairing = button("pairing-active", "Pairing is open · Review or close", () => {
-    if (s?.pairing?.awaiting_decision) changePairing(false)();
-    else add();
-  });
+    make("h2", {}, "Connect your computers"),
+    make("p", {}, "Open Tetituts on both computers, on the same network. Then select Connect a computer on each."),
+    addFirst,
+    make("p", { class: "home-hint", id: "home-connect-note" },
+      "This also lets another computer send a request for 60 seconds. You compare a code before sharing anything."));
+  // Pairing happens in one place. Home only says that it is still going on.
+  const pairing = button("pairing-active", "", () => ctx.show("connect"));
+  let pairingTimer;
   function updatePairing() {
-    const remaining = (s?.pairing?.open_until ?? 0) - Date.now();
-    const { open, receiving, reviewing, canStop, missing, canRetry, message } = pairingWindow(ctx, s?.pairing);
-    recovery.hidden = !first.hidden || !missing;
-    if (!recovery.hidden) set(recovery, message);
-    // Keep a single retry in the tab order, including after the first pair.
-    if (canRetry && first.hidden === actions.contains(retry)) {
-      retry.remove();
-      if (first.hidden) root.insertBefore(retry, pairing);
-      else actions.append(retry);
-    }
-    retry.hidden = !canRetry;
-    retry.setAttribute("aria-describedby", first.hidden ? "home-pair-recovery" : "home-pair-guide");
-    pairing.hidden = !canStop || !first.hidden;
-    set(pairing, reviewing ? "Close pairing" : "Pairing is open · Review or close");
-    if (pairingTimer && (first.hidden || reviewing || !open)) {
-      clearInterval(pairingTimer);
-      pairingTimer = null;
-    }
-    if (first.hidden) return;
-    const focused = doc.activeElement;
-    const listening = s.me.listening !== false && s.settings?.listening !== false;
-    set(title, reviewing ? "Pairing in progress" : open ? "Ready to pair" : "Pair your computers");
-    set(guide, reviewing ? message : open
-      ? `On the other computer, choose Find nearby computers or open Devices. Select Add device if shown, then Pair next to ${s.me.name || "this computer"}.`
-      : !listening ? "To receive a pairing request, check “Accept incoming connections” in Settings."
-      : pairingRetryHint(s.pairing) || "Connect both computers to the same network. Allow pairing on one, then find it from the other.");
-    countdown.hidden = reviewing || !open;
-    stop.hidden = !canStop;
-    addFirst.hidden = allow.hidden = moreConnections.hidden = reviewing || open;
-    allow.disabled = !listening;
-    settings.hidden = reviewing || open || listening;
-    if (open && !reviewing) {
-      set(countdown, `${Math.ceil(remaining / 1000)} s left`);
-      if (!pairingTimer) pairingTimer = setInterval(() => {
-        const seconds = Math.ceil((s.pairing.open_until - Date.now()) / 1000);
-        if (seconds > 0) set(countdown, `${seconds} s left`);
-        else updatePairing();
-      }, 1000);
-    }
-    requests.syncWindow(receiving);
-    if (!reviewing && !root.hidden && first.contains(focused) && (focused.disabled || focused.closest("[hidden]"))) {
-      (open ? stop : listening ? allow : settings).focus?.();
-    }
+    const { open, canStop, missing } = pairingWindow(ctx, s?.pairing);
+    const focused = doc.activeElement === pairing;
+    set(pairing, missing ? "The pairing code is unavailable · Review" : "Accepting requests from other computers · View");
+    pairing.hidden = !s?.me || !(canStop || missing);
+    if (focused && pairing.hidden) (first.hidden ? stations[0]?.key : addFirst)?.focus?.();
+    clearTimeout(pairingTimer);
+    if (!open) return;
+    pairingTimer = setTimeout(updatePairing, Math.min(s.pairing.open_until - Date.now() + 50, 2 ** 31 - 1));
+    pairingTimer.unref?.();
   }
   const work = make("div", { class: "home-work" });
   const desk = make("div", { class: "home-desk" });
   const art = make("div", { class: "home-art", "aria-hidden": "true" });
   const names = make("div", { class: "home-names", role: "group", "aria-label": "Select a computer for details" });
+  const captions = make("div", { class: "home-captions", "data-aligned": "false" });
+  const elsewhere = make("div", { class: "home-elsewhere" });
+  const elsewhereTitle = make("span", { id: "home-elsewhere-title" }, "Not on the map");
+  names.append(captions, elsewhere);
   const placement = button("place-displays", "", () => {
     const missing = monitors.find(({ id, rect }) => displays.missing(id, rect.id));
     ctx.show("layout", missing ? { device: missing.id } : {});
   });
-  const note = make("p", { class: "home-hint" }, "Select a computer to see controls and permissions.");
-  desk.append(art, names, note, placement);
+  const note = make("p", { class: "home-hint" }, "Select a computer to see its controls and access.");
+  desk.append(art, names, placement);
 
-  let s, displays, picked, signature, stopDeviceKeys, monitors = [], stations = [];
+  // `shown` can offer the only controllable computer before anything is selected.
+  let s, displays, picked, shown, signature, stopDeviceKeys, monitors = [], stations = [];
   const inspect = make("div", { class: "home-inspect", id: "home-details", role: "region", "aria-labelledby": "home-details-name" });
   const info = make("div"), name = make("strong", { id: "home-details-name" }), detail = make("p");
   info.append(name, detail);
-  const take = button("control-peer", "", () => { if (!take.hidden && !ctx.pendingControl?.()) ctx.controlPeer(picked); });
+  const take = button("control-peer", "", () => { if (!take.hidden && !ctx.pendingControl?.()) ctx.controlPeer(shown); });
+  take.classList.add("ui-primary");
   const repair = button("fix-control", "", () => {
-    if (!picked || repair.hidden) return;
+    if (!shown || repair.hidden) return;
     const route = repair.getAttribute("data-route");
     if (route === "onboarding") ctx.show("onboarding", { inputRoles: { source: true, target: sharedPointerEnabled(s, ctx.os) } });
-    else if (route === "permissions") ctx.show("devices", { device: picked, permission: "control" });
-    else if (route === "layout") ctx.show("layout", { device: picked });
+    else if (route === "permissions") ctx.show("devices", { device: shown, permission: "control" });
+    else if (route === "layout") ctx.show("layout", { device: shown });
     else ctx.show("settings", { [route]: true });
   });
-  const more = button("device-details", "Device details", () =>
-    picked === s.me.id ? ctx.show("settings") :
-      ctx.show(s.peers.some(p => p.id === picked) ? "devices" : "layout", { device: picked }));
+  const more = button("device-details", "Computer details", () =>
+    shown === s.me.id ? ctx.show("settings") :
+      ctx.show(s.peers.some(p => p.id === shown) ? "devices" : "layout", { device: shown }));
   function closeDetails() {
     const prev = stations.find(x => x.id === picked);
     select(null);
     prev?.key.focus?.();
   }
   const close = button("close-details", "×", closeDetails);
-  close.setAttribute("aria-label", "Close device details");
+  close.setAttribute("aria-label", "Close computer details");
   close.setAttribute("aria-keyshortcuts", "Escape");
-  close.setAttribute("data-tooltip", "Close device details (Esc)");
+  close.setAttribute("data-tooltip", "Close computer details (Esc)");
   inspect.append(info, take, repair, more, close);
+  // Before anything is controlled, say that macOS still blocks the input.
+  const setup = make("div", { class: "home-setup", "data-role": "setup", role: "group", "aria-labelledby": "home-setup-text", hidden: "" });
+  const setupText = make("p", { id: "home-setup-text" });
+  setup.append(setupText, button("setup-permissions", "Open System permissions", () => ctx.show("onboarding")));
+  let setupHome;
+  function updateSetup() {
+    const roles = macInputRoles(s);
+    const needed = sessionOs(s?.backends, ctx.os) === "macos" && !!macInputNeeds(s.os_permissions, roles).label;
+    const home = first.hidden ? details : first;
+    if (setupHome !== home) (setupHome = home).append(setup);
+    const leaving = setup.contains(doc.activeElement);
+    setup.hidden = !needed || (first.hidden && !!shown);
+    note.hidden = !!shown || !setup.hidden;
+    if (needed) {
+      const { done, total } = macInputProgress(s.os_permissions, roles);
+      set(setupText, `Mouse and keyboard control needs system permissions on this Mac. ${done} of ${total} done.`);
+    }
+    if (leaving && setup.hidden) (first.hidden ? stations.find(x => x.id === s.me.id)?.key : addFirst)?.focus?.();
+  }
+  // Keep room for the controls, so selecting a computer never moves the map.
+  const details = make("div", { class: "home-details" });
+  details.append(note, inspect);
   work.addEventListener("keydown", e => {
     // Leave the configured return shortcut and any open dialogs alone.
     if (!isSinglePress(e, "Escape") || !picked || root.hidden || work.hidden ||
@@ -159,10 +134,15 @@ export function mount(root, ctx) {
   const share = make("div", { class: "home-sharing" });
   const heading = make("div", { class: "home-sharing-title" });
   const manage = button("manage-sharing", "Manage", () => ctx.show("transfer"));
-  heading.append(make("h2", {}, "Sharing"), manage);
+  let ongoing = null;
+  const running = button("running-transfers", "", () => ctx.show("transfer", { transfer: ongoing?.offer }));
+  const runningText = make("span"), runningNote = make("span", { "data-running-note": "" });
+  running.append(runningText, runningNote);
+  running.hidden = true;
+  heading.append(make("h2", {}, "Sharing"), running, manage);
   const clipDetails = make("div", { class: "home-clip-details" });
   const clipHint = make("p", { id: "home-clip-scope", "data-home-clipboard": "", "aria-live": "polite" });
-  const review = button("review-clipboard", "Review permissions", () => ctx.show("transfer", { clipboard: true }));
+  const review = button("review-clipboard", "Review access", () => ctx.show("transfer", { clipboard: true }));
   clipDetails.append(clipHint, review);
   const clipControl = make("div", { class: "home-clip-control" });
   const clipState = make("span", { "data-clip-switch-state": "", "aria-hidden": "true" });
@@ -204,15 +184,16 @@ export function mount(root, ctx) {
     if (move) (recovery ? checkClip : clip.disabled ? manage : clip).focus?.();
     review.hidden = !canReview;
   }
+  clip.classList.add("ui-switch");
   clip.setAttribute("role", "switch");
   clip.setAttribute("aria-label", "Clipboard sync");
   clip.setAttribute("aria-describedby", "home-clip-scope");
   const pending = button("pending-transfers", "", () => ctx.show("transfer", { pending: true }));
   share.append(heading, pending, row("Clipboard sync", clipDetails, clipControl, "clipboard"),
     row("Send files", make("p", {}, "Review the file and recipient before sending."), button("choose-files", "Choose files…", () => ctx.chooseFiles()), "files"));
-  work.append(desk, inspect, share);
-  first.hidden = work.hidden = pairing.hidden = recovery.hidden = true;
-  root.replaceChildren(recovery, pairing, requests.statusCheck(), first, work);
+  work.append(desk, details, share);
+  first.hidden = work.hidden = pairing.hidden = true;
+  root.replaceChildren(pairing, first, work);
 
   function select(id) {
     picked = picked === id ? null : id;
@@ -220,15 +201,22 @@ export function mount(root, ctx) {
   }
   function size() {
     const w = art.clientWidth, h = art.clientHeight;
-    if (!w || !h) return;
+    if (!w || !h) return alignCaptions();
     const view = fitView(monitors.map(m => m.rect), { w, h }, Math.min(w * .04, h * .08, 22));
-    for (const { rect, screen } of monitors) {
+    const spans = new Map();
+    for (const { id, rect, screen } of monitors) {
       const r = toView(rect, view);
       // A very small screen would be a misleading hit target. Its computer
       // remains available in the labelled, keyboard-accessible list.
       screen.hidden = r.w < 56 || r.h < 46;
       Object.assign(screen.style, { left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px" });
+      widen(spans, id, r);
     }
+    alignCaptions(spans, w);
+  }
+  function alignCaptions(spans, width) {
+    const placed = stations.filter(x => x.placed);
+    placeCaptions(captions, placed.map(x => x.key), placed.map(({ id }) => spans?.get(id)), width);
   }
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(size) : null;
   observer?.observe(art);
@@ -308,7 +296,12 @@ export function mount(root, ctx) {
     art.setAttribute("data-horizontal", String(singleRow));
     art.replaceChildren(...monitors.map(m => m.screen));
     art.hidden = !monitors.length;
-    names.replaceChildren(...stations.map(x => x.key));
+    const placed = stations.filter(x => x.placed), rest = stations.filter(x => !x.placed);
+    // Without any display on the map, one plain list is enough.
+    captions.replaceChildren(...(placed.length ? placed : rest).map(x => x.key));
+    elsewhere.replaceChildren(...(placed.length ? [elsewhereTitle, ...rest.map(x => x.key)] : []));
+    elsewhere.hidden = !placed.length || !rest.length;
+    stations = [...placed, ...rest];
     stopDeviceKeys = navigateGroup(stations.map(({ key }) => ({ button: key })));
     if (prior) (stations.find(x => x.id === prior.id) ?? stations[0])?.key.focus?.({ preventScroll: true });
     size();
@@ -320,21 +313,22 @@ export function mount(root, ctx) {
     const peers = s.peers ?? [];
     const local = s.me.id;
     const connections = new Map(peers.map(p => [p.id, p]));
-    const selected = connections.get(picked);
     if (picked && !stations.some(x => x.id === picked)) {
       picked = null;
       if (inspect.contains(doc.activeElement)) stations.find(x => x.id === local)?.key.focus?.();
     }
+    shown = picked ?? onlyControllable(peers);
+    const selected = connections.get(shown);
     const canAsk = showControl(s, selected, ctx.os);
     const reason = controlReason(s, selected, ctx.os);
     const shared = view.kind === "pointer" && sharedPointerEnabled(s, ctx.os);
     const waitingForMotion = view.kind === "unknown" && s.focus?.mode === "local" && sharedPointerEnabled(s, ctx.os);
     const holder = shared ? s.pointer_on : view.kind === "remote" ? s.focus.peer : local;
-    const returning = holder !== local && holder === picked;
+    const returning = holder !== local && holder === shown;
     const ready = selected?.online && !selected.pending_pair;
     const pathReason = (shared || waitingForMotion) && ready ? sharedCrossingReason(s, selected, ctx.os) : reason;
     const showPath = ready && !pathReason && (canAsk || returning || (shared && holder === local));
-    const destination = returning ? local : picked;
+    const destination = returning ? local : shown;
     const classify = (node, id, missing = false) => {
       node.setAttribute("data-receiving", String(!missing && view.receivers.has(id)));
       node.setAttribute("data-live", String(!missing && (id === local || !!connections.get(id)?.online)));
@@ -357,8 +351,9 @@ export function mount(root, ctx) {
       if (view.receivers.has(id)) parts.push(sessionReceiverLabel(s, view));
       else if (!here) parts.push(connection === "missing" ? "Not detected" : connectionLabels[connection]);
       const route = connection === "online" && routes[p?.route?.kind];
-      if (route) parts.push(route);
-      if (!placed) parts.push("Unplaced");
+      if (route) parts.push(slowerPath(p.route) ? `${route}, slow` : route);
+      if (!placed && !elsewhere.hidden) key.setAttribute("aria-describedby", "home-elsewhere-title");
+      else key.removeAttribute("aria-describedby");
       classify(key, id);
       key.setAttribute("data-connection", connection);
       key.setAttribute("aria-pressed", String(picked === id));
@@ -367,12 +362,16 @@ export function mount(root, ctx) {
       set(title, (labels ? labels + " · " : "") + displays.name(id));
       set(status, parts.join(" · "));
     });
-    inspect.hidden = !picked;
-    note.hidden = !!picked || !placement.hidden;
-    if (!picked) return;
-    const label = displays.name(picked);
+    const focused = doc.activeElement;
+    const leaving = !shown && inspect.contains(focused);
+    inspect.hidden = !shown;
+    updateSetup();
+    close.hidden = !picked;
+    if (leaving) stations.find(x => x.id === local)?.key.focus?.();
+    if (!shown) return;
+    const label = displays.name(shown);
     set(name, label);
-    set(more, picked === local ? "Settings" : selected ? "Device details" : "Arrange displays");
+    set(more, shown === local ? "Settings" : selected ? "Computer details" : "Arrange displays");
     const checkShared = ready && (waitingForMotion || (shared && (returning || holder === local)));
     const missingEdge = checkShared && !pathReason && !crossing(s, destination, holder);
     const needsPermission = checkShared
@@ -390,33 +389,49 @@ export function mount(root, ctx) {
         else if (pathReason && s.capture !== "starting") route = "sharedPointer";
       } else if (!s.me.controller) route = "control";
       else if (needsPortal) route = "wayland";
-      else if (!hasDisplay(s, selected) || (needsEdge && !reason && !crossing(s, picked))) route = "layout";
+      else if (!hasDisplay(s, selected) || (needsEdge && !reason && !crossing(s, shown))) route = "layout";
     }
-    const focused = doc.activeElement;
     take.hidden = !canAsk || !!reason || needsEdge;
     if (ctx.pendingControl?.()) take.setAttribute("aria-disabled", "true");
     else take.removeAttribute("aria-disabled");
     set(take, `Control ${label}`);
     repair.hidden = !route;
-    if ((focused === take || focused === repair) && focused.hidden) stations.find(x => x.id === picked)?.key.focus?.();
+    if ([take, repair, close].includes(focused) && focused.hidden) stations.find(x => x.id === shown)?.key.focus?.();
     repair.setAttribute("data-route", route);
-    set(repair, ({ onboarding: "System permissions", permissions: "Review permissions", layout: "Arrange displays",
+    set(repair, ({ onboarding: "System permissions", permissions: "Review access", layout: "Arrange displays",
       sharedPointer: "Pointer settings", capture: "Input settings" })[route] ?? "Open Settings");
-    const hint = picked === local ? "This computer" : !selected ? (displays.unknown(picked)
+    const hint = shown === local ? "This computer" : !selected ? (displays.unknown(shown)
       ? "This computer is no longer detected. Review its saved displays before removing them."
       : "This computer is part of the saved layout.") : !selected.online ? reason :
       missingEdge ? "No direct crossing between these computers. Check their edges in Arrange displays." :
       waitingForMotion ? pathReason || SHARED_START :
       returning || (shared && holder === local) ? pathReason || crossing(s, destination, holder) || view.message :
       !canAsk ? view.message :
-      needsEdge ? reason || waylandEdgeHint(s, picked) :
+      needsEdge ? reason || waylandEdgeHint(s, shown) :
       reason || (showPath && crossing(s, destination, holder)) || "No direct crossing from this computer. Use the Control button or arrange displays.";
     set(detail, hint);
+  }
+
+  // With one controllable computer there is nothing to choose between. Offer
+  // its control, but never mark it selected or send it any input.
+  function onlyControllable(peers) {
+    if (needsWaylandEdge(s)) return null;
+    const ready = peers.filter(p => !p.pending_pair && showControl(s, p, ctx.os) && !controlReason(s, p, ctx.os));
+    return ready.length === 1 ? ready[0].id : null;
   }
 
   return {
     refreshClipboard,
     resize: size,
+    setTransfers(next) {
+      ongoing = next;
+      if (next) {
+        set(runningText, next.text);
+        set(runningNote, next.note);
+        running.setAttribute("aria-label", [next.text, next.note, "View in Sharing"].filter(Boolean).join(" · "));
+      } else if (doc.activeElement === running) manage.focus?.();
+      running.hidden = !next;
+    },
     update(next) {
       s = next;
       const peers = s?.peers ?? [];
@@ -424,8 +439,9 @@ export function mount(root, ctx) {
       first.hidden = !s?.me || !!peers.length;
       work.hidden = !s?.me || !peers.length;
       updatePairing();
+      if (!first.hidden) updateSetup();
       if (work.hidden) {
-        if (hadFocus && !first.hidden) (stop.hidden ? addFirst : stop).focus?.();
+        if (hadFocus && !first.hidden) addFirst.focus?.();
         stopDeviceKeys?.();
         stopDeviceKeys = null;
         picked = null;
@@ -433,7 +449,8 @@ export function mount(root, ctx) {
         monitors = [];
         stations = [];
         art.replaceChildren();
-        names.replaceChildren();
+        captions.replaceChildren();
+        elsewhere.replaceChildren();
         return;
       }
       const layout = s.layout ?? {};
@@ -453,7 +470,7 @@ export function mount(root, ctx) {
       refresh();
     },
     unmount() {
-      clearInterval(pairingTimer);
+      clearTimeout(pairingTimer);
       requests.stop();
       stopDeviceKeys?.();
       observer?.disconnect();

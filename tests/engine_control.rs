@@ -145,7 +145,7 @@ fn focus_that_loses_its_session_before_the_grant_reports_the_device_offline() {
     driver.expect_event("device offline", |e| match e {
         EngineEvent::Notice { code, message }
             if *code == "fokus_tidak_tersedia"
-                && message == "The destination device is offline." =>
+                && message == "The destination computer is offline." =>
         {
             Some(())
         }
@@ -267,7 +267,7 @@ fn expect_denied(controller: &TestPeer, why: &str) {
     controller.expect_event(&format!("tujuan menolak: {why}"), |e| match e {
         EngineEvent::Notice { code, message }
             if *code == "fokus_tidak_tersedia"
-                && message.starts_with("The destination device denied control")
+                && message.starts_with("The destination computer did not allow control")
                 && message.contains(why) =>
         {
             Some(())
@@ -616,7 +616,7 @@ fn target_that_is_controlling_another_peer_refuses_with_busy() {
     });
 
     c.call_ok(Cmd::Focus(FocusTarget::Peer(t.id)));
-    expect_denied(&c, "device is busy");
+    expect_denied(&c, "the computer is busy");
     assert!(never(Duration::from_millis(1500), || {
         t.state().controlled_by.is_some()
     }));

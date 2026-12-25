@@ -80,6 +80,16 @@ export function macInputNeeds(perms, { source, target }) {
   return { accessibility, monitoring, label };
 }
 
+// How far the setup for mouse and keyboard is. Something that could not be read
+// is never counted as done.
+export function macInputProgress(perms, roles) {
+  const needs = macInputNeeds(perms, roles);
+  const steps = [];
+  if (roles.source || roles.target) steps.push(!needs.accessibility && perms?.accessibility === "granted");
+  if (roles.source) steps.push(perms?.listen_events === "granted");
+  return { done: steps.filter(Boolean).length, total: steps.length };
+}
+
 export function missingControlPermission(state, os) {
   if (sessionOs(state?.backends, os) !== "macos" || !state?.me?.controller) return "";
   return macInputNeeds(state.os_permissions, { source: true, target: false }).label;
@@ -91,8 +101,8 @@ export function captureFailed(state) {
 
 export function captureIssue(state) {
   if (state?.capture === "starting") return "Waiting for input capture. Complete any system prompt on this computer.";
-  if (state?.capture === "permission_denied") return "Input capture needs permission. Retry in Settings → Mouse and keyboard.";
-  if (captureFailed(state)) return "Input capture stopped. Retry in Settings → Mouse and keyboard.";
+  if (state?.capture === "permission_denied") return "Input capture needs system permission. Retry in Settings → Mouse & keyboard.";
+  if (captureFailed(state)) return "Input capture stopped. Retry in Settings → Mouse & keyboard.";
   return "";
 }
 
@@ -105,9 +115,9 @@ export function needsWaylandEdge(state) {
 export function waylandCaptureReason(state) {
   if (!needsWaylandEdge(state)) return "";
   const { wayland, caps } = state.backends;
-  if (wayland === false) return "Wayland input capture is off. Enable Wayland in Settings → General → Device integrations, then save and restart.";
+  if (wayland === false) return "Wayland input capture is off. Turn on Wayland in Settings → Advanced, then restart Tetituts.";
   if (Array.isArray(caps) && !caps.includes("control_source"))
-    return "Wayland input capture is unavailable. Check the InputCapture portal and desktop permissions.";
+    return "Wayland input capture is unavailable. Check the InputCapture portal and system permissions.";
   return "";
 }
 
@@ -138,12 +148,12 @@ export function hasDisplay(state, peer) {
 }
 
 export function controlReason(state, peer, os) {
-  if (!peer) return "Device unavailable.";
+  if (!peer) return "Computer unavailable.";
   if (peer.pending_pair) return "Waiting for pairing confirmation.";
-  if (!peer.online) return peer.connecting ? "Connecting…" : "Connect this device first.";
-  if (!state?.me?.controller) return "Turn on “Control other devices” in Settings.";
+  if (!peer.online) return peer.connecting ? "Connecting…" : "Not connected. Open Tetituts on that computer.";
+  if (!state?.me?.controller) return "Turn on “Control other computers” in Settings.";
   const permission = missingControlPermission(state, os);
-  if (permission) return `Allow ${permission} on this Mac to control other devices.`;
+  if (permission) return `Allow ${permission} on this Mac to control other computers.`;
   const issue = captureIssue(state);
   if (issue) return issue;
   const wayland = waylandCaptureReason(state);
@@ -152,7 +162,7 @@ export function controlReason(state, peer, os) {
   if (Array.isArray(caps) && !caps.includes("control_source"))
     return "This computer cannot capture input. Check system permissions.";
   const name = deviceLabel(state, peer.id, peer.name);
-  if (!peer.their_perms?.control) return `Allow this computer to control ${name} in that device’s permissions.`;
+  if (!peer.their_perms?.control) return `Allow this computer to control ${name} in Devices on that computer.`;
   if (Array.isArray(peer.caps) && !peer.caps.includes("control_target")) {
     const help = peer.os === "macos" ? "Check Accessibility in System Settings on that Mac."
       : peer.os === "linux" ? "Check input access in Settings on that computer. On Wayland, choose Request remote input access if available."
@@ -167,12 +177,12 @@ export function controlReason(state, peer, os) {
 // mode. Only suggest crossing from the screen that actually holds the pointer.
 export function sharedCrossingReason(s, peer, os) {
   if (!peer.my_perms?.control || !peer.their_perms?.control)
-    return "Shared pointer needs control in both directions. Review permissions on both computers.";
+    return "Shared pointer needs control in both directions. Review access on both computers.";
   if (peer.os === "linux") return "Shared pointer isn’t supported on Linux.";
   const local = sharedInputReason(s, os);
   if (local) return local;
   if (!peer.caps?.includes("shared_pointer"))
-    return `Check Shared pointer and input permissions on ${deviceLabel(s, peer.id)}.`;
+    return `Check Shared pointer and system permissions on ${deviceLabel(s, peer.id)}.`;
   if (!hasDisplay(s, peer)) return `Place a display for ${deviceLabel(s, peer.id)} in Arrange displays.`;
   return "";
 }
@@ -219,7 +229,7 @@ export function controlRequests(ctx, render) {
       if (req === pending) {
         clear();
         render();
-        ctx.notify(`${recovering ? "Could not return control" : "Could not switch devices"}. ${e?.message ?? e}`);
+        ctx.notify(`${recovering ? "Could not return control" : "Could not switch computers"}. ${e?.message ?? e}`);
       }
       return false;
     }
@@ -243,9 +253,9 @@ export function controlRequests(ctx, render) {
         if (req && req === pending && req.expired) {
           clear();
           render();
-          ctx.notify("No change in control was confirmed. Check the other device before trying again.");
+          ctx.notify("No change in control was confirmed. Check the other computer before trying again.");
         }
-      } catch (e) { ctx.notify(`Could not check device status. ${e?.message ?? e}`); }
+      } catch (e) { ctx.notify(`Could not check the status. ${e?.message ?? e}`); }
     },
     reconcile(s) {
       if (!pending) return;

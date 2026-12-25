@@ -4,7 +4,7 @@ import { errText, setAriaFlag, setText, shout, transferElements } from "./view.j
 
 // The picker and native drop share one draft. A route change invalidates the
 // reviewed destination without discarding the files to be sent.
-export function createFileSender(root, ctx, render, listHeading) {
+export function createFileSender(root, ctx, render, activeHeading) {
   const doc = root.ownerDocument;
   const { h, text, btn, title } = transferElements(doc);
   let dead = false;
@@ -32,31 +32,21 @@ export function createFileSender(root, ctx, render, listHeading) {
   const dropLive = text("p", { id: "tr-offer-status", "aria-live": "polite", "data-drop-msg": "" }, "");
   const fileNames = createSelectionList(doc, removeFile);
   const send = btn("Send files", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
-  const cancel = btn("Cancel sending", () => {
-    if (sending) return;
-    clearTimeout(expiryTimer);
-    files = [];
-    selected = null;
-    dropMsg = "";
-    render();
-    pick.focus?.();
-  }, { "data-fk": "send|cancel" });
   const check = btn("Check transfers", checkTransfers, {
     "data-fk": "send|check", "aria-describedby": "tr-offer-status",
   });
-  const clear = btn("Clear selection", clearSelection, {
-    "data-fk": "send|clear", "aria-describedby": "tr-offer-status",
-  });
+  const clear = btn("Clear selection", clearSelection, { "data-fk": "send|clear" });
   const reviewTitle = text("h3", { id: "tr-tinjau-judul" }, "");
   const folderNote = text("p", { id: "tr-folder-note" }, "This includes files in subfolders. Check for private or hidden files before sending.");
   const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
-    reviewTitle, fileNames.element, folderNote, send, cancel, check, clear);
+    reviewTitle, fileNames.element, folderNote, send, check, clear);
   const pick = btn("Choose files…", () => pickFiles(), { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
   const pickFolder = btn("Choose folder…", () => pickFiles(true), { "data-action": "pick-folder", "data-fk": "send|folder", "aria-describedby": "tr-drop-hint" });
   const dropTitle = text("strong", {}, "Drop files here");
   const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick, pickFolder);
+  const heading = title("tr-zona-judul", "files", "Send files", { tabindex: "-1" });
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-zona-judul", "data-zones": "" },
-    title("tr-zona-judul", "files", "Send files"), dropArea,
+    heading, dropArea,
     text("h3", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive);
 
   function ingest(snapshot) {
@@ -68,7 +58,7 @@ export function createFileSender(root, ctx, render, listHeading) {
       if (sending) return;
       dropMsg = same
         ? `The reviewed destination is no longer available. Check the folder and select ${same.name} again.`
-        : "The target device is no longer available. Choose another device.";
+        : "The target computer is no longer available. Choose another computer.";
     }
   }
 
@@ -80,9 +70,9 @@ export function createFileSender(root, ctx, render, listHeading) {
   }
 
   function recipientHint() {
-    if (recipients.some(x => !x.why)) return "Select a target device to continue.";
+    if (recipients.some(x => !x.why)) return "Select a target computer to continue.";
     if (recipients.some(x => x.connecting)) return "Connecting… Select a recipient when the connection is ready.";
-    return "Connect a device or check file permissions to continue.";
+    return "Connect a computer or check file access to continue.";
   }
 
   function showDrag(active) {
@@ -207,7 +197,7 @@ export function createFileSender(root, ctx, render, listHeading) {
   // unrelated. A status check must never retry or cancel a file offer.
   function pendingMessage(request) {
     return `No confirmation yet for the transfer to ${request.recipient.name}. ` +
-      "Check Transfers before sending again. Clearing the selection won’t cancel a transfer.";
+      "Look for it under In progress before sending again. Clearing the selection won’t cancel a transfer.";
   }
 
   async function checkTransfers(event) {
@@ -217,14 +207,14 @@ export function createFileSender(root, ctx, render, listHeading) {
     dropMsg = pendingMessage(request);
     render();
     if (!root.hidden) {
-      listHeading.focus?.();
-      listHeading.scrollIntoView?.({ block: "nearest" });
+      activeHeading.focus?.();
+      activeHeading.scrollIntoView?.({ block: "nearest" });
     }
     try {
       await ctx.state.refresh();
     } catch {
       if (dead || sending !== request) return;
-      dropMsg = "Could not refresh Transfers. " + pendingMessage(request);
+      dropMsg = "Could not refresh the transfers. " + pendingMessage(request);
     }
     if (dead || sending !== request) return;
     request.checking = false;
@@ -232,13 +222,15 @@ export function createFileSender(root, ctx, render, listHeading) {
   }
 
   function clearSelection(event) {
-    if (dead || !sending?.delayed || event.detail > 1) return;
-    clearTimeout(sending.timer);
+    // Clearing a draft is always safe. Once an offer was requested, wait
+    // until its reply is overdue and say that it may still start.
+    if (dead || (sending && !sending.delayed) || (sending && event?.detail > 1)) return;
+    clearTimeout(sending?.timer);
     clearTimeout(expiryTimer);
+    dropMsg = sending ? "Selection cleared. A transfer may still start. Look for it under In progress before sending again." : "";
     sending = null;
     files = [];
     selected = null;
-    dropMsg = "Selection cleared. A transfer may still start. Check Transfers before sending again.";
     render();
     if (!root.hidden) pick.focus?.();
   }
@@ -253,7 +245,7 @@ export function createFileSender(root, ctx, render, listHeading) {
       if (dead || sending !== request) return;
       request.delayed = true;
       dropMsg = pendingMessage(request);
-      const moveFocus = !root.hidden && doc.activeElement === cancel;
+      const moveFocus = !root.hidden && doc.activeElement === clear;
       render();
       if (moveFocus) check.focus?.();
     }, 5000);
@@ -296,7 +288,7 @@ export function createFileSender(root, ctx, render, listHeading) {
     setText(pick, files.length ? "Replace files…" : "Choose files…");
     setText(pickFolder, files.length ? "Replace with folder…" : "Choose folder…");
     setText(dropHint, files.length ? "New files or folders replace this selection." : state?.settings?.experimental?.drag_native
-      ? "Drop on a device here or on Home to choose it. Review before sending."
+      ? "Drop on a computer here or on Home to choose it. Review before sending."
       : "Drop on a recipient to choose it. Review before sending.");
     const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via " + (z.controller || "controller") : ""}` : " selected";
     const folder = folderSelected && files.length > 0;
@@ -317,9 +309,10 @@ export function createFileSender(root, ctx, render, listHeading) {
     if (delayed) send.setAttribute("aria-describedby", "tr-offer-status");
     else if (fileNames.conflicted()) send.setAttribute("aria-describedby", "tr-name-conflicts");
     else send.removeAttribute("aria-describedby");
-    setAriaFlag(cancel, "aria-disabled", sending);
-    cancel.hidden = delayed;
-    check.hidden = clear.hidden = !delayed;
+    setAriaFlag(clear, "aria-disabled", sending && !delayed);
+    if (delayed) clear.setAttribute("aria-describedby", "tr-offer-status");
+    else clear.removeAttribute("aria-describedby");
+    check.hidden = !delayed;
     setAriaFlag(check, "aria-busy", sending?.checking);
     setAriaFlag(check, "aria-disabled", sending?.checking);
     setText(check, sending?.checking ? "Checking transfers…" : "Check transfers");
@@ -329,9 +322,9 @@ export function createFileSender(root, ctx, render, listHeading) {
     if (sig === sigs.zones) return;
     sigs.zones = sig;
     const kids = [];
-    if (!recipients.length) kids.push(h("div", { class: "recipient-empty" },
+    if (!recipients.length) kids.push(h("div", { class: "ui-empty" },
       h("span", { class: "ui-empty-art", "aria-hidden": "true" }),
-      h("div", {}, text("p", {}, "Pair or connect a device to send files."),
+      h("div", {}, text("p", {}, "Connect a computer to send files."),
         btn("Open Devices", () => ctx.show?.("devices"), { class: "sharing-link", "data-fk": "z|devices" }))));
     for (const z of recipients) {
       const on = matchesRoute(z);
@@ -342,8 +335,8 @@ export function createFileSender(root, ctx, render, listHeading) {
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       if (z.connect) details.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: z.id }),
         { class: "sharing-link", "data-fk": `z:${z.id}|open`, "aria-label": `Open Devices for ${z.name}` }));
-      if (z.fix) details.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
-        { class: "sharing-link", "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
+      if (z.fix) details.appendChild(btn("Manage access", () => ctx.show?.("devices", { filesFor: z.id }),
+        { class: "sharing-link", "data-fk": `z:${z.id}|perms`, "aria-label": `Manage access for ${z.name}` }));
       li.appendChild(details);
       const label = on ? "Selected" : "Select";
       li.appendChild(btn(label, () => {
@@ -369,7 +362,9 @@ export function createFileSender(root, ctx, render, listHeading) {
     },
     restartBlock: () => picking ? "Finish choosing files before restarting."
       : sending ? "Wait for the transfer offer to finish."
-      : files.length ? "Send or cancel your file selection before restarting." : null,
+      : files.length ? "Send or clear your file selection before restarting." : null,
+    heading,
+    unconfirmed: () => !!sending?.delayed,
     focusFallback: () => review.hidden ? pick : review,
     showPicker() {
       if (dead || root.hidden || !state) return;

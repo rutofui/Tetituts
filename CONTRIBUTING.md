@@ -28,6 +28,26 @@ Start with the [contracts](docs/kontrak/README.md) when changing a port, an IPC 
 | Sharing panel | [The panel](desktop/ui/panels/transfer.js) coordinates the transfer list and keyboard focus. [File selection and review](desktop/ui/panels/transfer/send.js) and [clipboard controls](desktop/ui/panels/transfer/clipboard.js) manage their own pending requests. |
 | Settings panel | [The panel](desktop/ui/panels/settings.js) owns the form and saving. [App updates](desktop/ui/panels/settings/updates.js) and [diagnostics](desktop/ui/panels/settings/diagnostics.js) manage their own requests. |
 
+### Words in the interface
+
+The interface is in English. Use one word for one thing, in the UI and in the messages the engine sends to it. `desktop/ui-tests/wording.test.mjs` rejects the words on the right.
+
+| Thing | Say | Not |
+| --- | --- | --- |
+| A machine that runs Tetituts | computer | device, except in **Devices**, the name of the page |
+| What one computer lets another do | access | permissions |
+| What the operating system lets Tetituts do | system permissions | permissions on its own |
+| One pointer for all computers | shared pointer | share one pointer across devices |
+| Setting up a computer for the first time | connect a computer | add a device, pair a device, nearby devices, allow pairing |
+
+“Pairing” and “paired” are for the code comparison and the saved relationship it creates. In a sentence, “this computer” is always the one the person is looking at.
+
+### Styles and help in the interface
+
+- Take sizes, spacing, radii and colors from the tokens at the top of [the base styles](desktop/ui/style/base.css). Reuse `ui-primary`, `ui-switch`, `ui-badge`, `ui-rows` and `ui-empty` from the same file before you add a class. `desktop/ui-tests/style.test.mjs` rejects raw values, unused tokens and low contrast.
+- A switch or list in Settings saves on its own as soon as it changes. A text field or shortcut has its own **Save** and **Cancel**.
+- **Get help** shows [the troubleshooting guide](docs/troubleshooting.md) from the same build. Write one `###` heading for each problem, in the words the app uses. `desktop/ui-tests/help.test.mjs` checks that linked topics exist and that every control named in bold is still in the app.
+
 ## Build and test
 
 Install Rust with `rustup` and Node.js 22 or later. On macOS, install Xcode Command Line Tools. On Windows, use the MSVC Rust toolchain, Microsoft C++ Build Tools, and WebView2. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).

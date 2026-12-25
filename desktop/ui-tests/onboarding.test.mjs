@@ -4,8 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { UI_DIR, Element, mountPanel as mountAny, readRawFixtures } from "./harness.mjs";
 
-// Tes generik memakai OS non-macOS agar hasilnya sama di mesin mana pun; macOS menampilkan
-// "Open System Settings" untuk izin yang hanya bisa diatur di Pengaturan Sistem (diuji terpisah).
+// General tests use another OS so they give the same result on every machine.
+// macOS has its own ordered list and is tested separately.
 const mountPanel = (name, opts = {}) => mountAny(name, { ...opts, ctx: { os: "windows", ...(opts.ctx ?? {}) } });
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -85,7 +85,7 @@ test("state null aman; update berulang tidak menggandakan baris; mount tanpa pan
   m.panel.update(raw.state);
   m.panel.update(raw.state);
   assert.equal(m.root.querySelectorAll("li").length, 6);
-  assert.equal(m.root.querySelectorAll("button").length, 3);
+  assert.equal(m.root.querySelectorAll("button").length, 4);
   await tick();
   assert.deepEqual(m.ipc.calls(), []);
 });
@@ -133,24 +133,25 @@ test("update dengan os_permissions sama tidak merender ulang", async () => {
   assert.ok(btn(m, "bluetooth") === b, "tombol tidak boleh dibangun ulang");
 });
 
-test("panduan macOS mempertahankan fokus setelah pemeriksaan dan memindahkannya ke izin berikutnya", async () => {
+test("the macOS list keeps focus across checks and moves it to the next permission", async () => {
   const raw = readRawFixtures();
   Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied" });
   const m = await mountAny("onboarding", { raw, ctx: { os: "macos" } });
   m.ipc.useFake({ handlers: { os_permissions_status: () => structuredClone(raw.state.os_permissions) } });
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); };
+  const seen = [];
+  Element.prototype.focus = function () { seen.push(this); m.doc.activeElement = this; };
   try {
     m.panel.update(raw.state);
-    const accessibility = m.root.querySelector('[data-action="guide-accessibility"]');
+    const accessibility = btn(m, "accessibility");
     m.doc.activeElement = accessibility;
     m.root.querySelector('[data-action="recheck"]').click();
     await tick();
-    assert.ok(m.root.querySelector('[data-action="guide-accessibility"]') === accessibility);
+    assert.ok(btn(m, "accessibility") === accessibility);
+    assert.equal(seen.length, 0);
     const updated = structuredClone(raw.state);
     updated.os_permissions.accessibility = "granted";
     m.panel.update(updated);
-    assert.equal(focused.at(-1)?.getAttribute("data-action"), "guide-listen");
+    assert.ok(seen.at(-1) === btn(m, "listen_events"));
   } finally { m.panel.unmount(); delete Element.prototype.focus; }
 });
 
@@ -217,137 +218,143 @@ test("onboarding.js tanpa string global Tauri", () => {
   assert.ok(!src.includes("__TAURI__"));
 });
 
-test("macOS: akses jaringan lokal, bantuan input terpisah dan periksa ulang saat fokus", async () => {
-  const listeners = {};
-  const origAdd = globalThis.addEventListener;
-  const origRem = globalThis.removeEventListener;
-  globalThis.addEventListener = (t, fn) => { listeners[t] = fn; };
-  globalThis.removeEventListener = (t, fn) => { if (listeners[t] === fn) delete listeners[t]; };
-  try {
-    const raw = structuredClone(readRawFixtures());
-    raw.state.os_permissions.local_network = "denied";
-    raw.state.os_permissions.pasteboard = "not_determined";
-    raw.state.os_permissions.accessibility = "granted"; // izin input lengkap: tombol jaringan jadi aksi utama
-    const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));
-    const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
-    m.ipc.useFake({
-      state: raw.state,
-      handlers: {
-        os_permissions_status: () => all,
-        os_permissions_request: () => undefined,
-        app_reveal_location: () => "/Applications/Tetituts.app",
-        app_relaunch: () => undefined,
-      },
-    });
+async function onMac(change = {}, state = {}) {
+  const raw = structuredClone(readRawFixtures());
+  Object.assign(raw.state.os_permissions, change);
+  Object.assign(raw.state, state);
+  const shown = [];
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos", show: (...args) => shown.push(args) } });
+  m.panel.update(raw.state);
+  const next = change => {
+    raw.state = structuredClone(raw.state);
+    Object.assign(raw.state.os_permissions, change);
     m.panel.update(raw.state);
-    const tick = () => new Promise((r) => setImmediate(r));
+  };
+  return { ...m, raw, shown, next, primary: () => m.root.querySelectorAll("button").filter(b => b.classList.contains("ui-primary")).map(b => b.closest?.("[data-perm]")?.getAttribute("data-perm") ?? b.parent.getAttribute("data-perm")) };
+}
+const group = (m, name) => m.root.querySelector(`[data-role="${name}-list"]`).children.map(li => li.getAttribute("data-perm"));
 
-    const guide = m.root.querySelector("[data-macos-guide]");
-    assert.ok(guide && !guide.hasAttribute("hidden"), "panduan macOS tampil");
-    assert.ok(m.root.querySelector('[data-role="macos-help"]'), "bantuan pemecahan masalah tersedia");
-    const openNetwork = m.root.querySelector('[data-action="network-settings"]');
-    const seeDevices = m.root.querySelector('[data-action="network-devices"]');
-    assert.ok(openNetwork.hasAttribute("data-primary"));
-    openNetwork.click();
+test("macOS lists each permission once, with what mouse and keyboard need first and in order", async t => {
+  const m = await onMac({ accessibility: "denied", listen_events: "denied", post_events: "denied", local_network: "unknown", bluetooth: "not_determined", pasteboard: "denied" }, { candidates: [], peers: [] });
+  t.after(() => m.panel.unmount());
+  assert.deepEqual(group(m, "required"), ["accessibility", "listen_events"]);
+  assert.deepEqual(group(m, "other"), ["local_network", "bluetooth", "pasteboard"]);
+  assert.equal(m.root.querySelectorAll("li").length, 5);
+  assert.equal(summary(m), "0 of 2 done");
+  assert.deepEqual(m.primary(), ["accessibility"]);
+  assert.equal(stateText(m, "local_network"), "Not reported by macOS");
+  assert.equal(stateText(m, "bluetooth"), "Not requested");
+  assert.equal(stateText(m, "pasteboard"), "Off");
+  for (const li of m.root.querySelectorAll("li")) {
+    assert.equal(li.querySelectorAll("button").filter(b => !b.hidden).length, 1, li.getAttribute("data-perm"));
+  }
+  m.next({ accessibility: "granted", post_events: "granted" });
+  assert.equal(summary(m), "1 of 2 done");
+  assert.ok(btn(m, "accessibility").hidden);
+  assert.deepEqual(m.primary(), ["listen_events"]);
+  m.next({ listen_events: "granted" });
+  assert.equal(summary(m), "2 of 2 done");
+  assert.deepEqual(m.primary(), []);
+  m.next({ local_network: "denied" });
+  assert.deepEqual(m.primary(), ["local_network"]);
+});
+
+test("macOS asks for the event permission when Accessibility itself is on", async t => {
+  const m = await onMac({ accessibility: "granted", post_events: "denied", listen_events: "granted" }, { settings: { ...readRawFixtures().state.settings, shared_pointer: true } });
+  t.after(() => m.panel.unmount());
+  m.ipc.useFake({ state: m.raw.state, handlers: { os_permissions_request: () => undefined } });
+  assert.equal(summary(m), "1 of 2 done");
+  btn(m, "accessibility").click();
+  await tick();
+  assert.deepEqual(m.ipc.calls(), [{ cmd: "os_permissions_request", args: { which: "post_events" } }]);
+  assert.match(message(m), /Accessibility, turn on Tetituts/);
+});
+
+test("macOS suggests a restart only after a visit to System Settings or when capture stopped", async () => {
+  const listeners = {};
+  const saved = [globalThis.addEventListener, globalThis.removeEventListener];
+  globalThis.addEventListener = (type, fn) => { listeners[type] = fn; };
+  globalThis.removeEventListener = (type, fn) => { if (listeners[type] === fn) delete listeners[type]; };
+  try {
+    const m = await onMac({ accessibility: "granted", listen_events: "denied" });
+    let current = m.raw.state.os_permissions;
+    m.ipc.useFake({ state: m.raw.state, handlers: {
+      os_permissions_status: () => current,
+      os_permissions_request: () => undefined,
+      app_relaunch: () => undefined,
+      app_reveal_location: () => "/Applications/Tetituts.app",
+    } });
+    const restart = m.root.querySelector('[data-role="restart"]');
+    const help = m.root.querySelector('[data-role="macos-help"]');
+    const relaunch = m.root.querySelector('[data-action="relaunch-app"]');
+    assert.ok(restart.hidden && help.contains(relaunch));
+    listeners.focus();
     await tick();
-    assert.ok(seeDevices.hasAttribute("data-primary"));
-    assert.deepEqual(m.ipc.calls()[0].args, { which: "local_network" });
-    let shown;
-    m.ctx.show = (panel) => { shown = panel; };
-    seeDevices.click();
-    assert.equal(shown, "connect");
-    assert.equal(btn(m, "pasteboard").textContent, "Open System Settings");
-    assert.equal(m.root.querySelectorAll("li").length, 5);
-
+    assert.ok(restart.hidden, "returning without having opened the settings changes nothing");
+    btn(m, "listen_events").click();
+    await tick();
+    assert.ok(restart.hidden, "not while the settings are open");
+    listeners.focus();
+    await tick();
+    assert.ok(!restart.hidden && restart.contains(relaunch));
+    assert.match(restart.querySelector("p").textContent, /Already turned it on\?/);
+    relaunch.click();
+    await tick();
+    assert.equal(m.ipc.calls().at(-1).cmd, "app_relaunch");
+    current = { ...current, listen_events: "granted" };
+    listeners.focus();
+    await tick();
+    assert.equal(summary(m), "2 of 2 done");
+    assert.ok(restart.hidden && help.contains(relaunch));
     m.root.querySelector('[data-action="reveal-app"]').click();
     await tick();
     assert.match(message(m), /\/Applications\/Tetituts\.app/);
-
-    m.root.querySelector('[data-action="relaunch-app"]').click();
-    await tick();
-
-    assert.equal(typeof listeners.focus, "function");
-    listeners.focus();
-    await tick();
-    const calls = m.ipc.calls();
-    assert.deepEqual(calls.map((c) => c.cmd), ["os_permissions_request", "app_reveal_location", "app_relaunch", "os_permissions_status"]);
-    assert.ok(m.root.querySelector('[data-role="summary"]').hidden);
-    assert.ok(openNetwork.hidden);
+    m.panel.update({ ...m.raw.state, os_permissions: current, capture: "failed" });
+    assert.ok(!restart.hidden);
+    assert.match(restart.querySelector("p").textContent, /capture isn’t running/);
     m.panel.unmount();
-    assert.equal(listeners.focus, undefined, "listener focus dibersihkan saat unmount");
-  } finally {
-    if (origAdd === undefined) delete globalThis.addEventListener;
-    else globalThis.addEventListener = origAdd;
-    if (origRem === undefined) delete globalThis.removeEventListener;
-    else globalThis.removeEventListener = origRem;
-  }
+    assert.equal(listeners.focus, undefined, "the focus listener is removed");
+  } finally { [globalThis.addEventListener, globalThis.removeEventListener] = saved; }
 });
 
-test("macOS: status LAN yang tak terbaca mengikuti penemuan perangkat tanpa menganggap izin diberikan", async () => {
-  const raw = readRawFixtures();
-  Object.assign(raw.state.os_permissions, { accessibility: "granted", local_network: "unknown" });
-  raw.state.candidates = [{ source: "ble" }];
-  raw.state.peers = [];
-  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
-  m.panel.update(raw.state);
-  const title = m.root.querySelector('[id="onb-network-title"]');
-  const help = m.root.querySelector('[data-role="macos-help"]');
-  assert.equal(title.textContent, "Connect over the local network");
-  assert.ok(help.contains(m.root.querySelector('[data-action="relaunch-app"]')));
-  assert.equal(help.hasAttribute("open"), false);
-  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_request: () => { throw Error(); } } });
-  m.root.querySelector('[data-action="network-settings"]').click();
+test("macOS reports Local Network as working only while a computer is found on it", async t => {
+  const m = await onMac({ accessibility: "granted", listen_events: "granted", local_network: "unknown" }, { candidates: [{ source: "ble" }], peers: [] });
+  t.after(() => m.panel.unmount());
+  const connect = m.root.querySelector('[data-action="view-computers"]');
+  assert.equal(stateText(m, "local_network"), "Not reported by macOS");
+  assert.ok(connect.hidden && !btn(m, "local_network").hidden);
+  m.ipc.useFake({ state: m.raw.state, handlers: { os_permissions_request: () => { throw Error(); } } });
+  btn(m, "local_network").click();
   await tick();
-  assert.match(m.root.querySelector('[data-role="network-message"]').textContent, /Privacy & Security → Local Network/);
-  m.panel.update({ ...raw.state, candidates: [{ source: "lan" }] });
-  assert.match(title.textContent, /Devices found/);
-  m.panel.update(raw.state);
-  assert.equal(title.textContent, "Connect over the local network");
-  m.panel.unmount();
+  assert.match(message(m), /Privacy & Security → Local Network/);
+  m.panel.update({ ...m.raw.state, candidates: [{ source: "lan" }] });
+  assert.equal(stateText(m, "local_network"), "Working");
+  assert.ok(!connect.hidden && btn(m, "local_network").hidden);
+  connect.click();
+  assert.deepEqual(m.shown, [["connect"]]);
+  m.panel.update(m.raw.state);
+  assert.equal(stateText(m, "local_network"), "Not reported by macOS");
 });
 
-// ---- audit UI/UX 3 ----
-test("macOS: izin input yang hilang tampil di atas kartu jaringan dan memegang tombol utama", async () => {
-  const raw = structuredClone(readRawFixtures());
-  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied", local_network: "denied" });
-  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
-  m.panel.update(raw.state);
-  const top = (n) => { while (n.parent !== m.root) n = n.parent; return m.root.children.indexOf(n); };
-  const guide = () => m.root.querySelector("[data-macos-guide]");
-  const network = () => m.root.querySelector('[data-action="network-settings"]');
-  const primary = () => m.root.querySelectorAll("[data-primary]").map((b) => b.getAttribute("data-action"));
-  assert.ok(top(guide()) < top(network()), "panduan izin input lebih dulu");
-  assert.deepEqual(primary(), ["guide-accessibility"], "hanya satu tombol utama, bukan tombol jaringan");
-  // Izin input lengkap: kartu jaringan kembali ke atas dan mengambil tombol utama.
-  const done = structuredClone(raw.state);
-  Object.assign(done.os_permissions, { accessibility: "granted", listen_events: "granted" });
-  m.panel.update(done);
-  assert.ok(top(network()) < top(guide()), "kartu jaringan lebih dulu");
-  assert.deepEqual(primary(), ["network-settings"]);
-  m.panel.unmount();
-});
-
-test("Mac input guide follows the pairing role and restores the configured role on a normal visit", async () => {
-  const raw = readRawFixtures();
-  const s = raw.state;
-  Object.assign(s.os_permissions, { accessibility: "granted", listen_events: "denied", post_events: "denied" });
-  s.me.controller = false;
-  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
-  const guide = action => m.root.querySelector(`[data-action="guide-${action}"]`);
-  m.panel.update(s);
-  assert.ok(guide("accessibility") && !guide("listen"));
-  assert.equal(stateText(m, "listen_events"), "Optional");
-  assert.doesNotMatch(m.root.querySelector('[data-role="macos-help"]').textContent, /Input Monitoring/);
+test("the macOS list follows the pairing role and restores the configured role on a normal visit", async t => {
+  const m = await onMac({ accessibility: "granted", listen_events: "denied", post_events: "denied" }, { me: { ...readRawFixtures().state.me, controller: false } });
+  t.after(() => m.panel.unmount());
+  const open = key => !btn(m, key).hidden;
+  assert.deepEqual(group(m, "required"), ["accessibility"]);
+  assert.equal(group(m, "other")[0], "listen_events");
+  assert.equal(stateText(m, "listen_events"), "Off");
+  assert.match(row(m, "listen_events").querySelector('[data-role="why"]').textContent, /Only needed to control other computers/);
+  assert.equal(summary(m), "0 of 1 done");
   m.panel.setInputRoles({ source: true, target: true });
-  assert.ok(guide("accessibility") && guide("listen"));
+  assert.deepEqual(group(m, "required"), ["accessibility", "listen_events"]);
+  assert.ok(open("accessibility") && open("listen_events"));
   m.panel.setInputRoles({ source: true, target: false });
-  assert.ok(!guide("accessibility") && guide("listen"));
+  assert.ok(!open("accessibility") && open("listen_events"));
   m.panel.setInputRoles();
-  assert.ok(guide("accessibility") && !guide("listen"));
-  m.panel.update({ ...s, settings: { ...s.settings, shared_pointer: true } });
-  assert.ok(guide("accessibility") && guide("listen"));
+  assert.deepEqual(group(m, "required"), ["accessibility"]);
+  m.panel.update({ ...m.raw.state, settings: { ...m.raw.state.settings, shared_pointer: true } });
+  assert.deepEqual(group(m, "required"), ["accessibility", "listen_events"]);
   assert.equal(m.ipc.calls().filter(c => c.cmd === "os_permissions_request").length, 0);
-  m.panel.unmount();
 });
 
 test("Mac without BLE never prompts for Bluetooth, including after rechecking permissions", async () => {
@@ -453,18 +460,14 @@ test("Wayland shows live session access and opens recovery without prompting", a
   assert.doesNotMatch(stateText(m, "listen_events"), /paused/i);
 });
 
-test("macOS opens one Local Network settings window per request and allows retry", async t => {
-  const raw = readRawFixtures();
-  raw.state.os_permissions.local_network = "denied";
-  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+test("macOS opens one settings window per request and allows a retry", async t => {
+  const m = await onMac({ local_network: "denied", accessibility: "granted", listen_events: "granted" });
   t.after(() => m.panel.unmount());
-  m.panel.update(raw.state);
   let finish;
-  m.ipc.useFake({ state: raw.state, handlers: {
+  m.ipc.useFake({ state: m.raw.state, handlers: {
     os_permissions_request: () => new Promise((resolve, reject) => { finish = { resolve, reject }; }),
   } });
-  const open = m.root.querySelector('[data-action="network-settings"]');
-  const message = m.root.querySelector('[data-role="network-message"]');
+  const open = btn(m, "local_network");
   const count = () => m.ipc.calls().filter(c => c.cmd === "os_permissions_request").length;
   open.click();
   open.click();
@@ -472,34 +475,35 @@ test("macOS opens one Local Network settings window per request and allows retry
   assert.equal(open.getAttribute("aria-busy"), "true");
   finish.reject(Error("settings unavailable"));
   await tick();
-  assert.match(message.textContent, /Local Network/);
+  assert.match(message(m), /Couldn’t open System Settings.*Local Network/);
   assert.ok(!open.hasAttribute("aria-disabled"));
   open.click();
   assert.equal(count(), 2);
-  assert.equal(message.textContent, "");
+  assert.equal(message(m), "");
   finish.resolve();
   await tick();
   assert.ok(!open.hasAttribute("aria-busy"));
-  const devices = m.root.querySelector('[data-action="network-devices"]');
-  devices.focus = () => { m.root.ownerDocument.activeElement = devices; };
-  m.root.ownerDocument.activeElement = open;
-  m.panel.update({ ...raw.state, os_permissions: { ...raw.state.os_permissions, local_network: "granted" } });
+  const connect = m.root.querySelector('[data-action="view-computers"]');
+  connect.focus = () => { m.doc.activeElement = connect; };
+  m.doc.activeElement = open;
+  m.next({ local_network: "granted" });
   assert.ok(open.hidden);
-  assert.ok(m.root.ownerDocument.activeElement === devices);
+  assert.ok(m.doc.activeElement === connect);
   open.click();
   assert.equal(count(), 2);
 });
 
 test("Held Enter does not reopen a permission prompt, Finder or Restart after a fast reply", async t => {
   const raw = readRawFixtures();
-  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied", local_network: "denied" });
+  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied", local_network: "denied", pasteboard: "denied" });
   const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
   t.after(() => m.panel.unmount());
   m.panel.update(raw.state);
   m.panel.setInputRoles({ source: true, target: true });
-  for (const action of ["guide-accessibility", "guide-listen", "network-settings", "recheck", "reveal-app", "relaunch-app"]) {
-    const btn = m.root.querySelector('[data-action="' + action + '"]');
-    assert.ok(btn, action);
+  const buttons = m.root.querySelectorAll("button");
+  assert.equal(buttons.length, 10);
+  for (const btn of buttons) {
+    const action = btn.getAttribute("data-action");
     for (const repeat of [false, true]) {
       let prevented = false;
       btn.dispatch("keydown", { key: "Enter", repeat, preventDefault() { prevented = true; } });

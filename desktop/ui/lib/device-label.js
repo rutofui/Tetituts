@@ -20,10 +20,10 @@ export function deviceLabel(state, id, fallbackName, route = []) {
   // Keep names recorded with a transfer, even for a sender outside our roster.
   for (const p of route) if (p?.device && p.name) all.unshift({ id: p.device, name: p.name });
   const device = id && all.find((p) => p.id === id);
-  const name = clean(device ? device.name : fallbackName) || "Unnamed device";
+  const name = clean(device ? device.name : fallbackName) || "Unnamed computer";
   if (!id) return name;
   const match = key(name);
-  const duplicate = all.some((p) => p.id && p.id !== id && key(p.name?.trim() || "Unnamed device") === match);
+  const duplicate = all.some((p) => p.id && p.id !== id && key(p.name?.trim() || "Unnamed computer") === match);
   return duplicate ? `${name} · ID ${code(all, id)}` : name;
 }
 

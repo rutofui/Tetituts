@@ -5,6 +5,7 @@
     "app_state",
     "copy_diagnostics",
     "open_log_folder",
+    "help_text",
     "set_listening",
     "retry_listening",
     "set_controller",

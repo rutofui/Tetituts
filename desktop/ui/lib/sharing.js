@@ -1,5 +1,5 @@
 import { connectionIssue, connectionState, deviceLabel } from "./device-label.js";
-import { isTerminal } from "./transfers.js";
+import { isOngoing, isTerminal } from "./transfers.js";
 
 // PeerView reports the last Hello, not a delivery receipt. Keep direction,
 // reachability and advertised support separate, including older snapshots.
@@ -36,19 +36,19 @@ export function clipboardScope(state) {
   const peers = (state.peers ?? []).map(p => ({ id: p.id, ...clipboardAccess(p, caps) })).filter(p => p.connected);
   if (!peers.length) {
     if (state.peers?.some(p => connectionState(p) === "connecting")) {
-      return { kind: "connecting", summary: "Connecting… New copies stay local until a device is ready." };
+      return { kind: "connecting", summary: "Connecting… New copies stay local until a computer is ready." };
     }
-    return { kind: "offline", summary: "No paired device is connected." };
+    return { kind: "offline", summary: "No paired computer is connected." };
   }
   const supported = peers.filter(p => p.text);
-  if (!supported.length) return { kind: "unsupported", summary: "No connected device supports clipboard text." };
+  if (!supported.length) return { kind: "unsupported", summary: "No connected computer supports clipboard text." };
   // Describe each pair of grants separately. An outbound grant for B and
   // an inbound grant for C must never look like two-way access to either.
   const both = supported.filter(p => p.outgoing && p.incoming);
   const send = supported.filter(p => p.outgoing && !p.incoming);
   const receive = supported.filter(p => !p.outgoing && p.incoming);
   if (!both.length && !send.length && !receive.length) return {
-    kind: "blocked", summary: "No text access. Review permissions on both computers.", review: true,
+    kind: "blocked", summary: "No text access. Review access on both computers.", review: true,
   };
   const local = deviceLabel(state, state.me?.id);
   const lines = [];
@@ -76,7 +76,7 @@ export function clipboardSummary(state) {
 }
 
 export function sharingName(state, id, origin) {
-  return deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
+  return deviceLabel(state, id, `computer ${String(id ?? "").slice(0, 8)}`, [origin]);
 }
 
 export function routeName(state, peer, other) {
@@ -112,6 +112,23 @@ export function transferDirection(state, t) {
   return `${verb} to ${name}${via}`;
 }
 
+// One line for every other view. Totals are only combined when each transfer
+// reports its size, so the percentage never jumps back as files are counted.
+export function ongoingTransfers(state, transfers) {
+  const list = (transfers ?? []).filter(isOngoing);
+  if (!state || !list.length) return null;
+  const sized = list.every(t => Number.isFinite(t.total) && t.total > 0 && Number.isFinite(t.done) && t.done >= 0);
+  const sum = key => list.reduce((n, t) => n + Math.min(t[key], t.total), 0);
+  const percent = sized ? Math.floor(100 * sum("done") / sum("total")) : null;
+  const [first] = list;
+  const phase = list.length > 1 ? "" : { offered: "Waiting for an answer", suspended: "Disconnected" }[first.state.type];
+  return {
+    count: list.length, offer: first.offer, percent,
+    text: list.length > 1 ? `${list.length} transfers in progress` : transferDirection(state, first),
+    note: phase || (percent === null ? "" : `${percent}%`),
+  };
+}
+
 // Only the controller can relay a file offer. Prefer an online direct route
 // even when a relay route is also advertised for that device.
 export function fileRecipients(state) {
@@ -130,7 +147,7 @@ export function fileRecipients(state) {
     let why = null;
     if (fix) why = `Please allow this computer to send files to ${name}.`;
     else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
-      why = "this device is not accepting files";
+      why = "that computer is not accepting files";
     }
     return { id: p.id, name, label: p.receive_label, ...(p.session && { session: p.session }), why, fix };
   });
@@ -141,7 +158,7 @@ export function fileRecipients(state) {
   const relayed = roster.filter((r) => !directIds.has(r.id)).map((r) => ({
     id: r.id, name: nameOf(r.id), label: r.receive_label, relayed: true,
     ...(r.via && { via: { ...r.via }, controller: nameOf(r.via.controller) }),
-    why: !r.files_receive ? "this device is not accepting files on this route" : null,
+    why: !r.files_receive ? "that computer is not accepting files on this route" : null,
   }));
   return direct.concat(relayed);
 }

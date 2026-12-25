@@ -680,7 +680,7 @@ impl XferPart {
         if peer == self.me.id || !cx.peers().contains(&peer) {
             cx.emit(EngineEvent::Notice {
                 code: "files_peer_offline",
-                message: "The destination device is not connected.".into(),
+                message: "The destination computer is not connected.".into(),
             });
             return None;
         };
@@ -921,7 +921,7 @@ impl XferPart {
                 cx.emit(EngineEvent::Notice {
                     code: "transfer_protocol_violation",
                     message: format!(
-                        "Device {} violated the transfer protocol ({why}).",
+                        "Computer {} violated the transfer protocol ({why}).",
                         hex8(peer)
                     ),
                 });

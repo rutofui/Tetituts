@@ -81,7 +81,7 @@ impl TransferMgr {
         let Some(env) = self.peers.get(&peer).filter(|e| e.connected).cloned() else {
             out.push(notice(
                 "files_peer_offline",
-                "The destination device is not connected.",
+                "The destination computer is not connected.",
             ));
             return out;
         };
@@ -90,7 +90,7 @@ impl TransferMgr {
         {
             out.push(notice(
                 "files_no_permission",
-                "You do not have permission to send files to this device.",
+                "Sending files to that computer is not allowed.",
             ));
             return out;
         }

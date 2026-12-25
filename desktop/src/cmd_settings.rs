@@ -55,7 +55,7 @@ fn validate_for(
             || name.chars().any(char::is_control)
     }) {
         return Err(invalid(
-            "The device name must contain 1 to 63 bytes and no control characters.",
+            "The computer name must contain 1 to 63 bytes and no control characters.",
         ));
     }
     if port == Some(0) {

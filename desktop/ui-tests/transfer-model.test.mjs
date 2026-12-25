@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createTransferTracker } from "../ui/lib/transfers.js";
+import { foldName, keepBothName, publishNameIssue, utf8Length } from "../ui/lib/validation.js";
 
 function transfer(offer, type, fields = {}) {
   return Object.freeze({
@@ -97,4 +98,22 @@ test("speed estimates expire after a stall and reset on rewind or removal", () =
   assert.equal(step(512, 5100).wake, 3000);
   tracker.snapshot(snapshot(), 5200);
   assert.deepEqual(tracker.estimate(running, 5300), empty);
+});
+
+test("suggested names keep the extension, count upward and stay valid", () => {
+  const used = names => new Set(names.map(foldName));
+  for (const [entry, taken, expected] of [
+    ["report.pdf", [], "report (2).pdf"],
+    ["report.pdf", ["REPORT (2).PDF"], "report (3).pdf"],
+    ["report (7).pdf", [], "report (8).pdf"],
+    ["archive.tar.gz", [], "archive (2).tar.gz"],
+    [".gitignore", [], ".gitignore (2)"],
+    ["Photos", [], "Photos (2)"],
+    ["Version 1.5 notes", [], "Version 1.5 notes (2)"],
+    // The storage layer reserves this prefix, so no numbered name can work.
+    [".tetituts-cache", [], ""],
+  ]) assert.equal(keepBothName(entry, used(taken)), expected, entry);
+  const long = keepBothName("é".repeat(125) + ".txt");
+  assert.ok(utf8Length(long) <= 255 && long.endsWith(" (2).txt"));
+  assert.equal(publishNameIssue(long), "");
 });

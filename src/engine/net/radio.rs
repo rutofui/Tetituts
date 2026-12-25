@@ -228,7 +228,7 @@ impl Net {
             .trim_end()
             .to_owned();
         if found.name.is_empty() {
-            found.name = "Bluetooth device".into();
+            found.name = "Computer on Bluetooth".into();
         }
         if let Some(old) = self.ble_cands.iter_mut().find(|c| c.id == found.id) {
             let changed = *old != found;

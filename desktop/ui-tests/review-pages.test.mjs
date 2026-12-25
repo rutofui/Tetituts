@@ -249,8 +249,57 @@ test("a long review shows totals and Apply before the list, with invalid names i
   fk("skip-all").click();
   const summary = root.querySelector("[data-remaining]");
   assert.equal(fk("apply").getAttribute("aria-describedby"), summary.getAttribute("id"));
-  assert.match(summary.textContent, /Rename 1 · Retry 1 · Skip 35/);
+  assert.match(summary.textContent, /Rename 1 · Same name 1 · Skip 35/);
   assert.equal(fk("unresolved").hidden, true);
   enter(fk("name|file-1.txt"), "other.txt");
   assert.ok(!fk("unresolved").hidden && disabled(fk("apply")));
+});
+
+test("Keep both resolves every conflict in two actions, without reusing a name or replacing a file", async t => {
+  const entries = [...names(18), "report (2).pdf", "report.pdf"];
+  const { root, fk, calls } = await open(t, { state: { type: "conflict", entries } });
+  fk("keep-all").click();
+  assert.match(root.querySelector("[data-remaining]").textContent, /^Keep both 20$/);
+  assert.equal(fk("name|file-0.txt").value, "file-0 (2).txt");
+  assert.equal(fk("keep|file-0.txt").getAttribute("aria-pressed"), "true");
+  assert.equal(fk("rename|file-0.txt").getAttribute("aria-pressed"), "false");
+  fk("apply").click();
+  const [{ actions }] = calls.filter(c => c.cmd === "transfer_resolve");
+  assert.deepEqual(actions.map(a => a.entry), entries);
+  assert.ok(actions.every(a => a.action.type === "rename"));
+  const saved = actions.map(a => a.action.name);
+  assert.equal(new Set(saved).size, entries.length);
+  assert.ok(saved.every(name => !entries.includes(name)));
+  assert.deepEqual(saved.slice(-2), ["report (3).pdf", "report (4).pdf"]);
+});
+
+test("Keep both skips a suggestion the destination rejected and Undo restores typed names", async t => {
+  const { root, panel, s, fk, calls } = await open(t, { state: { type: "conflict", entries: ["a.txt", "b.txt"] } });
+  const input = fk("name|a.txt");
+  enter(input, "typed.txt");
+  fk("rename|a.txt").click();
+  fk("keep-all").click();
+  assert.equal(fk("name|a.txt").value, "a (2).txt");
+  fk("undo-bulk").click();
+  assert.equal(fk("name|a.txt").value, "typed.txt");
+  assert.equal(fk("rename|a.txt").getAttribute("aria-pressed"), "true");
+  assert.equal(fk("name|b.txt").value, "");
+  fk("keep|a.txt").click();
+  fk("skip|b.txt").click();
+  fk("apply").click();
+  const sent = calls.filter(c => c.cmd === "transfer_resolve");
+  assert.deepEqual(sent[0].actions, [
+    { entry: "a.txt", action: { type: "rename", name: "a (2).txt" } },
+    { entry: "b.txt", action: { type: "skip" } },
+  ]);
+  // The suggested name was also taken. The engine reports the same entry again.
+  const publishing = structuredClone(s);
+  publishing.transfers[0].state = { type: "verified" };
+  panel.update(publishing);
+  const again = structuredClone(s);
+  again.transfers[0].state = { type: "conflict", entries: ["a.txt"] };
+  panel.update(again);
+  fk("keep|a.txt").click();
+  assert.equal(fk("name|a.txt").value, "a (3).txt");
+  assert.match(root.querySelector('[data-entry="a.txt"]').querySelector("[data-choice]").textContent, /rename to a \(3\)\.txt/);
 });

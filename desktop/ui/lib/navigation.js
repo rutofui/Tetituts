@@ -1,11 +1,14 @@
 import { element, liveStatus, preventRepeatedEnter } from "./dom.js";
-import { formatChord, isComposingKey, matchesReturnChord } from "./keyboard.js";
+import { formatChord, isComposingKey, matchesReturnChord, modifierLabels } from "./keyboard.js";
 import { sessionOs } from "./support.js";
 import { sessionView } from "./session.js";
+import { needsAction } from "./transfers.js";
 
 export const MENUS = { home: "Workspace", transfer: "Sharing", broadcast: "Broadcast", settings: "Settings" };
-const parents = { devices: "home", layout: "home", connect: "settings", onboarding: "settings" };
+const parents = { devices: "home", layout: "home", connect: "home", onboarding: "settings" };
 export const parentMenu = name => parents[name] ?? name;
+// Settings has several pages in one panel. Each has its own tab.
+export const settingsView = page => page && page !== "general" ? "settings/" + page : "settings";
 
 // Arrows move focus within a group. Enter/Space activates the focused button.
 // Tab keeps its native behaviour and can always leave either navigation group.
@@ -57,6 +60,25 @@ export function mountNavigation(doc, show, ctx) {
     picker.append(option);
     return { button, option, name, choose };
   });
+  // Ctrl+1 to Ctrl+4 open the menus in order and Ctrl+comma opens Settings,
+  // with Cmd instead of Ctrl on a Mac. The names are in each menu's tooltip.
+  const mac = ctx.os === "macos";
+  for (const [i, { button, name }] of options.entries()) {
+    const keys = [String(i + 1), ...(name === "settings" ? [","] : [])];
+    button.setAttribute("aria-keyshortcuts", keys.map(key => `${mac ? "Meta" : "Control"}+${key}`).join(" "));
+    button.setAttribute("data-tooltip", keys.map(key => `${modifierLabels(ctx.os)[mac ? "meta" : "ctrl"]} + ${key}`).join(" or "));
+  }
+  function openMenu(event) {
+    if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey || isComposingKey(event) ||
+        !event[mac ? "metaKey" : "ctrlKey"] || event[mac ? "ctrlKey" : "metaKey"]) return;
+    const item = options.find((_, i) => event.code === `Digit${i + 1}`) ??
+      (event.key === "," ? options.find(({ name }) => name === "settings") : null);
+    if (!item || sidebar?.hasAttribute("inert") || matchesReturnChord(event, current?.settings?.chord)) return;
+    event.preventDefault();
+    // The focused control may be in the panel that is now hidden.
+    if (item.choose()) (item.button.getClientRects?.().length === 0 ? picker : item.button).focus?.({ preventScroll: true });
+  }
+  doc.addEventListener("keydown", openMenu);
   let selected;
   // A width or height change can hide the focused navigation control.
   // Some WebViews blur it before reporting the resize, others afterwards.
@@ -93,7 +115,32 @@ export function mountNavigation(doc, show, ctx) {
   picker.addEventListener("change", () => {
     if (!show(picker.value)) picker.value = selected;
   });
-  pending.addEventListener("click", () => show("transfer", true, { pending: true }));
+  let waiting = 0, ongoing = null;
+  pending.addEventListener("click", () => show("transfer", true, waiting || !ongoing ? { pending: true } : { transfer: ongoing.offer }));
+  // Count decisions first. Work under way needs no answer, but it must stay
+  // visible before someone disconnects, sleeps or quits.
+  function setTransfers(transfers, running) {
+    waiting = (transfers ?? []).filter(needsAction).length;
+    ongoing = running;
+    const button = options.find(item => item.name === "transfer")?.button;
+    const label = [waiting && `${waiting} pending transfer${waiting === 1 ? "" : "s"}`,
+      running && `${running.count} in progress`].filter(Boolean).join(", ");
+    if (button) {
+      if (waiting) button.setAttribute("data-pending", String(waiting));
+      else button.removeAttribute("data-pending");
+      if (running) button.setAttribute("data-running", running.percent === null ? "…" : `${running.percent}%`);
+      else button.removeAttribute("data-running");
+      button.style.setProperty?.("--share", String((running?.percent ?? 100) / 100));
+      if (label) button.setAttribute("aria-label", `Sharing, ${label}`);
+      else button.removeAttribute("aria-label");
+    }
+    if (!label && doc.activeElement === pending) picker.focus?.({ preventScroll: true });
+    pending.hidden = !label;
+    const text = waiting ? `Sharing (${waiting})` : `Sharing · ${running?.percent == null ? "…" : `${running.percent}%`}`;
+    if (label && pending.textContent !== text) pending.textContent = text;
+    pending.setAttribute("aria-label", waiting ? `${text} · Review pending transfer${waiting === 1 ? "" : "s"}` : `Sharing, ${label}`);
+    sync();
+  }
 
   const head = el("div", { class: "shell-heading" });
   const title = el("h1");
@@ -102,11 +149,14 @@ export function mountNavigation(doc, show, ctx) {
   back.addEventListener("click", () => ctx.back());
   const views = el("nav", { class: "shell-views" });
   const sub = Object.entries({
-    home: "Home", devices: "Devices", layout: "Arrange displays",
-    settings: "General", onboarding: "System permissions", connect: "Network",
+    home: "Home", devices: "Devices", layout: "Arrange displays", connect: "Connect a computer",
+    settings: "General", "settings/input": "Mouse & keyboard", onboarding: "System permissions",
+    "settings/network": "Network", "settings/advanced": "Advanced",
   }).map(([name, text]) => {
     const button = el("button", { type: "button", "data-view": name }, text);
-    button.addEventListener("click", () => show(name));
+    const [panel, page] = name.split("/");
+    // Choosing this view is the request to connect. Selecting it again is not.
+    button.addEventListener("click", () => show(panel, false, { page, start: name === "connect" && !button.hasAttribute("aria-current") }));
     views.append(button);
     return { button, name };
   });
@@ -129,7 +179,7 @@ export function mountNavigation(doc, show, ctx) {
   const session = el("div", { class: "shell-session", "data-session": "" });
   const status = el("strong", { ...liveStatus });
   const shortcut = el("span", { "data-session-shortcut": "" });
-  const action = el("button", { type: "button", "data-session-return": "" });
+  const action = el("button", { type: "button", class: "ui-primary", "data-session-return": "" });
   const check = el("button", { type: "button", "data-check-session": "" }, "Check status");
   const progress = el("span", { ...liveStatus, "data-session-progress": "" });
   session.hidden = check.hidden = progress.hidden = true;
@@ -196,15 +246,16 @@ export function mountNavigation(doc, show, ctx) {
     session.hidden = !busy && (!current || view.kind === "local");
   }
   return {
-    select(name, canGoBack) {
+    select(name, canGoBack, page) {
       selected = parentMenu(name);
+      const current = name === "settings" ? settingsView(page) : name;
       for (const { button, name: key } of options) {
         if (key === selected) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
       }
       for (const { button, name: key } of sub) {
-        if (button !== permissionTab) button.hidden = parentMenu(key) !== selected;
-        if (key === name) button.setAttribute("aria-current", "page");
+        if (button !== permissionTab) button.hidden = parentMenu(key.split("/")[0]) !== selected;
+        if (key === current) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
       }
       syncPermissionTab();
@@ -223,6 +274,7 @@ export function mountNavigation(doc, show, ctx) {
     stop() {
       resize?.disconnect();
       sidebar?.removeEventListener("focusout", leavingNavigation);
+      doc.removeEventListener("keydown", openMenu);
       doc.removeEventListener("keydown", takeBack, true);
       doc.removeEventListener("keyup", takeBack, true);
       doc.defaultView?.removeEventListener?.("blur", disarmEscape);
@@ -235,6 +287,7 @@ export function mountNavigation(doc, show, ctx) {
       for (const part of [compact, head, session]) part.remove?.();
     },
     sync,
+    setTransfers,
     updateSession,
     shortcutFailed(message) {
       // Global shortcut registration belongs only to the incoming session.
@@ -243,15 +296,11 @@ export function mountNavigation(doc, show, ctx) {
       updateSession();
     },
     shortcutRestored() { clearShortcutFailure(); updateSession(); },
-    update(state, count) {
+    update(state) {
       if (shortcutFailure && shortcutFailure.key !== shortcutKey(state)) clearShortcutFailure();
       current = state;
       view = sessionView(state, ctx.os);
       if (escapeSession && (!inWindow() || shortcutKey(state) !== escapeSession)) disarmEscape();
-      if (!count && doc.activeElement === pending) picker.focus?.({ preventScroll: true });
-      pending.hidden = count === 0;
-      pending.textContent = `Sharing (${count})`;
-      pending.setAttribute("aria-label", `${pending.textContent} · Review pending transfer${count === 1 ? "" : "s"}`);
       updateSession();
       sync();
     },

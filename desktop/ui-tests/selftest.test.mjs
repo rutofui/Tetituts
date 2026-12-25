@@ -35,7 +35,7 @@ test("selftest ui: semua aksi pass, laporan K-LAPORAN", async () => {
   for (const n of ["fixtures", "shell-start", "state-snapshot", "mount:devices", "mount:settings", "nav:connect", "event:event_transfer",
     "transfer-edit-rename", "pairing-prompt-from-connect", "pairing-review", "pairing-confirm-permissions", "pairing-repeat-review",
     "pairing-after-approval", "pairing-retry-after-close", "same-name-permission-and-address-shortcuts",
-    "file-offer-expiry", "pairing-decision-after-timeout", "pairing-retry-from-devices", "console-errors"]) {
+    "file-offer-expiry", "pairing-decision-after-timeout", "pairing-retry-from-list", "console-errors"]) {
     assert.ok(names.includes(n), n);
   }
   assert.equal(report.version, 1);

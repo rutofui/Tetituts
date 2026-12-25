@@ -681,9 +681,9 @@ pub fn start<R: tauri::Runtime>(
                             "If a drag is stuck, release the mouse buttons and move the pointer on this computer."
                         }
                         "lease_berakhir" => {
-                            "Device control ended. Open Tetituts to check the connection."
+                            "Control ended. Open Tetituts to check the connection."
                         }
-                        _ => "Could not switch devices. Open Tetituts and check the destination.",
+                        _ => "Could not switch computers. Open Tetituts and check the destination.",
                     };
                     if notice_app
                         .notification()
@@ -1158,7 +1158,7 @@ mod tests {
             assert!(want_ble(Some(&settings(true))));
             assert_eq!(called.get(), 1);
             let message = on.err().expect("galat");
-            assert!(message.contains("Find devices"));
+            assert!(message.contains("Find computers"));
             assert!(!message.contains("tiruan"));
         } else {
             assert!(!want_ble(Some(&settings(true))), "fitur mati: selalu None");

@@ -4,15 +4,38 @@ import { element, listenerScope } from "./dom.js";
 // resolving or dismissing it must bring that action back. Transfer requests
 // also have their own complete list and a badge in the sidebar.
 const LIMIT = 8;
+// Notices can expire while someone looks at the other computer. The recent
+// ones stay readable until the app closes. They are never written to disk.
+const PAST = 30;
 
 export function mountNotices(doc, sections, show, activePanel) {
   const box = doc.querySelector("[data-notice]");
   const listeners = listenerScope();
   let items = [], serial = 0, shown, timer, next, close, hovered = false, stopped = false;
+  let past = [], pastChanged = () => {};
+  function record({ key, panel, opts, message }) {
+    // A hint repeats what a panel already shows.
+    if (opts.ifIdle) return;
+    const same = past.find(item => item.key === key && item.message === message);
+    const item = Object.assign(same ?? {}, { key, panel, opts, message, time: new Date() });
+    past = [item, ...past.filter(other => other !== item)].slice(0, PAST);
+    pastChanged();
+  }
   const focused = () => !!box?.contains(doc.activeElement);
+  // The notice floats. Tell the scroll area how much room it covers.
+  const main = doc.querySelector("main");
+  function reserve() {
+    if (!main?.style.setProperty) return;
+    const body = doc.querySelector("body");
+    if (box.offsetHeight) body.style.setProperty("--notice-room", box.offsetHeight + 14 + "px");
+    else body.style.removeProperty("--notice-room");
+  }
+  const observer = box && globalThis.ResizeObserver && new ResizeObserver(reserve);
+  observer?.observe(box);
   function expire() {
     clearTimeout(timer);
-    if (!shown || shown.panel || hovered || focused()) return;
+    // A hint may link to details without asking for a decision.
+    if (!shown || (shown.panel && !shown.opts.ifIdle) || hovered || focused()) return;
     const { id, message } = shown;
     timer = setTimeout(() => dismiss(id), Math.max(6000, message.length * 70));
     timer?.unref?.();
@@ -91,6 +114,7 @@ export function mountNotices(doc, sections, show, activePanel) {
     const message = String(text);
     const keep = shown && (hovered || focused());
     const same = items.find(item => item.key === key && item.message === message);
+    record({ key, panel, opts, message });
     if (same) {
       if (same === shown) expire();
       return same.id;
@@ -112,6 +136,8 @@ export function mountNotices(doc, sections, show, activePanel) {
   }
   return {
     notify, dismiss,
+    past: () => past,
+    onPast(changed) { pastChanged = changed; changed(); },
     opened(panel, opts) {
       // Distinct shortcuts on the same screen can each need attention.
       remove(item => item.panel === panel && (opts !== shown?.opts || item.opts === opts || panel === "transfer"));
@@ -121,9 +147,10 @@ export function mountNotices(doc, sections, show, activePanel) {
     },
     stop() {
       stopped = true;
+      observer?.disconnect();
       listeners.clear();
       clearTimeout(timer);
-      items = [];
+      items = past = [];
       if (box) box.textContent = "";
     },
   };

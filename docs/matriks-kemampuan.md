@@ -57,7 +57,7 @@ On Windows 11 Pro x64 (build 26300), after uninstalling version 0.1.0, the 0.1.1
 
 ## Shared pointer mode
 
-The shared pointer (`Settings.shared_pointer`, “Share one pointer across devices”) is opt-in and off by default. The dedicated physical gate tracks claims here by direction and actual route. [Shared pointer worksheet](gerbang/GF-POINTER.md) [Contract additions](kontrak/perubahan-g0b.md#shared-pointer-additive)
+The shared pointer (`Settings.shared_pointer`, “Shared pointer” in Settings) is opt-in and off by default. The dedicated physical gate tracks claims here by direction and actual route. [Shared pointer worksheet](gerbang/GF-POINTER.md) [Contract additions](kontrak/perubahan-g0b.md#shared-pointer-additive)
 
 | OS | Code status | Evidence and what is unverified |
 |---|---|---|
@@ -76,7 +76,7 @@ For each passing direction and route, link the GF-POINTER sheet and the applicab
 
 ### Known limits
 
-- **Pair every device with every other.** A device follows the pointer only to a device it is paired with, with **Share one pointer across devices** on at both ends and control allowed in both directions. In a hub layout (A–B and B–C paired, A–C not), a device that cannot reach the current holder keeps its own cursor and local input.
+- **Pair every device with every other.** A device follows the pointer only to a device it is paired with, with **Shared pointer** on at both ends and control allowed in both directions. In a hub layout (A–B and B–C paired, A–C not), a device that cannot reach the current holder keeps its own cursor and local input.
 - **Local and remote mouse on the holder at the same time.** The holder's own mouse and a follower's mouse both move the one pointer. Simultaneous movement adds up, and a drag started on one mouse can be disturbed by the other.
 - **Keys and gestures that do not cross.** The list below comes from reading the code. None of it has been confirmed on physical devices.
   - **Secure Input on a Mac** (a focused password field, some terminals). That Mac cannot capture its keyboard, so typing stays on it. The pointer cannot leave it across an edge, and as a follower it stops following, shows its cursor, and retries quietly until Secure Input ends.
@@ -101,7 +101,7 @@ For each passing direction and route, link the GF-POINTER sheet and the applicab
 
 ## Desktop builds and simulated devices
 
-The default desktop build includes the Bluetooth adapter for each OS and both Linux backends. Bluetooth, drag and drop, and Wayland are opt-in under **Settings → General → Device integrations**. When a reduced build omits Wayland, the file transfer and drop zone stay available. A Linux session with no input permission can still exchange files.
+The default desktop build includes the Bluetooth adapter for each OS and both Linux backends. Bluetooth, drag and drop, and Wayland are off until someone turns them on in **Settings → Advanced**. When a reduced build omits Wayland, the file transfer and drop zone stay available. A Linux session with no input permission can still exchange files.
 
 | Target | Build and test evidence | Remaining checks |
 |---|---|---|

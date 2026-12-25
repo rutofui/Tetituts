@@ -216,7 +216,7 @@ impl Sharing {
                 if copy_changed {
                     Some((offer, "The source clipboard content changed"))
                 } else if !valid {
-                    Some((offer, "The session or file permissions changed"))
+                    Some((offer, "The session or file access changed"))
                 } else if r.preparing_expired(cx.now()) {
                     Some((
                         offer,

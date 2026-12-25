@@ -789,11 +789,11 @@ fn lifecycle_explains_both_roles_and_allows_restart_after_sharing_ends() {
     let m = mesh(2);
     let (a, b) = (&m.p[A], &m.p[B]);
     m.settle_on_a();
-    for (p, role) in [(a, "Another device"), (b, "This computer")] {
+    for (p, role) in [(a, "Another computer"), (b, "This computer")] {
         let e = p.call(Cmd::AcquireLifecycle).unwrap_err();
         assert_eq!(e.code, "sesi_aktif");
         assert!(
-            e.message.contains(role) && e.message.contains("Share one pointer across devices"),
+            e.message.contains(role) && e.message.contains("Shared pointer"),
             "{e}"
         );
     }
@@ -1471,7 +1471,7 @@ fn setting_off_everywhere_keeps_classic_behaviour() {
     b.call_ok(Cmd::Focus(FocusTarget::Peer(c.id)));
     b.expect_state("B mengendalikan C", |s| is_remote(s, c.id));
     a.call_ok(Cmd::Focus(FocusTarget::Peer(b.id)));
-    expect_denied(a, "device is busy");
+    expect_denied(a, "the computer is busy");
     assert!(never(QUIET, || b.state().controlled_by.is_some()));
     assert!(is_local(&a.state()));
     for p in &m.p {

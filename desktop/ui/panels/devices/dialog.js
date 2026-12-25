@@ -2,12 +2,13 @@ import { liveError, liveStatus } from "../../lib/dom.js";
 import { isComposingKey, isSinglePress } from "../../lib/keyboard.js";
 import {
   PAIR_ACCESS_CHANGED, PERMS, allPerms, editPairingPermission,
-  pairingChoices, pairingComparison, pairingDecision, pairingEventActive, pairingProblem, pairingRequest, pairingSelected,
+  pairingChoices, pairingComparison, pairingDecision, pairingEventActive, pairingProblem, pairingRequest, pairingRequested, pairingSelected,
   pairingSummary, pairingWindow, retirePairing, reviewPairingRequest, togglePairingChoice, declineUnseen, rejectArgs,
 } from "../../lib/pairing.js";
 import { sessionOs } from "../../lib/support.js";
 
-const HOLD_MS = 1000; // Cegah klik untuk kode lama menyetujui kode baru.
+const HOLD_MS = 1000; // A click meant for the old code must not approve the new one.
+const DOUBLE_CLICK_MS = 500;
 
 export function createPairingDialog(root, ctx, view, {
   heading, pairing, getState, isDead, permissionsPending, onResult, say, sayError, commandError,
@@ -97,6 +98,7 @@ export function createPairingDialog(root, ctx, view, {
     }
   }
   function updateChoices(d) {
+    if (!d.summary) return; // Still comparing the code.
     if (d.sharedLabel) {
       const selected = d.mode === "shared";
       d.sharedLabel.textContent = selected
@@ -120,24 +122,57 @@ export function createPairingDialog(root, ctx, view, {
       else input.removeAttribute("checked");
     }
     d.summary.textContent = pairingSummary(d);
-    const accept = d.acts.querySelector('[data-action="pair-accept"]');
-    if (accept) accept.textContent = acceptLabel(d);
+    updateHold(d);
+  }
+  // Use aria-disabled, so a button that becomes unavailable keeps the focus.
+  function updateHold(d) {
+    const hold = (action, on) => {
+      const button = d.acts?.querySelector(`[data-action="${action}"]`);
+      if (on) button?.setAttribute("aria-disabled", "true");
+      else button?.removeAttribute("aria-disabled");
+    };
+    hold("pair-match", d.hold);
+    hold("pair-accept", d.hold || (!d.waiting && !d.sent && pairingSelected(d, "none")));
+    hold("pair-none", d.hold);
   }
   function acceptLabel(d) {
-    if (d.loading) return "Checking devices…";
-    if (d.waiting) return "Waiting for request…";
-    if (pairingSelected(d, "none")) return "Codes match · Pair only";
-    return d.review ? "Codes match · Allow and pair" : "Codes match · Pair";
+    if (d.loading) return "Checking computers…";
+    return d.waiting ? "Waiting for request…" : "Allow and pair";
+  }
+  // Confirming the code sends nothing. It only opens the access choices.
+  function renderMatch(d) {
+    const match = btn("pair-match", "Codes match", () => {
+      if (d !== dlg || d.hold || !attached(match)) return;
+      d.step = "access";
+      d.since = Date.now();
+      renderDialog();
+    }, { class: "ui-primary" });
+    const reject = btn("pair-reject", "Codes don’t match", () => d === dlg && attached(reject) && answer(false));
+    d.acts.replaceChildren(match, reject);
+    updateHold(d);
+    updateReviewTimer();
   }
   function renderActs(d) {
-    updateChoices(d);
     const kids = [];
-    const a = btn("pair-accept", acceptLabel(d), () => d === dlg && attached(a) && answer(true), { "aria-describedby": "dev-pair-summary" });
-    const r = btn("pair-reject", "Decline", () => d === dlg && attached(r) && answer(false));
-    if (d.waiting) a.disabled = true;
-    for (const b of [a, r]) if (d.sent) { b.disabled = true; b.setAttribute("disabled", ""); }
-    if (d.hold) a.setAttribute("aria-disabled", "true"); // bukan disabled: fokus tidak boleh jatuh ke body
-    kids.push(a);
+    // The second click of a double-click on Codes match lands on this step.
+    const act = (action, label, run, attrs) => {
+      const button = btn(action, label, e => {
+        if (d !== dlg || !attached(button) || (e?.detail && Date.now() - d.since < DOUBLE_CLICK_MS)) return;
+        run();
+      }, attrs);
+      if (d.sent) { button.disabled = true; button.setAttribute("disabled", ""); }
+      return button;
+    };
+    const a = act("pair-accept", acceptLabel(d), () => { if (!pairingSelected(d, "none")) answer(true); }, { class: "ui-primary", "aria-describedby": "dev-pair-summary" });
+    const none = act("pair-none", "Pair without access", () => {
+      if (d.sent || d.waiting || d.hold) return;
+      togglePairingChoice(d, "none");
+      updateChoices(d);
+      answer(true);
+    }, { "aria-describedby": "dev-pair-none" });
+    const r = act("pair-reject", "Decline", () => answer(false));
+    if (d.waiting) a.disabled = none.hidden = true;
+    kids.push(a, none);
     if (d.waiting && !d.loading) {
       d.retry = pairing.retryButton(true);
       d.retry.setAttribute("aria-describedby", "dev-pair-summary");
@@ -150,51 +185,108 @@ export function createPairingDialog(root, ctx, view, {
         if (d === dlg && d.sent && attached(close)) closeDialog();
       }, { "aria-describedby": "dev-pair-wait" });
       kids.push(close, el("p", { id: "dev-pair-wait", ...liveStatus },
-        `Waiting for ${d.name || "the other device"} to confirm. Closing this dialog keeps pairing in progress. You can change permissions in Devices after pairing.`));
+        `Waiting for ${d.name || "the other computer"} to confirm. Closing this dialog keeps pairing in progress. You can change access in Devices after pairing.`));
+      d.noneNote.hidden = true;
+      d.acts.replaceChildren(...kids);
+      updateChoices(d);
+      updateReviewTimer();
+      return close.focus?.();
     }
+    d.noneNote.hidden = d.waiting;
     d.acts.replaceChildren(...kids);
+    updateChoices(d);
     updateReviewTimer();
-    if (d.sent) kids[2].focus?.();
   }
   function renderDialog() {
     if (!dlg) return dlgSlot.replaceChildren();
     const d = dlg;
-    const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title", "aria-describedby": "dev-pair-code dev-pair-name", tabindex: "-1", "data-attempt": String(d.attempt) });
+    const access = d.step === "access";
+    const who = d.name || "the other computer";
+    const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title",
+      "aria-describedby": `dev-pair-code ${!access ? "dev-pair-name" : d.waiting ? "dev-pair-summary" : "dev-pair-hint"}`,
+      tabindex: "-1", "data-attempt": String(d.attempt), "data-step": access ? "access" : "code" });
+    d.box = box;
+    d.summary = d.retry = d.sharedLabel = d.alternate = d.noneNote = null;
     const title = el("div", { class: "dev-review-title" });
+    // One deadline covers both steps, so the time never starts over.
     d.timer = el("span", { "data-field": "review-time", class: "dev-hint", role: "timer", "aria-live": "off" });
-    title.append(el("h3", { id: "dev-dlg-title" }, "Compare pairing codes"), d.timer);
+    const heading = !access ? "Compare the pairing codes" : d.loading ? "Checking computers…"
+      : d.waiting ? `Waiting for ${who}` : d.review ? `Review access for ${who}` : "Choose what to share";
+    title.append(el("h3", { id: "dev-dlg-title" }, heading),
+      el("span", { class: "dev-hint", "data-field": "step" }, `Step ${access ? 2 : 1} of 2`), d.timer);
     box.append(title);
     const sas = el("p", { class: "dev-code", id: "dev-pair-code" });
+    if (access) sas.append(el("span", { "data-field": "peer_name" }, `${who} · Code`));
     sas.append(el("span", { class: "sr-only" }, `Pairing code ${Array.from(d.code).join(" ")}`),
       el("span", { "aria-hidden": "true", "data-field": "code" }, d.code));
     box.append(sas);
-    box.append(el("p", { id: "dev-pair-name", "data-field": "peer_name" }, `Device name: ${d.name}`));
-    box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
-      "This device name is unverified. Choose “Codes match” only if both screens show the same code."));
+    d.acts = el("div", { class: "dev-actions" });
+    d.error = el("p", { ...liveError, class: "dev-error", "data-pair-error": "" });
+    d.earlier = el("p", { class: "dev-hint", "data-earlier-pairing": "", ...liveStatus });
+    showEarlier();
+    if (access) renderAccess(d, box, who);
+    else renderCode(d, box);
+    const backdrop = d.backdrop = el("div", { class: "dev-backdrop" });
+    backdrop.addEventListener("pointerdown", (e) => { e.preventDefault?.(); d.box?.focus?.(); });
+    backdrop.addEventListener("click", () => { d.box?.focus?.(); });
+    dlgSlot.replaceChildren(backdrop, box);
+    // Start on the dialog itself. Holding Enter then cannot confirm a code
+    // before it was read, or run through both steps.
+    box.focus?.();
+  }
+  function renderChanges(d, box) {
     if (d.changed) {
       box.append(el("p", { class: "dev-hint", ...liveError, "data-field": "changed_note" },
-        d.crossed ? "Two requests are open. Check this code and device name on both computers."
-          : "A new request replaced the previous one. Check the code and device name again."));
+        d.crossed ? "Two requests are open. Check this code and computer name on both computers."
+          : "A new request replaced the previous one. Check the code and computer name again."));
     }
     if (d.accessChanged) {
       box.append(el("p", { class: "dev-hint", ...liveError, "data-field": "access-note" },
-        "Saved permissions changed. Check the code and review access again before pairing."));
+        "Saved access changed. Check the code and review access again before pairing."));
     }
-    const who = d.name || "the other computer";
-    const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-goals-title" });
-    d.sharedLabel = null;
-    d.alternate = null;
+  }
+  // Step 1. Only the person at both screens can tell that the codes match.
+  function renderCode(d, box) {
+    box.append(el("p", { id: "dev-pair-name", "data-field": "peer_name" }, `Computer name: ${d.name}`));
+    box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
+      "This name is unverified. Select “Codes match” only if both screens show the same code. If you didn’t expect this request, select “Codes don’t match”."));
+    renderChanges(d, box);
+    // Technical details stay behind one summary. The decision is the code.
+    const det = el("details", { "data-field": "fingerprint_box" });
+    det.append(el("summary", {}, "Security details"));
+    det.append(el("p", {}, "Fingerprint:"), el("code", { "data-field": "fingerprint" }, d.fingerprint));
+    det.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
+      d.coordinated
+        ? "Each computer has up to 120 seconds to decide. The review period starts when the request arrives. Declining ends this attempt on both computers."
+        : "This dialog may stay open for up to 120 seconds after the other computer declines. Pairing after a decline has no effect."));
+    box.append(det, d.error, d.acts, d.earlier);
+    renderMatch(d);
+  }
+  // Step 2. The code stays visible, and nothing is allowed until chosen.
+  function renderAccess(d, box, who) {
+    renderChanges(d, box);
+    const own = getState()?.me?.name;
+    const mine = own && own !== d.name ? own : "This computer";
+    const [from, to] = d.initiator ? [mine, who] : [who, mine];
+    const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-dlg-title" });
     for (const [key, label] of pairingChoices) {
       if (key === "shared" && sessionOs(getState()?.backends, ctx.os) === "linux") continue;
       // For a new receiver show only requested features. On a repeat pairing
       // leave all shortcuts available so existing access can also be removed.
-      if (d.review && !d.existing && key !== "none" && !pairingSelected(d, key)) continue;
-      const choice = btn("pair-goal", label, () => {
+      const requested = pairingRequested(d, key);
+      if (d.review && !d.existing && !requested) continue;
+      const choice = btn("pair-goal", "", () => {
         if (d.sent || d.waiting || d !== dlg) return;
         togglePairingChoice(d, key, getState()?.me?.controller);
         updateChoices(d);
       }, { "data-preset": key });
+      const text = el("span", { class: "dev-goal" });
+      text.append(el("strong", {}, label));
+      choice.append(text);
+      if (requested) choice.append(el("span", { class: "ui-badge" }, "Requested"));
       if (key !== "shared") {
+        text.append(el("span", {}, `${from} → ${to}`));
+        choice.setAttribute("aria-label", `${label} from ${from} to ${to}${requested ? ", requested" : ""}`);
         goals.append(choice);
         continue;
       }
@@ -209,9 +301,7 @@ export function createPairingDialog(root, ctx, view, {
       d.alternate.append(d.sharedLabel, description, choice);
     }
     if (!d.waiting) {
-      const heading = d.review ? `Review access for ${who}` : "What should these computers share?";
-      box.append(el("h4", { id: "dev-goals-title" }, heading));
-      let hint = "Choose matching features on both computers. You can select more than one.";
+      let hint = "Select the same features on both computers. You can select more than one.";
       if (d.review && d.existing) {
         const { requested, saved } = pairingComparison(d);
         const comparison = el("div", { class: "dev-pair-compare" });
@@ -221,33 +311,33 @@ export function createPairingDialog(root, ctx, view, {
           comparison.append(column);
         }
         box.append(comparison);
-        hint = "Choose which permissions to keep or change. Pair only clears all selections.";
+        hint = "Choose which access to keep or change.";
       } else if (d.review) {
-        hint = pairingSelected(d, "none")
-          ? (d.unsupportedShared ? "You can still pair without granting access." : `${who} requested pairing without access.`)
-          : "Turn off any requested features you don’t want to allow.";
+        hint = !goals.children.length && !d.alternate
+          ? (d.unsupportedShared ? "You can still pair without access." : `${who} asked to pair without access.`)
+          : `${who} asked for this. Select only what you want to allow.`;
       } else if (d.coordinated && d.initiator) {
-        hint = `Choose Mouse & keyboard to control ${who}. Clipboard and Files share from this computer to ${who}.`;
+        hint = `Select what to use with ${who}. The arrow shows the direction. The other person reviews it next.`;
       }
-      box.append(el("p", { class: "dev-hint", "data-role": "pair-hint" }, hint), goals);
+      box.append(el("p", { class: "dev-hint", "data-role": "pair-hint", id: "dev-pair-hint" }, hint), goals);
       if (d.alternate) box.append(d.alternate);
       if (d.unsupportedShared) box.append(el("p", { ...liveError },
         "Shared pointer isn’t supported on this computer."));
     }
     d.summary = el("p", { id: "dev-pair-summary", ...liveStatus });
     const customize = el("details", { "data-field": "customize" });
-    customize.append(el("summary", {}, "Customize permissions"));
+    customize.append(el("summary", {}, "Customize access"));
     const fs = el("fieldset", {});
-    fs.append(el("legend", {}, `Permissions for ${who}`));
+    fs.append(el("legend", {}, `Access for ${who}`));
     if (d.coordinated && d.initiator) fs.append(el("p", { class: "dev-hint" },
-      "Extra permissions apply here only. For the reverse direction, review access on the other computer too."));
+      "Extra access applies here only. For the reverse direction, review access on the other computer too."));
     const edit = (key, value) => {
       if (d.sent || d.waiting || d !== dlg) return;
       editPairingPermission(d, key, value);
       updateChoices(d);
     };
     if (d.initiator) {
-      fs.append(check("Enable “Control other devices” on this computer", d.make, v => edit("make_controller", v), { "data-dperm": "make_controller" }));
+      fs.append(check("Enable “Control other computers” on this computer", d.make, v => edit("make_controller", v), { "data-dperm": "make_controller" }));
       fs.append(el("p", { class: "dev-hint", "data-field": "controller_note" },
         "The controller can read the data it forwards, including keystrokes, clipboard contents, and files." +
         (getState()?.me?.controller ? " This setting is already on. Leaving this unchecked won’t turn it off." : "")));
@@ -258,28 +348,11 @@ export function createPairingDialog(root, ctx, view, {
     }
     customize.append(fs);
     if (!d.waiting) box.append(customize);
-    // Rincian teknis di balik satu ringkasan: keputusan utama tetap kode + izin.
-    const det = el("details", { "data-field": "fingerprint_box" });
-    det.append(el("summary", {}, "Security details"));
-    det.append(el("p", {}, "Device fingerprint:"), el("code", { "data-field": "fingerprint" }, d.fingerprint));
-    det.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
-      d.coordinated
-        ? "Each computer has up to 120 seconds to decide. The review period starts when the request arrives. Declining ends this attempt on both computers."
-        : "This dialog may stay open for up to 120 seconds after the other device declines. Choosing “Codes match” after a decline has no effect."));
-    box.append(det, d.summary);
-    d.box = box;
-    d.acts = el("div", { class: "dev-actions" });
-    d.error = el("p", { ...liveError, class: "dev-error", "data-pair-error": "" });
-    d.earlier = el("p", { class: "dev-hint", "data-earlier-pairing": "", ...liveStatus });
-    showEarlier();
-    box.append(d.error, d.acts, d.earlier);
+    d.noneNote = el("p", { class: "dev-hint", id: "dev-pair-none" }, d.existing
+      ? `“Pair without access” removes the access saved for ${who} on this computer.`
+      : `“Pair without access” only saves ${who} as a known computer. It can’t control this computer or exchange anything until you allow it in Devices.`);
+    box.append(d.summary, d.noneNote, d.error, d.acts, d.earlier);
     renderActs(d);
-    const backdrop = d.backdrop = el("div", { class: "dev-backdrop" });
-    backdrop.addEventListener("pointerdown", (e) => { e.preventDefault?.(); d.box?.focus?.(); });
-    backdrop.addEventListener("click", () => { d.box?.focus?.(); });
-    dlgSlot.replaceChildren(backdrop, box);
-    // Fokus awal pada dialog mencegah Enter menyetujui kode sebelum diperiksa.
-    box.focus?.();
   }
   async function answer(accept) {
     const d = dlg;
@@ -289,7 +362,7 @@ export function createPairingDialog(root, ctx, view, {
       : rejectArgs(d.attempt);
     if (accept && d.saved) args.before = allPerms(d.saved);
     if (accept && d.initiator && d.coordinated) args.request = pairingRequest(d);
-    // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
+    // Declining is a local decision: always close, then tell the other side.
     const sendFailed = accept ? pairing.submitted(d.attempt, d.initiator) : null;
     pendingAnswer = args;
     pendingGoal = accept ? {
@@ -307,7 +380,7 @@ export function createPairingDialog(root, ctx, view, {
     timer?.unref?.();
     try {
       await ctx.ipc.invoke("pairing_confirm", args);
-      if (!isDead() && pendingAnswer === args) say(accept ? "Waiting for the other device to confirm…" : "Pairing declined.");
+      if (!isDead() && pendingAnswer === args) say(accept ? "Waiting for the other computer to confirm…" : "Pairing declined.");
     } catch (e) {
       const superseded = isDead() || pendingAnswer !== args;
       sendFailed?.(superseded);
@@ -322,7 +395,7 @@ export function createPairingDialog(root, ctx, view, {
         // if the result event was lost or arrives after the command reply.
         retirePairing(ctx, d.attempt);
         if (dlg === d) closeDialog();
-        sayError("Saved permissions changed. Pair again to review the current access.");
+        sayError("Saved access changed. Pair again to review the current access.");
         return;
       }
       const message = commandError(e);
@@ -382,7 +455,7 @@ export function createPairingDialog(root, ctx, view, {
       d.holdTimer = null;
       if (isDead() || dlg !== d || !d.hold) return;
       d.hold = false;
-      d.acts?.querySelector('[data-action="pair-accept"]')?.removeAttribute("aria-disabled");
+      updateHold(d);
     }, HOLD_MS);
     d.holdTimer?.unref?.();
   }
@@ -408,7 +481,7 @@ export function createPairingDialog(root, ctx, view, {
       clearTimeout(d.holdTimer);
       dlg = {
         trigger: d.trigger, focus: d.focus, prompt: d.prompt, proposal: d.proposal,
-        crossed: d.crossed, changed: d.changed, accessChanged: true,
+        crossed: d.crossed, changed: d.changed, accessChanged: true, step: d.step, since: d.since,
         ...pairingDecision(d.prompt, state, waiting),
       };
     }
@@ -465,7 +538,9 @@ export function createPairingDialog(root, ctx, view, {
       dlg.proposal = ev;
       if (dlg.loading) return;
       reviewPairingRequest(dlg, ev.request, sessionOs(getState()?.backends, ctx.os) !== "linux");
-      renderDialog();
+      // While the code is being compared, only the deadline becomes relevant.
+      if (dlg.step === "access") renderDialog();
+      else updateReviewTimer();
     } else if (ev.type === "pairing_result") {
       const previous = displaced.get(ev.attempt);
       // The command reply may be the only way to identify this dial.

@@ -57,7 +57,7 @@ fn with_frontend_dist(existing: Option<&str>, dist: &str) -> String {
 const APP_COMMANDS: &[&str] = include!("permissions/commands.rs");
 
 /// Perintah khusus build dev-hooks (izin `allow-<perintah>` hanya boleh ada di build itu).
-const DEV_COMMANDS: &[&str] = &["dev_fixtures", "selftest_ui_report"];
+const DEV_COMMANDS: &[&str] = &["dev_fixtures", "selftest_ui_report", "selftest_ui_theme"];
 
 /// `dev_fixtures` hanya ada (di manifest, capability, dan handler main.rs) pada fitur dev-hooks.
 const DEV_CAPABILITY: &str = r#"{
@@ -74,7 +74,7 @@ const SELFTEST_CAPABILITY: &str = r#"{
   "identifier": "dev-selftest",
   "description": "Hanya build dev-hooks: halaman self-test ui boleh mengirim laporan (ditulis build.rs, tidak dikomit).",
   "windows": ["main"],
-  "permissions": ["allow-selftest-ui-report"]
+  "permissions": ["allow-selftest-ui-report", "allow-selftest-ui-theme"]
 }
 "#;
 

@@ -141,7 +141,7 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn ensure_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), EngineError> {
     let rt = app.try_state::<crate::app_rt::Rt>().ok_or_else(|| {
-        unavailable("Device state is unavailable. Try again when the engine is ready.")
+        unavailable("The current status is unavailable. Try again when the engine is ready.")
     })?;
     // A local pointer in the snapshot says nothing about active followers.
     // Release the probe before the network operation. Installation must obtain
@@ -180,7 +180,7 @@ fn install_access<R: tauri::Runtime>(
 > {
     let rt = app
         .try_state::<crate::app_rt::Rt>()
-        .ok_or_else(|| unavailable("Device state is unavailable."))?;
+        .ok_or_else(|| unavailable("The current status is unavailable."))?;
     let permit = LifecyclePermit::acquire(&rt.engine)?;
     let usage = app
         .try_state::<crate::profile::PackageUse>()
@@ -688,7 +688,7 @@ mod tests {
             app.handle().clone(),
             "test".into(),
         ));
-        assert!(result.unwrap_err().message.contains("Device state"));
+        assert!(result.unwrap_err().message.contains("The current status"));
     }
 
     #[test]
@@ -702,7 +702,7 @@ mod tests {
 
         let active = Arc::new(AtomicBool::new(true));
         let follower = active.clone();
-        let reason = "Another device is following this pointer. Turn off sharing in Settings.";
+        let reason = "Another computer is following this pointer. Turn off sharing in Settings.";
         let h = Harness::with_reply(move |cmd| match cmd {
             Cmd::AcquireLifecycle if follower.load(Ordering::Acquire) => {
                 Err(EngineError::new("sesi_aktif", reason))

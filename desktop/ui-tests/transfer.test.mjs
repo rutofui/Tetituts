@@ -470,7 +470,7 @@ test("konflik: transfer_resolve berbentuk arg_resolve_action.json; tanpa tebakan
   input.dispatch("input");
   one(row(ex.entry), /^Rename$/).click();
   one(row("b.txt"), /^Skip$/).click();
-  one(row("c.txt"), /^Retry save$/).click();
+  one(row("c.txt"), /^Try same name again$/).click();
   one(m.root, /^Apply choices$/).click();
   await tick();
   const calls = m.ipc.calls().filter((c) => c.cmd === "transfer_resolve");
@@ -505,7 +505,7 @@ test("relay putus di C (peer = hub, why peer_gone): teks netral, tanpa tebakan a
   s2.transfers[0].state = { type: "failed", why: "peer_gone" };
   m.panel.update(s2);
   body = txt(m.root);
-  assert.match(body, /Failed: lost the connection to the device/);
+  assert.match(body, /Failed: lost the connection to the computer/);
   assert.ok(!/peer_gone|relay/.test(body), body);
   assert.equal(buttons(m.root, /Cancel transfer/).length, 0);
 });
@@ -586,7 +586,7 @@ test("transfer headings distinguish the sender, final destination and forwarding
   update({ relay: false, origin: null, counterparty: PC }, "done");
   assert.equal(heading(), "Sent to Office PC: draft.txt");
   update({ counterparty: X }, "failed");
-  assert.equal(heading(), "Transfer to device 44444444 via Office PC: draft.txt");
+  assert.equal(heading(), "Transfer to computer 44444444 via Office PC: draft.txt");
   m.panel.unmount();
 });
 
@@ -599,7 +599,7 @@ test("origin/relay dari backend (kontrak aditif G3) dibaca bila ada", async () =
   const s2 = structuredClone(m.s);
   s2.transfers[0].state = { type: "failed", why: "peer_gone" };
   m.panel.update(s2);
-  assert.match(txt(m.root), /Failed: lost the connection to the device\. Send the files again to restart the transfer through the controller/);
+  assert.match(txt(m.root), /Failed: lost the connection to the computer\. Send the files again to restart the transfer through the controller/);
   for (const why of ["expired", "peer_timeout"]) {
     m.panel.update({ ...s2, transfers: [{ ...s2.transfers[0], state: { type: "failed", why } }] });
     assert.match(txt(m.root), /timed out.*Check what was saved/);
@@ -646,7 +646,7 @@ test("native drops track WebKit zoom and the monitor scale independently, even a
       assert.ok(zone().hasAttribute("data-file-hover"), `${session} ${scale}x${dpr}`);
       ipc.emit("tauri://drag-drop", { paths: ["/tmp/test.txt"], position });
       assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC.*test.txt/);
-      one(m.root, /^Cancel sending$/).click();
+      one(m.root, /^Clear selection$/).click();
     }
     m.panel.unmount();
   }
@@ -895,7 +895,7 @@ test("tujuan terpilih hilang: drop tidak dikirim ke perangkat lain", async () =>
   const s2 = structuredClone(m.s);
   s2.peers = s2.peers.filter((p) => p.id === PC); // tersisa satu zona
   m.panel.update(s2);
-  assert.match(txt(m.root.querySelector("[data-drop-msg]")), /no longer available\. Choose another device/);
+  assert.match(txt(m.root.querySelector("[data-drop-msg]")), /no longer available\. Choose another computer/);
   await m.drops[0](["/tmp/rahasia.pdf"]);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
   assert.ok(m.root.querySelector('[data-action="send-files"]').getAttribute("aria-disabled") === "true");
@@ -915,7 +915,7 @@ test("drop dari panel lain membuka tinjauan, satu tujuan pun tidak mengirim bila
   const review = m.root.querySelector("[data-send-review]");
   assert.equal(review.hidden, false);
   one(m.root.querySelector(`[data-zone="${PC}"]`), /^Select$/).click();
-  one(review, /^Cancel sending$/).click();
+  one(review, /^Clear selection$/).click();
   assert.equal(review.hidden, true);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
 });
@@ -1015,14 +1015,14 @@ test("the picker describes review and warns that new files replace the draft", a
   const picker = fkEl(m, "send|pick");
   const hint = m.root.querySelector(`[id="${picker.getAttribute("aria-describedby")}"]`);
   assert.match(hint.textContent, /Review before sending/);
-  assert.match(txt(m.root.querySelector("[data-zones]")), /Pair or connect/);
+  assert.match(txt(m.root.querySelector("[data-zones]")), /Connect a computer/);
   const art = m.root.querySelector('[class="ui-empty-art"]');
   assert.equal(art.getAttribute("aria-hidden"), "true");
   await m.drops[0](["/example/notes.txt"]);
   assert.equal(picker.textContent, "Replace files…");
   assert.match(hint.textContent, /replace this selection/);
   assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
-  fkEl(m, "send|cancel").click();
+  fkEl(m, "send|clear").click();
   assert.equal(picker.textContent, "Choose files…");
   assert.match(hint.textContent, /Review before sending/);
   m.panel.unmount();
@@ -1101,7 +1101,7 @@ test("drop tanpa tujuan jelas diminta memilih; unmount melepas drop dan event", 
   const m = await open();
   await m.drops[0](["/tmp/a"]);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
-  assert.match(m.root.querySelector("[data-drop-msg]").textContent, /Select a target device/);
+  assert.match(m.root.querySelector("[data-drop-msg]").textContent, /Select a target computer/);
   m.panel.unmount();
   assert.equal(m.drops.length, 0);
 });
@@ -1137,21 +1137,21 @@ test("clipboard: asal dan penerima ditampilkan bila backend menyertakan (alur B 
 test("kirim clipboard saat Broadcast aktif: clipboard_send tanpa broadcast_stop", async () => {
   const m = await open();
   assert.equal(m.s.focus.mode, "broadcast");
-  one(m.root, /^Send to Office PC$/).click();
+  one(m.root, /^Send clipboard to Office PC$/).click();
   await tick();
   const cmds = m.ipc.calls().map((c) => c.cmd);
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").map((c) => c.args), [{ peer: PC }]);
   assert.ok(!cmds.includes("broadcast_stop"));
   assert.doesNotMatch(txt(m.root.querySelector("[data-clip-msg]")), /dikirim/i);
   // perangkat dengan izin clipboard mati: tidak memanggil
-  one(m.root, /^Send to Mac Mini$/).click();
+  one(m.root, /^Send clipboard to Mac Mini$/).click();
   await tick();
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").length, 1);
 });
 
 test("papan klip dijeda mengunci tombol kirim meski izin tujuan lengkap", async () => {
   const m = await open((s) => { s.clipboard.paused = true; });
-  const b = one(m.root, /^Send to Office PC$/);
+  const b = one(m.root, /^Send clipboard to Office PC$/);
   assert.equal(b.getAttribute("aria-disabled"), "true");
   assert.ok(!b.hasAttribute("disabled"));
   assert.match(b.getAttribute("aria-label"), /paused/);
@@ -1163,14 +1163,14 @@ test("papan klip dijeda mengunci tombol kirim meski izin tujuan lengkap", async 
 // gerbang = my_perms.clip_read && their_perms.clip_write (dest_leg_ok, src/clip_sync.rs).
 test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_write lawan)", async () => {
   const m = await open((s) => { const p = s.peers[0]; p.my_perms.clip_write = false; p.my_perms.clip_read = true; p.their_perms.clip_write = true; });
-  const b = one(m.root, /^Send to Office PC$/);
+  const b = one(m.root, /^Send clipboard to Office PC$/);
   assert.equal(b.getAttribute("aria-disabled"), null);
   b.click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").map((c) => c.args), [{ peer: PC }]);
   for (const [read, write] of [[false, true], [true, false]]) {
     const m2 = await open((s) => { const p = s.peers[0]; p.my_perms.clip_write = true; p.their_perms.clip_read = true; p.my_perms.clip_read = read; p.their_perms.clip_write = write; });
-    const b2 = one(m2.root, /^Send to Office PC$/);
+    const b2 = one(m2.root, /^Send clipboard to Office PC$/);
     assert.equal(b2.getAttribute("aria-disabled"), "true", `read=${read} write=${write}`);
     b2.click();
     await tick();
@@ -1180,7 +1180,7 @@ test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_writ
 
 test("bukan pengendali: tombol kirim clipboard eksplisit tetap ada", async () => {
   const m = await open((s) => { s.me.controller = false; });
-  assert.ok(buttons(m.root, /^Send to /).length > 0);
+  assert.ok(buttons(m.root, /^Send clipboard to /).length > 0);
   assert.equal(buttons(m.root, /Pause sharing/).length, 1);
 });
 
@@ -1312,7 +1312,7 @@ test("when a pending offer disappears, focus moves to a safe remaining target", 
     m.panel.update({ ...m.s, transfers: [m.s.transfers[1]] });
     assert.equal(m.doc.activeElement, fkEl(m, `t:${RECV}`));
     m.panel.update({ ...m.s, transfers: [] });
-    assert.equal(m.doc.activeElement, m.root.querySelector('[id="tr-daftar-judul"]'));
+    assert.equal(m.doc.activeElement, m.root.querySelector('[id="tr-zona-judul"]'));
     m.panel.unmount();
   });
 });
@@ -1337,7 +1337,7 @@ test("N-4b: kursor input konflik pulih saat kartunya dibangun ulang", async () =
   });
 });
 
-for (const previous of ["Rename", "Skip", "Skip all", "Retry all saves"]) {
+for (const previous of ["Rename", "Skip", "Skip all", "Try same names again"]) {
   test(`editing a name after ${previous} requires reconfirmation and keeps focus during progress`, async () => {
     await withFocus(async () => {
       const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" }));
@@ -1351,7 +1351,7 @@ for (const previous of ["Rename", "Skip", "Skip all", "Retry all saves"]) {
         input().dispatch("input");
         one(row(), /^Rename$/).click();
       } else if (previous === "Skip") one(row(), /^Skip$/).click();
-      else if (previous === "Retry all saves") one(m.root, /^Retry all saves$/).click();
+      else if (previous === "Try same names again") one(m.root, /^Try same names again$/).click();
       assert.equal(apply().getAttribute("aria-disabled"), null);
       const live = input();
       live.focus();
@@ -1379,7 +1379,7 @@ for (const previous of ["Rename", "Skip", "Skip all", "Retry all saves"]) {
       assert.equal(calls().length, 1);
       assert.deepEqual(calls()[0].args.actions, [
         { entry: "a.txt", action: { type: "rename", name: "final.pdf" } },
-        { entry: "b.txt", action: { type: previous === "Retry all saves" ? "retry" : "skip" } },
+        { entry: "b.txt", action: { type: previous === "Try same names again" ? "retry" : "skip" } },
       ]);
       m.panel.unmount();
     });
@@ -1518,7 +1518,7 @@ test("canceling freezes conflict actions even if an earlier resolution fails", a
   assert.doesNotMatch(txt(m.root), /obsolete resolution/);
   assert.ok(m.root.querySelector("input").hasAttribute("readonly"));
   assert.equal(one(m.root, /^Apply choices$/).getAttribute("aria-disabled"), "true");
-  one(m.root, /^Retry all saves$/).click();
+  one(m.root, /^Try same names again$/).click();
   one(m.root, /^Apply choices$/).click();
   assert.equal(attempts, 1);
   failCancel(Error("cannot cancel"));
@@ -1606,7 +1606,7 @@ test("N-6: pengumuman yang sama berturut-turut tetap diumumkan ulang", async () 
   await m.drops[0](["/tmp/a"]);
   const d1 = drop.textContent;
   await m.drops[0](["/tmp/a"]);
-  assert.match(d1, /Select a target device/);
+  assert.match(d1, /Select a target computer/);
   assert.notEqual(drop.textContent, d1);
   assert.equal(drop.textContent.trim(), d1.trim());
 });
@@ -1692,7 +1692,7 @@ test("R2-2c: nama peer berubah -> teks kartu, zona, dan tombol clipboard ikut be
   m.panel.update(s2);
   assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /Sending via PC Rumah/);
   assert.match(txt(m.root.querySelector(`[data-zone="${PC}"]`)), /PC Rumah/);
-  assert.equal(fkEl(m, `c|send|${PC}`).textContent, "Send to PC Rumah");
+  assert.equal(fkEl(m, `c|send|${PC}`).textContent, "Send clipboard to PC Rumah");
 });
 
 test("R2-2d: their_perms.clip_write / online berubah -> aria-disabled tombol clipboard ikut berubah", async () => {
@@ -2145,8 +2145,8 @@ test("pilihan konflik terkunci sampai engine mengubah konflik, bukan sampai bala
   one(m.root, /^Skip all$/).click();
   one(m.root, /^Apply choices$/).click();
   await tick();
-  one(m.root, /^Retry all saves$/).click();
-  one(m.root.querySelector('li[data-entry="a.txt"]'), /^Retry save$/).click();
+  one(m.root, /^Try same names again$/).click();
+  one(m.root.querySelector('li[data-entry="a.txt"]'), /^Try same name again$/).click();
   for (const e of ["a.txt", "b.txt"]) {
     assert.match(txt(m.root.querySelector(`li[data-entry="${e}"]`)), /Choice: skip/, e);
   }
@@ -2156,7 +2156,7 @@ test("pilihan konflik terkunci sampai engine mengubah konflik, bukan sampai bala
   release();
   await tick();
   assert.ok(locked(), "balasan IPC bukan hasil resolusi");
-  one(m.root, /^Retry all saves$/).click();
+  one(m.root, /^Try same names again$/).click();
   one(m.root, /^Apply choices$/).click();
   await tick();
   assert.equal(sent, 1);
@@ -2187,14 +2187,15 @@ test("fokus pindah ke sisa daftar atau judulnya saat kartu disembunyikan", async
     const hide = one(m.root, /^Hide$/);
     m.root.ownerDocument.activeElement = hide;
     hide.click();
-    const heading = m.root.querySelector('[id="tr-daftar-judul"]');
+    // An empty history is hidden, so focus moves to the next visible heading.
+    const heading = m.root.querySelector('[id="tr-zona-judul"]');
     assert.ok(focused.at(-1) === heading, "judul daftar menerima fokus");
     assert.equal(heading.getAttribute("tabindex"), "-1");
     const m2 = await open((s) => { s.transfers = [{ ...s.transfers[0], state: { type: "failed", why: "declined" } }]; });
     const clear = one(m2.root, /^Clear history$/);
     m2.root.ownerDocument.activeElement = clear;
     clear.click();
-    assert.ok(focused.at(-1) === m2.root.querySelector('[id="tr-daftar-judul"]'), "Bersihkan riwayat yang hilang memindah fokus");
+    assert.ok(focused.at(-1) === m2.root.querySelector('[id="tr-zona-judul"]'), "Bersihkan riwayat yang hilang memindah fokus");
   } finally {
     delete proto.focus;
   }
@@ -2211,13 +2212,17 @@ test("transfer berakhir bisa disembunyikan satu per satu atau sekaligus", async 
   });
   const shown = () => m.root.querySelectorAll("li[data-transfer]").map((li) => li.getAttribute("data-transfer"));
   const clear = one(m.root, /^Clear history$/);
-  assert.equal(clear.hidden, false);
+  const section = name => m.root.querySelector(`[data-transfers="${name}"]`);
+  assert.equal(section("history").hidden, false);
+  assert.equal(section("active").querySelectorAll("li[data-transfer]").length, 1);
+  assert.equal(section("history").querySelectorAll("li[data-transfer]").length, 2);
   one(m.root.querySelector(`[data-transfer="${"c1".repeat(16)}"]`), /^Hide$/).click();
   assert.deepEqual(shown(), ["c3".repeat(16), "c2".repeat(16)], "transfer berjalan mendahului hasil sebelumnya");
   assert.equal(buttons(m.root.querySelector(`[data-transfer="${"c3".repeat(16)}"]`), /^Hide$/).length, 0, "transfer berjalan tidak bisa disembunyikan");
   clear.click();
   assert.deepEqual(shown(), ["c3".repeat(16)]);
-  assert.equal(clear.hidden, true);
+  assert.equal(section("history").hidden, true);
+  assert.equal(section("active").hidden, false);
   assert.match(m.root.querySelector("[data-announce]").textContent, /hidden/);
   // Snapshot berikutnya tidak memunculkan kembali yang sudah disembunyikan.
   m.panel.update(structuredClone(m.s));
@@ -2226,7 +2231,7 @@ test("transfer berakhir bisa disembunyikan satu per satu atau sekaligus", async 
 
 test("konflik banyak nama: pilihan untuk semua lalu Terapkan", async () => {
   const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt", "c.txt"] }, { direction: "receive" }));
-  assert.match(txt(m.root), /Tetituts preserves existing files/);
+  assert.match(txt(m.root), /Existing files are never replaced/);
   one(m.root, /^Skip all$/).click();
   one(m.root, /^Apply choices$/).click();
   await tick();
@@ -2241,9 +2246,9 @@ test("tujuan tanpa izin kirim berkas menawarkan jalan ke Perangkat", async () =>
   const m = await open((s) => { s.peers[1].online = true; });
   m.ctx.show = (p) => shown.push(p);
   const zone = m.root.querySelector(`[data-zone="${MAC}"]`);
-  one(zone, /^Manage permissions$/).click();
+  one(zone, /^Manage access$/).click();
   assert.deepEqual(shown, ["devices"]);
-  assert.equal(buttons(m.root.querySelector(`[data-zone="${PC}"]`), /^Manage permissions$/).length, 0);
+  assert.equal(buttons(m.root.querySelector(`[data-zone="${PC}"]`), /^Manage access$/).length, 0);
 });
 
 test("offline recipients link to the right device without sending or hiding a working relay", async () => {
@@ -2260,7 +2265,7 @@ test("offline recipients link to the right device without sending or hiding a wo
     assert.equal(m.doc.activeElement, openDevice);
     assert.match(openDevice.getAttribute("aria-label"), /Open Devices.*Mac Mini/);
     const prompt = m.root.querySelector("[data-drop-msg]");
-    assert.match(prompt.textContent, /Connect a device/);
+    assert.match(prompt.textContent, /Connect a computer/);
     assert.ok(one(zone(), /^Select$/).hasAttribute("disabled"));
     openDevice.click();
     assert.deepEqual(shown, [["devices", { device: MAC }]]);
@@ -2271,10 +2276,10 @@ test("offline recipients link to the right device without sending or hiding a wo
     assert.equal(buttons(zone(), /^Open Devices$/).length, 0);
     assert.equal(one(zone(), /^Select$/).hasAttribute("disabled"), false);
     assert.equal(m.doc.activeElement, one(zone(), /^Select$/));
-    assert.match(prompt.textContent, /Select a target device/);
+    assert.match(prompt.textContent, /Select a target computer/);
     m.panel.update(m.s);
     assert.equal(m.doc.activeElement, one(zone(), /^Open Devices$/));
-    assert.match(prompt.textContent, /Connect a device/);
+    assert.match(prompt.textContent, /Connect a computer/);
     assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
     m.panel.unmount();
   });
@@ -2318,7 +2323,7 @@ test("jawaban terlambat pengiriman lama tidak membuka kunci pengiriman baru", as
     assert.equal(timers.length, 1);
     timers[0](); // engine tidak mengubah apa pun: kunci dilepas
     assert.ok(!busy());
-    one(m.root, /^Retry save$/).click();
+    one(m.root, /^Try same name again$/).click();
     one(m.root, /^Apply choices$/).click();
     await tick();
     assert.equal(pending.length, 2);
@@ -2504,14 +2509,14 @@ test("snapshot tersimpan yang dipancarkan ulang tidak mengembalikan identitas at
 test("konflik: aria-pressed menandai pilihan tiap nama dan pindah saat pilihan diganti", async () => {
   const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" }));
   const row = (e) => m.root.querySelector(`li[data-entry="${e}"]`);
-  const pressed = (e) => Object.fromEntries(["Rename", "Skip", "Retry save"].map((t) => [t, one(row(e), new RegExp(`^${t}$`)).getAttribute("aria-pressed")]));
-  const none = { Rename: "false", Skip: "false", "Retry save": "false" };
+  const pressed = (e) => Object.fromEntries(["Rename", "Skip", "Try same name again"].map((t) => [t, one(row(e), new RegExp(`^${t}$`)).getAttribute("aria-pressed")]));
+  const none = { Rename: "false", Skip: "false", "Try same name again": "false" };
   assert.deepEqual(pressed("a.txt"), none);
   one(row("a.txt"), /^Skip$/).click();
   assert.deepEqual(pressed("a.txt"), { ...none, Skip: "true" });
   assert.deepEqual(pressed("b.txt"), none, "pilihan satu nama tidak menandai nama lain");
-  one(row("a.txt"), /^Retry save$/).click();
-  assert.deepEqual(pressed("a.txt"), { ...none, "Retry save": "true" });
+  one(row("a.txt"), /^Try same name again$/).click();
+  assert.deepEqual(pressed("a.txt"), { ...none, "Try same name again": "true" });
   // Rename tanpa nama ditolak: tidak ada yang tertandai sebagai pilihan rename.
   one(row("b.txt"), /^Rename$/).click();
   assert.equal(pressed("b.txt").Rename, "false");
@@ -2537,7 +2542,7 @@ test("clipboard scope distinguishes permissions from delivery, pairing and compa
   p.caps = ["clip_files"];
   assert.match(clipboardSummary(s), /supports clipboard text/);
   p.pending_pair = true;
-  assert.match(clipboardSummary(s), /No paired device is connected/);
+  assert.match(clipboardSummary(s), /No paired computer is connected/);
   p.pending_pair = false;
   p.caps = ["clip_text", "clip_mesh"];
   s.peers.push({ ...p, id: X });
@@ -2833,7 +2838,7 @@ test("Home file picker opens once and preserves an existing draft until review o
   assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC · Downloads.*sample-1.pdf/);
   await m.panel.showPicker();
   assert.equal(picks, 1);
-  fkEl(m, "send|cancel").click();
+  fkEl(m, "send|clear").click();
   await m.drops[0](["/example/test.pdf"]);
   assert.equal(confirm.getAttribute("aria-disabled"), "true");
   fkEl(m, `z:${PC}|pick`).click();
@@ -3171,15 +3176,15 @@ test("Sharing follows connection attempts and waits for a fresh choice without l
   assert.match(scope(), /Connecting.*local/);
   assert.doesNotMatch(txt(zone()), /Original folder/);
   assert.ok(one(zone(), /^Select$/).hasAttribute("disabled"));
-  assert.equal(one(clipboard(), /^Send to/).getAttribute("aria-disabled"), "true");
+  assert.equal(one(clipboard(), /^Send clipboard to/).getAttribute("aria-disabled"), "true");
   update({ connecting: false });
   assert.match(txt(clipboard()), /disconnected/i);
-  assert.match(scope(), /No paired device is connected/);
+  assert.match(scope(), /No paired computer is connected/);
   update({ connecting: true });
   assert.match(txt(clipboard()), /Connecting…/);
   update({ online: true, connecting: false, session: "13", receive_label: "New folder" });
   assert.match(hint(), /select .*again/i);
-  assert.doesNotMatch(hint(), /another device/);
+  assert.doesNotMatch(hint(), /another computer/);
   assert.match(txt(zone()), /New folder/);
   assert.match(txt(m.root.querySelector("[data-send-review]")), /keep.pdf/);
   assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
@@ -3241,15 +3246,16 @@ test("delayed file offer permits reviewing Transfers without replaying or guessi
     assert.equal(requests.length, 1);
     await advance(200);
     assert.match(live(), /not confirmed|no confirmation/i);
-    assert.match(live(), /check transfers/i);
+    assert.match(live(), /under In progress/);
+    assert.equal(m.root.querySelector('[data-transfers="active"]').hidden, false);
     assert.doesNotMatch(live(), /private|tax.csv/i);
-    assert.ok(!check().hidden && !clear().hidden);
+    assert.ok(!check().hidden && !clear().hasAttribute("aria-disabled"));
     assert.match(m.panel.restartBlock(), /transfer/i);
     assert.equal(m.doc.activeElement, send);
     check().click();
     check().click();
     assert.equal(reads.length, 1);
-    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-daftar-judul");
+    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-active-title");
     const newer = structuredClone(m.s);
     newer.transfers = [{ ...m.s.transfers[0], offer: "cc".repeat(16), direction: "send", peer: PC, state: { type: "preparing" } }];
     m.panel.update(newer);
@@ -3257,20 +3263,22 @@ test("delayed file offer permits reviewing Transfers without replaying or guessi
     await advance(100);
     assert.match(live(), /not confirmed|no confirmation/i);
     send.click();
-    fkEl(m, "send|cancel").click();
     await m.drops[0](["/tmp/intruder.txt"]);
     await advance(15000);
     assert.equal(requests.length, 1);
     assert.equal(send.getAttribute("aria-disabled"), "true");
     assert.equal(send.getAttribute("aria-busy"), "true");
-    assert.match(live(), /check transfers/i);
+    assert.match(live(), /under In progress/);
     assert.equal(reads.length, 1);
     requests[0].resolve({ offer: OFFER });
     await advance(100);
     assert.match(live(), /Requested transfer/);
-    assert.ok(check().hidden && clear().hidden);
+    assert.ok(check().hidden && clear().closest("[hidden]"));
     assert.equal(m.panel.restartBlock(), null);
-    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-daftar-judul");
+    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-active-title");
+    // Nothing is running any more: focus never stays in a hidden section.
+    m.panel.update({ ...newer, transfers: [] });
+    assert.equal(m.doc.activeElement.getAttribute("id"), "tr-zona-judul");
     assert.equal(requests.length, 1);
   });
 });
@@ -3307,7 +3315,7 @@ for (const outcome of ["accept", "reject"]) {
       requests[1].resolve({ offer: RECV });
       await advance(5000);
       assert.equal(m.panel.restartBlock(), null);
-      assert.ok(clear().hidden);
+      assert.ok(clear().closest("[hidden]"));
       assert.equal(requests.length, 2);
     });
   });
@@ -3330,13 +3338,13 @@ test("delayed file offer keeps the reviewed destination and supports a failed st
   assert.ok(!clear().hidden);
   check().click();
   assert.equal(reads.length, 2);
-  requests[0].reject(new Error("Device offline"));
+  requests[0].reject(new Error("Computer offline"));
   await advance(50);
   reads[1].resolve();
   await advance(50);
-  assert.match(live(), /could not send.*device offline/i);
+  assert.match(live(), /could not send.*computer offline/i);
   assert.ok(!m.root.querySelector("[data-send-review]").hidden);
-  assert.ok(check().hidden && clear().hidden);
+  assert.ok(check().hidden && !clear().hasAttribute("aria-disabled"));
   assert.equal(requests.length, 1);
 });
 

@@ -74,6 +74,8 @@ const drawn = (root) => root.querySelectorAll("[data-route]").map((e) => ({
 const conflictsShown = (root) => root.querySelectorAll("[data-conflict]");
 const key = (el, k, extra = {}) => el.dispatch("keydown", { key: k, preventDefault() {}, ...extra });
 const statusText = (root) => root.querySelector("[data-status]").textContent;
+// The heading badge is the only place that reports an unsaved draft.
+const draftText = (root) => root.querySelector("[data-sync-status]").textContent;
 const button = (root, action) => root.querySelector(`[data-action="${action}"]`);
 
 for (const fx of fixtures) {
@@ -245,7 +247,7 @@ test("Saved screens use readable numbers. Only an undetected screen can be remov
   remove().click();
   assert.equal(stale(), undefined);
   assert.equal(m.applies.length, 0);
-  assert.match(statusText(m.root), /Cancel to restore/);
+  assert.match(statusText(m.root), /removed from this draft/);
   button(m.root, "cancel").click();
   assert.ok(stale());
   assert.equal(m.applies.length, 0);
@@ -642,6 +644,39 @@ test("choosing a computer in a three-screen row offers only free positions and k
   assert.deepEqual(moved, { ...third, x: -45, y: 19 });
 });
 
+test("setup places one computer through the editor and never touches a draft or another computer", async t => {
+  const state = firstPair();
+  const m = await boot({ reply: state.layout, state });
+  t.after(() => m.panel.unmount());
+  const before = clone(state.layout.doc.devices);
+  assert.equal(m.panel.sideChoices("e".repeat(64)), null);
+  const choices = m.panel.sideChoices(B);
+  assert.deepEqual(choices.sides.map(s => s.side), ["left", "right", "above", "below"]);
+  assert.ok(choices.sides.every(s => !s.taken));
+  // The current side needs no write.
+  assert.equal(await m.panel.placeDevice(B, choices.side), true);
+  assert.equal(m.applies.length, 0);
+  const target = choices.side === "left" ? "right" : "left";
+  assert.equal(await m.panel.placeDevice(B, target), true);
+  assert.equal(m.applies.length, 1);
+  assert.deepEqual(m.applies[0].doc.devices[0], before[0]);
+  assert.equal(m.panel.sideChoices(B).side, target);
+  button(m.root, "position-below").click();
+  assert.equal(m.panel.sideChoices(B), null, "a draft belongs to the editor");
+  assert.equal(await m.panel.placeDevice(B, "above"), false);
+  assert.equal(m.applies.length, 1);
+});
+
+test("setup reports a position that could not be saved and keeps it as a draft", async t => {
+  const state = firstPair();
+  const m = await boot({ reply: state.layout, state, handlers: { layout_apply: () => { throw { code: "x", message: "Disk full" }; } } });
+  t.after(() => m.panel.unmount());
+  const { side } = m.panel.sideChoices(B);
+  assert.equal(await m.panel.placeDevice(B, side === "left" ? "right" : "left"), false);
+  assert.match(statusText(m.root), /Disk full/);
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "false");
+});
+
 test("quick placement requires a confirmed online pair with two unambiguous detected screens", async t => {
   const state = firstPair();
   const m = await boot({ reply: state.layout, state });
@@ -850,7 +885,8 @@ test("draf kotor + peer luring lalu daring lagi: draf dipertahankan", async () =
   assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10");
   pushLayout(m, seen(), [{ id: B, online: true }]);
   assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10", "draf pengguna tidak ditimpa");
-  assert.equal(statusText(m.root), "Changes are unsaved.");
+  assert.equal(statusText(m.root), "");
+  assert.match(draftText(m.root), /^Unsaved changes/);
   m.panel.unmount();
 });
 
@@ -1146,7 +1182,7 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   assert.equal(m.previews[0].doc.devices[1].x, 1920);
   assert.equal(m.previews[0].doc.devices[1].y, 180);
   assert.match(syncEl.textContent, /Apply to save/);
-  assert.doesNotMatch(statusText(m.root), /sync|all devices/i);
+  assert.doesNotMatch(statusText(m.root), /sync|all computers/i);
 
   button(m.root, "apply").click();
   await tick();
@@ -1254,7 +1290,8 @@ test("Susun otomatis yang menghasilkan susunan identik (sync otomatis) bukan per
 test("gerakan yang kembali ke posisi tersimpan tidak diumumkan sebagai perubahan", async () => {
   const m = await boot({ reply: twoDevs() });
   key(card(m.root, "self", "a"), "ArrowUp");
-  assert.equal(statusText(m.root), "Changes are unsaved.");
+  assert.equal(statusText(m.root), "");
+  assert.match(draftText(m.root), /^Unsaved changes/);
   key(card(m.root, "self", "a"), "ArrowDown");
   assert.equal(statusText(m.root), "Restored the saved layout.");
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
@@ -1419,7 +1456,7 @@ test("adaptive display profiles follow the active layout and preserve an unsaved
   m.panel.update({ ...state, layout: restored });
   assert.equal(badge.textContent, "Display profile restored · 2 saved profiles");
   key(cards(m.root)[0], "ArrowUp");
-  assert.match(badge.textContent, /draft/i);
+  assert.match(badge.textContent, /unsaved changes/i);
   const changed = clone(restored);
   changed.detected[0].monitors[0].id = "external";
   changed.doc.devices[0].monitors[0].id = "external";
@@ -1778,7 +1815,7 @@ const brokenLayouts = {
   "oversized monitor ID": l => { l.detected[0].monitors[0].id = "é".repeat(33); },
   "oversized origin offset": l => { l.doc.devices[0].x = 2 ** 31; },
   "invalid dimensions": l => { l.detected[1].monitors[0].w = 2 ** 32; },
-  "unknown device encoding": l => { l.doc.unplaced.push("other"); },
+  "unknown computer encoding": l => { l.doc.unplaced.push("other"); },
   "corrupt profile": l => { l.profile = { count: 1, restored: "false", remembered: false }; },
 };
 
@@ -1838,7 +1875,7 @@ for (const [name, mutate] of Object.entries(brokenLayouts)) {
 }
 
 for (const [name, change] of Object.entries({
-  "unknown source device": { from: ["c".repeat(64), "a"] },
+  "unknown source computer": { from: ["c".repeat(64), "a"] },
   "unknown destination screen": { to: [B, "elsewhere"] },
   "same screen": { to: ["self", "a"] },
   "non-touching side": { side: "left" },
@@ -2361,7 +2398,7 @@ test("a missing layout can be reloaded in place and a late load error never repl
   assert.equal(button(n.root, "retry-load").hidden, true);
   assert.equal(card(n.root, "self", "a").getAttribute("data-y"), "-10");
   assert.deepEqual(n.notes, []);
-  assert.match(statusText(n.root), /unsaved/);
+  assert.match(draftText(n.root), /unsaved/i);
 });
 
 test("a layout change during replacement review still prevents saving incompatible screens", async t => {
@@ -2400,7 +2437,7 @@ test("monitor identification only starts one operation at a time and preserves n
   up(m);
   done.resolve({ count: 2 });
   await tick();
-  assert.match(statusText(m.root), /unsaved/);
+  assert.match(draftText(m.root), /unsaved/i);
   assert.equal(identify.hasAttribute("aria-disabled"), false);
 });
 
@@ -2725,7 +2762,7 @@ test("a missing identification reply never blocks another deliberate request or 
   up(m);
   old.reject(new Error("a failure from the old request"));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(statusText(m.root), /unsaved/);
+  assert.match(draftText(m.root), /unsaved/i);
   assert.deepEqual(m.notes, []);
 });
 
@@ -2806,7 +2843,7 @@ for (const [field, target, device] of [["scale_milli", 1500, 0], ["primary", fal
         assert.equal(apply.hidden, false);
         assert.equal(apply.getAttribute("aria-disabled"), "false");
         assert.ok(button(m.root, "override").hidden);
-        assert.match(statusText(m.root), /preserved|unsaved/i);
+        assert.match(statusText(m.root) + draftText(m.root), /preserved|unsaved/i);
         apply.click();
         await settle();
         assert.equal(writes.length, 2);

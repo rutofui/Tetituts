@@ -7,8 +7,8 @@ The goal is to copy files directly from Explorer to Finder or back in one gestur
 ## Drag between Explorer and Finder
 
 1. Run the same version of Tetituts on both computers and connect them directly. On the sender, open **Workspace → Arrange displays**, place the destination display against the correct side and choose **Apply**.
-2. On each computer, open **Workspace → Devices → Permissions and settings** for its partner. Allow sending on A and receiving on B. This gesture does not require Tetituts remote control permission.
-3. In **Quick file transfers**, enable **Drag files across screens to …** on A and **Let … drop files into open folders** on B. For both directions, enable both options and both file permissions on each computer. On Windows this mode disables sending to the incoming folder at that edge.
+2. On each computer, open **Workspace → Devices** and select its partner. Under **Access**, allow sending on A and receiving on B. This gesture does not require Tetituts remote control permission.
+3. In **File shortcuts**, turn on **Drag files across screens** on A and **Let it drop files into open folders here** on B. For both directions, turn on both options and allow files both ways on each computer. On Windows this mode disables sending to the incoming folder at that edge.
 4. On the Mac, check **Settings → System permissions**. **Accessibility** identifies Finder folders and **Input Monitoring** tracks drags from Finder. When Accessibility omits the location, **Automation → Tetituts → Finder** allows lookup by the Finder window ID at the drop point. An ambiguous ID or a changed location cancels the transfer. Reopen the app if macOS asks.
 5. Open a local folder on B. Using a local mouse or the shared pointer, hold the primary button and drag a file from A across the boundary. Keep moving the same mouse even when the original cursor stops at A’s edge. Follow the **+ Copy** pointer on B and release over empty space in the destination folder. Press **Esc** before release to cancel.
 6. On B, check the folder name and select **Accept**. Optional automatic acceptance also covers direct manual offers from that computer. Check the global acceptance setting. Track progress and resolve name conflicts in **Sharing**.
@@ -30,8 +30,8 @@ Automated tests cover simulated OLE, Retina coordinates, cancellation and two en
 This mode sends directly to B’s incoming folder. The setting applies to every segment adjoining that PC.
 
 1. On A, open **Workspace → Arrange displays**, place B against the correct side and choose **Apply**.
-2. In **Workspace → Devices**, open **Permissions and settings** for B. Allow A to send files. On B, allow receipt from A. Connect the PCs directly.
-3. On A, enable **Quick file transfers → Send files at the screen edge to …**. Check the indicated edge and destination. **Drag files between devices** controls drops inside Tetituts separately.
+2. In **Workspace → Devices**, select B. Allow A to send files. On B, allow receipt from A. Connect the PCs directly.
+3. On A, turn on **File shortcuts → Send files at the screen edge**. Check the indicated edge and destination. **Drag files between computers** controls drops inside Tetituts separately.
 4. In Explorer, drag a local file to the thin line on the edge toward B. Release there to send a copy. To cancel before sending, move off the strip or press **Esc**. If **Send immediately on contact, before release** is enabled for B, touching the strip starts the request. Older setups retain that preference. Check **Sharing** for progress or cancellation.
 5. On B, choose **Accept**. If you own both PCs, **Automatically accept direct file transfers from …** for A also covers manual direct transfers from A. The global Settings option still applies if enabled.
 

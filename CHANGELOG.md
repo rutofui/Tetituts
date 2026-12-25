@@ -6,17 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ## [Unreleased]
 
+### Added
+- **Help inside the app.** **Get help** next to a problem opens the matching part of the troubleshooting guide. It works offline and matches the installed version. Browse all topics from the same panel.
+- **Record shortcut.** Press the new return shortcut in **Settings → Mouse & keyboard** instead of building it from lists. Tetituts refuses combinations that type text or that apps and the system often use.
+- **Theme.** Choose System, Light or Dark in **Settings → General**. Title bars and menus follow the choice.
+- **Menu shortcuts.** Press Ctrl+1 to Ctrl+4 to open Workspace, Sharing, Broadcast and Settings, or Ctrl+comma for Settings. On a Mac, use Cmd.
+- **Keep both.** When a received file has a taken name, save it with a number after its name, for one item or for all of them.
+- **Recent messages.** Reopen a message after it has left the screen.
+
 ### Changed
+- **Connect a computer** is now one page. Open it on both computers, select **Connect** on one of them and compare the code. Opening it also accepts requests for 60 seconds. Connecting by address, over Tailscale and over Bluetooth moved there from Settings.
+- **Pairing** has two steps. First compare the code, then choose what to share. **Pair without access** saves the computer without sharing anything.
+- **After pairing,** Tetituts asks which side the other computer is on before you try the pointer.
+- **Devices** opens one computer at a time. Its page shows access in both directions, including what the other computer still has to allow. Keyboard, connection and file options stay closed and summarize what is on.
+- **Settings** save each switch and list at once. The computer name, connection port and return shortcut have their own **Save** and **Cancel**.
+- **Consistent wording.** The app says computer, access and shared pointer throughout. Error messages name the page and the control to use.
+- **Readability.** Text, spacing and buttons follow one scale, small targets are larger and the layout adapts to narrow windows and 200% zoom.
 - **Clipboard directions** on Home and Sharing show which connected computers can send or receive text, including one-way permissions, paused sharing and idle connections.
 - **First control session** highlights the part of the screen edge to cross. Follow the return arrow, change the placement or finish the trial later. Choose Shared pointer separately when you want control in both directions.
 - **Keyboard shortcuts.** The swap setting names the local Cmd, Win or Super key and shows which keys the paired computer receives.
-- **Devices and Settings** group permissions by purpose. The connection port stays under **Change connection port** until you need it.
 - **Devices** distinguishes local connections, confirmed relays and slower routes. Round-trip estimates use existing keepalives. Copy diagnostics from Settings or the tray.
 - **Local diagnostics** record event codes in two rotating files of up to 1 MiB each. Turn logging off in Settings at any time.
 - **Engine diagnostics** retain the latest 64 screen-edge attempts in memory, without device identifiers, pointer coordinates or input content.
 - **Screen switching** explains blocked edges and failed handoffs. When the window is hidden, system notifications also report switching and control failures.
-- **Device integrations** groups Bluetooth, Wayland and drag and drop. The app distinguishes access, live availability and [pending physical verification](docs/matriks-kemampuan.md). Existing profiles retain their choices.
-- **Discovery and pairing** add searchable device lists, manual refresh and countdowns for each person’s review. A paired computer keeps its own access choices.
+- **Experimental features** in **Settings → Advanced** groups Bluetooth, Wayland and drag and drop. The app distinguishes access, live availability and [pending physical verification](docs/matriks-kemampuan.md). Existing profiles retain their choices.
+- **Discovery and pairing** add searchable computer lists, manual refresh and countdowns for each person’s review. A paired computer keeps its own access choices.
 - **Tailscale** shows when to sign in or wait for approval. Connections made with a short name use the authenticated address to identify the paired device and check file limits. A path change adjusts the limit for new transfers.
 - **Large clipboard copies** keep arriving on slower connections while text is still moving. A stalled download has a separate message from an unconfirmed send.
 - **Connecting by address** works on a direct LAN without a gateway. Addresses refresh when interfaces change. **Check connection** distinguishes a paired computer from a reachable computer whose identity still needs checking.
@@ -26,7 +40,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Windows edge transfers** now wait for release by default. You can enable immediate sending on contact for a particular recipient. Existing immediate-send choices are preserved.
 - **Manual updates** include **Open GitHub Releases** in Settings. If the browser cannot open, you can copy the address. Test packages keep their own update instructions.
 - **Opening Tetituts again** restores the existing window for that profile. If sign-in is still in progress, the first window opens when ready without a second profile warning. You can cycle through pending notifications without losing file requests.
-- **First-time pairing** starts on Home. Select multiple features on one computer and review the request on the other. Older builds and repeat pairings still support manual permission choices.
 - **Show files** can select received items in a compatible Linux file manager. For batches with multiple saved items, **Show in folder** locates an individual result under its final name. Search, focus and paging survive the trip to the file manager.
 
 ### Fixed
@@ -41,11 +54,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Pairing feedback.** After a reload, you can review requests from both computers one at a time. Use **Reload pairing code** if the code is missing, or **Reload request** in the dialog if the access details haven’t appeared. Neither action extends the timer. If a connection stalls before the code appears, Tetituts checks its status once. Use **Check pairing status** to check again. An earlier timeout stays separate from the current comparison. Pairing again with the same permissions no longer leaves the next step waiting for a change. Holding Enter on Pair sends just one request.
 - **Pairing again.** If saved permissions change while the comparison is open, the dialog updates the choices and asks you to review them again. If they change before the computer receives your approval, the request stops so an old selection cannot restore access.
 - **Device settings.** When you undo a change while the first save is pending, Tetituts keeps your latest choice and checks the result. An update from a different computer can no longer hide an unresolved change. **Check again** reads the saved settings without submitting a change. A stale permission list can no longer restore revoked control when you change clipboard access.
-- **Device access.** **Forget device** waits for the computer to disappear from the paired list before confirming removal. If removal fails, you can see which computer might still have access and disconnect it. Reconnecting and disconnecting also wait for an updated connection status. Storage failures explain where to check. After a successful recheck, keyboard focus follows the device list.
+- **Computer access.** **Forget computer** waits for the computer to disappear from the paired list before confirming removal. If removal fails, you can see which computer might still have access and disconnect it. Reconnecting and disconnecting also wait for an updated connection status. Storage failures explain where to check. After a successful recheck, keyboard focus follows the device list.
 - **Keyboard navigation.** After you check pairing status on Home, focus returns to a visible heading unless you have already moved to another control.
-- **Settings recovery.** Choose **Reload settings** if the panel fails to load. If a save takes longer than expected, **Check saved settings** verifies the values you submitted and keeps later edits in the form. Choose **Keep editing** to leave the wait without sending another save. The earlier save may still finish.
+- **Settings recovery.** Choose **Reload settings** if the panel fails to load. If a change can’t be confirmed in time, its row says so. **Check again** reads the saved value without sending the change again, and other settings stay available.
 - **Incoming connections.** **Retry listening** checks that the port is still the one you reviewed. A Bluetooth retry leaves the current network port alone. Neither action turns incoming connections back on after you disable them.
-- **Check connection.** A paired computer is identified only after all four checks succeed in order. You can retry a failed check from Network. A late result cannot replace the latest one. Unknown errors keep internal details private.
+- **Check connection.** A paired computer is identified only after all four checks succeed in order. You can retry a failed check where you entered the address. A late result cannot replace the latest one. Unknown errors keep internal details private.
 - **Arrange displays.** Use **Check again** if a preview is interrupted or returns an invalid route. Crossing marks follow the detected screen edge. After a brief reconnection, a late reply can no longer restore routes to an offline computer or re-enable Apply. If the save reply is missing or incomplete, Tetituts checks the saved layout. You can check again or keep editing. It keeps your draft and undo history if the save cannot be confirmed or if the layout, screen size, display scale or primary monitor changes during the save. Holding Enter no longer discards the draft when another computer changes the layout. Replacing the saved layout takes two distinct actions. If the scale or primary display changes during **Reload latest layout**, the draft stays open. When the original displays return after a failed check, you can apply your draft without reloading.
 - **Linux displays.** Separate displays with long or repeated names stay distinct. A change in the order reported by the system preserves their identities when their positions stay the same. Mirrored screens share a single position.
 - **File offer expiry.** A confirmation can arrive late even when someone selected Accept. The sender now sees what to check before sending again.
@@ -68,7 +81,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Accessible feedback.** Screen readers can read startup errors and field validation messages in WebKitGTK. Pairing, transfers and connection checks use the same text announcements.
 - **Release assets.** Production packages exclude the JavaScript test transport and fixture data as well as the native test commands.
 - **Test package identities.** Current `Tetituts-QA` packages use a separate installation name, executable, login item and credential service. Regular installations keep their existing identities. If an earlier test profile has pairings but lacks its own credential, [use a new test profile](docs/troubleshooting.md#change-builds-or-recover-from-an-upgrade).
-- **Clipboard privacy.** Connecting, granting access or resuming sharing keeps previous copies local. Copy again or use **Send to**. Locking the screen or sleeping pauses sharing. Linux also pauses when another session becomes active or the login service disconnects.
+- **Clipboard privacy.** Connecting, granting access or resuming sharing keeps previous copies local. Copy again or use **Send clipboard**. Locking the screen or sleeping pauses sharing. Linux also pauses when another session becomes active or the login service disconnects.
 - **Clipboard status.** Home and Sharing hide the previous status and block manual sends while a pause or resume request is unconfirmed. Tooltips and screen readers now report the same status. If a check finishes before the command, Tetituts checks again when the reply arrives. A saved device name or other unrelated change no longer counts as confirmation. A temporary pause while the screen is locked keeps any outstanding change pending. After unlock, Tetituts checks the status again.
 - **Linux file selection.** The send and receive dialogs can use the desktop’s GTK picker on systems without a file portal or Zenity. Canceling leaves the current selection intact.
 - **Opening and restarting.** Startup failures show recovery steps for the affected profile or credential store. Restart prompts wait for settings, screen arrangements and file selections.

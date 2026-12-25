@@ -133,6 +133,13 @@ pub fn selftest_ui_report(
     Ok(())
 }
 
+/// The saved Theme setting, applied the way the app does. The page then checks
+/// that the native theme reaches its styles.
+#[tauri::command(rename_all = "snake_case")]
+pub fn selftest_ui_theme(app: tauri::AppHandle, theme: tetituts::engine::api::Theme) {
+    app.set_theme(crate::tray::native_theme(theme));
+}
+
 /// Jalankan jendela uji di thread utama; mengembalikan kode keluar.
 pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> i32 {
     // Satu-satunya jendela: `main` (capability dev-selftest) memuat halaman self-test, bukan UI aplikasi.
@@ -150,7 +157,8 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
         .manage(sink)
         .invoke_handler(tauri::generate_handler![
             crate::dev_hooks::dev_fixtures,
-            selftest_ui_report
+            selftest_ui_report,
+            selftest_ui_theme
         ])
         .setup(|app| {
             let handle = app.handle().clone();

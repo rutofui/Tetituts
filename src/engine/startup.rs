@@ -35,7 +35,9 @@ pub(super) fn build(
     if dropped > 0 {
         let _ = out_tx.send(EngineEvent::Notice {
             code: notice::PEERS_CORRUPT,
-            message: format!("Removed {dropped} invalid device entries from the trusted list."),
+            message: format!(
+                "Removed {dropped} invalid entries from the list of paired computers."
+            ),
         });
     }
     let settings = effective_settings(persisted.settings, &cfg);

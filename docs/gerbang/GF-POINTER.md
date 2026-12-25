@@ -4,7 +4,7 @@ Gate status is pending for each direction and route. This gate covers the shared
 
 ## Devices and setup
 
-Use a physical Mac with Accessibility and Input Monitoring granted, a Windows x64 PC in an ordinary user session, and displays with different scale factors. Add a third eligible Mac or Windows device for mesh tests. Use disposable profiles, pair the devices, grant control both ways and enable **Share one pointer across devices** on each participant. Record the installed artifact hash and native adapter for each device, actual network path, monitor scale, edge alignment, configured return shortcut and heartbeat margin. Confirm local input works on every computer before each trial. Use a synthetic input viewer and the [release timing procedure](README.md#measuring-release-timing-ap).
+Use a physical Mac with Accessibility and Input Monitoring granted, a Windows x64 PC in an ordinary user session, and displays with different scale factors. Add a third eligible Mac or Windows device for mesh tests. Use disposable profiles, pair the devices, grant control both ways and turn on **Settings → Mouse & keyboard → Shared pointer** on each participant. Record the installed artifact hash and native adapter for each device, actual network path, monitor scale, edge alignment, configured return shortcut and heartbeat margin. Confirm local input works on every computer before each trial. Use a synthetic input viewer and the [release timing procedure](README.md#measuring-release-timing-ap).
 
 ## Procedure and pass criteria
 

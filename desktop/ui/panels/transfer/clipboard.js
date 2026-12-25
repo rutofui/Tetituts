@@ -22,11 +22,11 @@ export function createClipboardSection(root, ctx, render) {
     return toggleClipboard();
   }, { "data-fk": "c|pause" });
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
-  const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple devices, wherever your pointer is.");
+  const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple computers, wherever your pointer is.");
   const clipHelp = h("details", { class: "clip-help" },
     text("summary", {}, "How sharing works"),
-    text("p", {}, "“Send to” requests a single transfer. It cannot recall earlier copies."),
-    text("p", {}, "After connecting, granting access or resuming, copy again or choose “Send to” to share existing content. Files need separate file permissions and may follow the controlled device."));
+    text("p", {}, "“Send clipboard” requests a single transfer. It cannot recall earlier copies."),
+    text("p", {}, "After connecting, granting access or resuming, copy again or choose “Send clipboard” to share existing content. Files need separate file access and may follow the controlled computer."));
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
     h("div", { class: "transfer-head" }, title("tr-clip-judul", "clipboard", "Clipboard", { tabindex: "-1", "data-clipboard-title": "" }), pause),
     h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipAuto),
@@ -146,20 +146,20 @@ export function createClipboardSection(root, ctx, render) {
       if (message) clipMsg = message;
       render();
     };
-    request.timer = setTimeout(() => finish(`Send to ${name} not confirmed. Check the destination before trying again.`), 8000);
+    request.timer = setTimeout(() => finish(`Sending the clipboard to ${name} was not confirmed. Check the destination before trying again.`), 8000);
     request.timer.unref?.();
     try {
       await ctx.ipc.invoke("clipboard_send", { peer, ...(session && { session }) });
       finish();
     } catch (e) {
-      finish(`Could not send to ${name}. ${errText(e)}`);
+      finish(`Could not send the clipboard to ${name}. ${errText(e)}`);
     }
   }
 
   function clipboardRow(p, name, local, sig, pendingHint) {
     const access = clipboardAccess(p, state.backends?.caps);
     const unavailable = connectionIssue(p) || (!access.local ? "Clipboard sharing is unavailable on this computer"
-      : !access.text && !access.files ? "No compatible clipboard format is available with this device" : "");
+      : !access.text && !access.files ? "No compatible clipboard format is available with that computer" : "");
     const info = h("div", { class: "clip-info" });
     const fixes = h("div", { class: "clip-fixes" });
     const fix = (direction, label) => fixes.appendChild(btn(label, () => {
@@ -175,7 +175,7 @@ export function createClipboardSection(root, ctx, render) {
         outgoing = `Allow ${name} to read this clipboard`;
         fix("read", "Review read access");
       } else if (!access.outgoing) outgoing = `On ${name}, allow ${local} to write to its clipboard`;
-      else if (!access.mesh && state.me?.controller === false) outgoing = "Sending to this device requires a controller or compatible versions on both computers";
+      else if (!access.mesh && state.me?.controller === false) outgoing = "Sending to that computer requires a controller or compatible versions on both computers";
       let incoming = "";
       if (!p.my_perms?.clip_write) {
         incoming = `Allow ${name} to write to this clipboard`;
@@ -195,18 +195,19 @@ export function createClipboardSection(root, ctx, render) {
       info.appendChild(h("div", { class: "clip-access" },
         text("span", { "data-allowed": !outgoing }, `Send · ${allowed(outgoing, sendFiles)}`),
         text("span", { "data-allowed": !incoming }, `Receive · ${allowed(incoming, receiveFiles)}`)));
-      if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files require separate permissions."));
-      else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on this device."));
+      if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files need separate access."));
+      else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on that computer."));
     }
     const busy = state.clipboard?.status === "sending" && state.clipboard.recipient?.device === p.id;
     const why = state.session_blocked ? "Waiting for an active, unlocked desktop" :
       pendingHint || (state.clipboard?.paused ? "Sharing paused" : !state.clipboard ? "Checking status" :
-      busy ? "A clipboard send to this device is already in progress" :
+      busy ? "A clipboard send to that computer is already in progress" :
       sendingClip ? "Another clipboard send is in progress" : outgoing);
     if (fixes.children.length) info.appendChild(fixes);
-    const sendClip = btn(`Send to ${name}`, () => sendClipboard(p.id, p.session, name, why, sig), {
+    const label = `Send clipboard to ${name}`;
+    const sendClip = btn(label, () => sendClipboard(p.id, p.session, name, why, sig), {
       "data-fk": `c|send|${p.id}`, "aria-disabled": why ? "true" : null,
-      ...(why ? { "data-tooltip": why, "aria-label": `Send to ${name}, ${why}` } : {}),
+      ...(why ? { "data-tooltip": why, "aria-label": `${label}, ${why}` } : {}),
     });
     return h("div", { class: "clipboard-peer", "data-clip-peer": p.id },
       h("div", { class: "transfer-head" }, text("strong", {}, name), sendClip), info);
@@ -219,11 +220,11 @@ export function createClipboardSection(root, ctx, render) {
       idle: "",
       sending: "Sending clipboard contents…",
       unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
-      timed_out: "Receiving text timed out. Your clipboard is unchanged. Check the connection and copy again on the other device.",
+      timed_out: "Receiving text timed out. Your clipboard is unchanged. Check the connection and copy again on the other computer.",
       receiving: "Preparing clipboard contents. You can still use your local clipboard.",
       applied: "Ready to paste",
       too_large: "Clipboard contents are too large to send",
-      failed: "The last copy wasn’t shared. Check access on both devices, then copy again or choose Send to.",
+      failed: "The last copy wasn’t shared. Check access on both computers, then copy again or choose Send clipboard.",
     })[cb.status] ?? "Unknown sharing status";
     const pending = state.session_blocked ? null : pausing;
     const recovery = pending?.recovery;

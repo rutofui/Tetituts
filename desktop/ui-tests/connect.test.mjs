@@ -286,42 +286,40 @@ test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain
 });
 
 // ---- label status ----
-test("label status rute mengikuti fixture dan support buatan", async () => {
+test("a route label appears only when it says something the other routes do not", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   m.panel.update(m.raw.state);
-  const lbl = (n) => txt(sec(m, n).querySelector('[data-role="support"]'));
-  assert.equal(lbl("lan"), "Hardware checks pending"); // macos/lan menunggu-gerbang
-  assert.equal(lbl("manual"), "Hardware checks pending");
-  assert.equal(lbl("tailscale"), "Hardware checks pending"); // tanpa sel
+  const support = n => sec(m, n).querySelector('[data-role="support"]');
   const shared = m.root.querySelector('[data-role="common-support"]');
-  assert.ok(!shared.hidden && txt(shared) === "Hardware checks pending");
-  assert.equal(shared.getAttribute("tabindex"), "0");
-  assert.ok(shared.getAttribute("data-tooltip").includes(LABEL_UNVERIFIED));
-  assert.ok(shared.getAttribute("aria-label").includes(LABEL_UNVERIFIED));
-  assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, true);
+  // Nothing has passed yet, so a label on every route would not help anyone choose.
+  for (const label of [shared, support("lan"), support("manual"), support("tailscale")]) assert.ok(label.hidden && !txt(label));
   const s = structuredClone(m.raw.state);
   const cell = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
   s.support = [cell("lan", "adapter-compiled"), cell("tailscale", "not-implemented"), cell("ble", "passed")];
   m.panel.update(s);
-  assert.equal(lbl("lan"), LABEL_NOT_BUILT);
-  assert.equal(lbl("manual"), LABEL_NOT_BUILT);
-  assert.equal(lbl("tailscale"), LABEL_NOT_DONE);
+  assert.equal(txt(support("lan")), LABEL_NOT_BUILT);
+  assert.equal(txt(support("manual")), LABEL_NOT_BUILT);
+  assert.equal(txt(support("tailscale")), LABEL_NOT_DONE);
   assert.equal(shared.hidden, true);
   assert.equal(shared.hasAttribute("tabindex"), false);
-  assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, false);
-  assert.equal(sec(m, "ble").querySelector('[data-role="support"]').hidden, true); // lulus: tanpa label
+  assert.equal(support("lan").hidden, false);
+  assert.equal(support("ble").hidden, true);
   s.support.push({ ...cell("lan", "not-implemented"), feature: "inject" });
   m.panel.update(s);
-  assert.equal(lbl("lan"), LABEL_NOT_DONE); // terburuk
-  // OS lain tidak ikut
+  assert.equal(txt(support("lan")), LABEL_NOT_DONE); // the least complete part wins
+  // Another system has no evidence of its own. Its routes differ from the passed one.
   const w = await mountPanel("connect", { ctx: { os: "windows" } });
   w.panel.update(s);
-  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), "Hardware checks pending");
+  const label = m.root.ownerDocument && w.root.querySelector('[data-role="common-support"]');
+  assert.equal(txt(label), "Not tested on this system yet");
+  assert.equal(label.getAttribute("tabindex"), "0");
+  assert.ok(label.getAttribute("data-tooltip").includes(LABEL_UNVERIFIED));
+  assert.ok(label.getAttribute("aria-label").includes(LABEL_UNVERIFIED));
 });
 
 // sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
 // (dikunci tes Rust `ipc_status_keeps_not_built_and_gate_wins`).
-test("desktop builds cover IP and Bluetooth on Windows, macOS, X11 and Wayland pending hardware checks", async () => {
+test("desktop builds cover IP and Bluetooth on Windows, macOS, X11 and Wayland without a warning on every route", async () => {
   const json = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
   const ipc = (e) =>
     e.code_status === "not-implemented" ? e.code_status
@@ -336,9 +334,8 @@ test("desktop builds cover IP and Bluetooth on Windows, macOS, X11 and Wayland p
     s.backends = { session, ble: true, radio: { scan: "idle", advertising: "active" } };
     s.settings.experimental.ble = true;
     m.panel.update(s);
-    for (const route of ["lan", "tailscale", "ble"]) {
-      assert.equal(txt(sec(m, route).querySelector('[data-role="support"]')), "Hardware checks pending", session);
-    }
+    for (const label of m.root.querySelectorAll('[data-role="support"]')) assert.ok(label.hidden, session);
+    for (const route of ["lan", "tailscale", "ble"]) assert.equal(supportFor(support, { os: session === "wayland" ? "linux_wayland" : os, route }), LABEL_UNVERIFIED);
     m.panel.unmount();
   }
   // Label settings.js (supportFor): drag_native belum dikerjakan tidak menular ke label rute/OS.
@@ -409,55 +406,66 @@ test("LAN: setelah pencarian dicoba kembali, petunjuk tampil hingga komputer LAN
   const retry = section.querySelector('[data-action="lan-retry"]');
   const otherRoutes = m.s.candidates.filter((c) => c.source !== "lan");
   m.panel.update({ ...m.s, candidates: otherRoutes });
-  assert.ok(empty.hidden);
+  assert.ok(empty.closest("[hidden]"));
   assert.equal(retry.hidden, false);
   retry.click();
   await tick();
-  assert.equal(empty.hidden, false);
+  assert.equal(empty.closest("[hidden]"), null);
   assert.match(txt(empty), /same Wi-Fi or wired network/);
-  assert.match(txt(empty), /On the target computer, open Tetituts/);
+  assert.match(txt(empty), /Open Connect a computer on the other one/);
+  const calls = cmds(m, "lan_browse").length;
+  section.querySelector('[data-action="lan-search"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "lan_browse").slice(calls).map(c => c.args), [{ on: true, refresh: true }]);
   m.panel.update(m.s);
-  assert.ok(empty.hidden);
+  assert.ok(empty.closest("[hidden]"));
   m.panel.unmount();
 });
 
-test("Perangkat dan Koneksi berbagi galat penemuan, percobaan ulang, dan alamat LAN yang dapat disalin", async () => {
+test("a discovery error can be retried, and local addresses can be copied while incoming connections are on", async () => {
   const m = await setupFake();
   let attempts = 0;
   m.ipc.useFake({ ...m.fake, handlers: { lan_browse: ({ on }) => {
-    if (on && ++attempts === 1) throw new Error("Jaringan tidak tersedia");
+    if (on && ++attempts === 1) throw new Error("Network unavailable");
   } } });
-  const doc = createDocument(["devices", "connect"]);
+  const doc = createDocument(["connect"]);
   const copied = [];
   doc.defaultView = { navigator: { clipboard: { writeText: async value => copied.push(value) } } };
-  const ctx = { ipc: m.ipc, state: m.state, os: "macos" };
-  const deviceRoot = doc.querySelector('[data-panel="devices"]');
-  const connectRoot = doc.querySelector('[data-panel="connect"]');
-  const devices = (await import("../ui/panels/devices.js")).mount(deviceRoot, ctx);
-  const connection = connect.mount(connectRoot, ctx);
+  const root = doc.querySelector('[data-panel="connect"]');
+  const shown = [];
+  const panel = connect.mount(root, { ipc: m.ipc, state: m.state, os: "macos", show: (...args) => shown.push(args) });
   try {
     const s = structuredClone(m.raw.state);
     s.candidates = [];
     s.me.port = 24999;
     s.me.addresses = ["192.0.2.47", "[2001:db8::1]:24999"];
-    devices.update(s);
-    connection.update(s);
+    panel.update(s);
     await tick();
-    assert.match(deviceRoot.querySelector('[aria-live="assertive"]').textContent, /Jaringan tidak tersedia/);
-    deviceRoot.querySelector('[data-action="lan-retry"]').click();
+    assert.match(root.querySelector('[data-role="lan-error"]').textContent, /Network unavailable/);
+    const retry = root.querySelector('[data-action="lan-retry"]');
+    retry.click();
     await tick();
     assert.equal(attempts, 2);
-    assert.ok(!deviceRoot.querySelector('[data-action="lan-retry"]'));
-    assert.ok(connectRoot.querySelector('[data-action="lan-retry"]').hidden);
-    for (const panel of [deviceRoot, connectRoot]) {
-      panel.querySelector('[aria-label="Copy address 192.0.2.47:24999"]').click();
-      panel.querySelector('[aria-label="Copy address [2001:db8::1]:24999"]').click();
-    }
+    assert.ok(retry.hidden);
+    root.querySelector('[aria-label="Copy address 192.0.2.47:24999"]').click();
+    root.querySelector('[aria-label="Copy address [2001:db8::1]:24999"]').click();
     await tick();
-    assert.deepEqual(copied, ["192.0.2.47:24999", "[2001:db8::1]:24999", "192.0.2.47:24999", "[2001:db8::1]:24999"]);
-    devices.update({ ...s, me: { ...s.me, listening: false } });
-    assert.ok(!deviceRoot.querySelector('[aria-label="This computer’s LAN address"]'));
-  } finally { devices.unmount(); connection.unmount(); }
+    assert.deepEqual(copied, ["192.0.2.47:24999", "[2001:db8::1]:24999"]);
+    // The ID and addresses matter only when names clash or discovery fails.
+    const details = root.querySelector('[data-role="local-details"]');
+    assert.ok(!details.hasAttribute("open"));
+    assert.equal(details.querySelector("summary").textContent, "This computer’s ID · 11111111 · Local addresses");
+    assert.equal(root.querySelector('[data-role="local-id"]').textContent, s.me.id);
+    // macOS hides every computer until Local Network access is allowed.
+    const permission = root.querySelector('[data-action="network-permission"]');
+    assert.ok(permission.hidden);
+    s.os_permissions.local_network = "denied";
+    panel.update({ ...s, me: { ...s.me, listening: false } });
+    assert.ok(!root.querySelector('[aria-label="This computer’s LAN address"]'));
+    assert.ok(!permission.closest("[hidden]"));
+    permission.click();
+    assert.deepEqual(shown, [["onboarding"]]);
+  } finally { panel.unmount(); }
 });
 
 // ---- Tailscale ----
@@ -479,7 +487,7 @@ test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak",
   m.panel.update(s);
   assert.equal(st(), "Tailscale is stopped or signed out");
   assert.equal(ts.querySelector('[data-role="ts-detail"]').hidden, true);
-  for (const detail of ["Sign in to Tailscale to connect.", "Tailscale is waiting for device approval.",
+  for (const detail of ["Sign in to Tailscale to connect.", "Tailscale is waiting for computer approval.",
     "Tailscale is starting.", "Tailscale is stopped."]) {
     s.me.tailscale = { state: "stopped", addresses: [], detail };
     m.panel.update(s);
@@ -549,10 +557,12 @@ test("update me-render tanpa menghapus isi input", async () => {
   assert.equal(host.value, "ketikan.saya");
 });
 
-test("ctx.os kosong: label belum terverifikasi, tidak melempar", async () => {
+test("an unknown system never claims support and does not throw", async () => {
   const m = await mountPanel("connect", { ctx: { os: undefined } });
-  m.panel.update(m.raw.state);
-  assert.ok(txt(sec(m, "lan").querySelector('[data-role="support"]')));
+  const s = structuredClone(m.raw.state);
+  s.support = [{ os: "macos", role: "controller", feature: "capture", route: "lan", status: "passed" }];
+  m.panel.update(s);
+  assert.equal(txt(m.root.querySelector('[data-role="common-support"]')), "Not tested on this system yet");
 });
 
 // ---- W-4: celah mutan ----
@@ -650,7 +660,7 @@ test("Bluetooth handles an unplugged adapter, independent roles, retries and sta
   s.me.listening = s.settings.listening = true;
   s.backends = { session: "windows", ble: false, radio: null };
   m.panel.update(s);
-  assert.match(txt(incoming), /Find devices.*retry/);
+  assert.match(txt(incoming), /Find computers.*retry/);
   assert.ok(!scan.disabled);
   s.backends.ble = true;
   const radio = s.backends.radio = { scan_id: 4, scan: "unavailable", advertising: "unsupported" };
@@ -741,14 +751,14 @@ test("Bluetooth pairing guidance is available only after opting in", async () =>
   assert.equal(bleSec(off).hidden, true);
   const on = await mountVis();
   assert.equal(bleSec(on).hidden, false);
-  assert.match(txt(bleSec(on).querySelector('[data-role="ble-help"]')), /compare the six digits/i);
+  assert.match(txt(bleSec(on).querySelector('[data-role="ble-help"]')), /Open Connect a computer on each/);
   assert.equal(bleSec(on).querySelector('[data-role="ble-status"]').getAttribute("aria-live"), "polite");
 });
 
 test("BLE: pindai memanggil ble_browse on lalu off; tombol dan status mengikuti", async () => {
   const m = await mountVis();
   const btn = bleSec(m).querySelector('[data-action="ble-scan"]');
-  assert.equal(txt(btn), "Find devices");
+  assert.equal(txt(btn), "Find computers");
   btn.click();
   await tick();
   assert.deepEqual(bleOnOff(m), [true]);
@@ -757,7 +767,7 @@ test("BLE: pindai memanggil ble_browse on lalu off; tombol dan status mengikuti"
   btn.click();
   await tick();
   assert.deepEqual(bleOnOff(m), [true, false]);
-  assert.equal(txt(btn), "Find devices");
+  assert.equal(txt(btn), "Find computers");
   assert.equal(bleSec(m).querySelector('[data-role="ble-status"]').hidden, true);
 });
 
@@ -780,7 +790,7 @@ test("BLE: kandidat ble dirender (nama, rssi bila ada) dan Pasangkan mengirim en
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } } }]);
 });
 
-const BLE_OFF_TEXT = "Check Bluetooth in Settings and allow access on this computer, then try Find devices again.";
+const BLE_OFF_TEXT = "Check Bluetooth in Settings and allow access on this computer, then try Find computers again.";
 test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap menyala", async () => {
   const m = await mountVis({
     ble_browse: () => { throw { code: "belum_tersedia", message: "x" }; },
@@ -792,7 +802,7 @@ test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap meny
   const err = bleSec(m).querySelector('[data-role="ble-error"]');
   assert.equal(txt(err), BLE_OFF_TEXT);
   assert.equal(err.hidden, false);
-  assert.equal(txt(btn), "Find devices");
+  assert.equal(txt(btn), "Find computers");
   // klik lagi = coba ulang on (bukan off)
   btn.click();
   await tick();
@@ -813,7 +823,7 @@ test("BLE: pindai berhenti saat panel disembunyikan, saat experimental.ble dimat
   await tick();
   m.root.setAttribute("hidden", "");
   assert.deepEqual(bleOnOff(m), [true, false]);
-  assert.equal(txt(bleSec(m).querySelector('[data-action="ble-scan"]')), "Find devices");
+  assert.equal(txt(bleSec(m).querySelector('[data-action="ble-scan"]')), "Find computers");
   // experimental.ble dimatikan
   m = await mountVis();
   bleSec(m).querySelector('[data-action="ble-scan"]').click();
@@ -942,6 +952,36 @@ test("LAN: alamat pilihan bertahan saat discovery menambah alamat", async () => 
   m.panel.unmount();
 });
 
+test("LAN: an IPv4 address is offered before link-local ones", async () => {
+  const m = await mountVis({ pair_with: () => ({ attempt: 1 }) });
+  m.panel.update({ ...m.s, candidates: [{ name: "Laptop", source: "lan", addresses: ["fe80::1", "169.254.2.3", "192.168.1.30"], paired_hint: false }] });
+  sec(m, "lan").querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with")[0].args.endpoint, { type: "ip", value: "192.168.1.30:24832" });
+  m.panel.unmount();
+});
+
+test("LAN: focus never moves to a different computer with the same name", async () => {
+  Element.prototype.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const m = await mountVis();
+    const lap = ip => ({ name: "laptop", source: "lan", addresses: [ip], paired_hint: false });
+    const update = (...ips) => m.panel.update({ ...m.s, candidates: ips.map(lap) });
+    const pairOf = ip => sec(m, "lan").querySelectorAll("[data-candidate]")
+      .find(row => row.getAttribute("data-cand-addrs") === ip).querySelector('[data-action="pair"]');
+    const doc = m.root.ownerDocument;
+    update("100.64.0.1", "100.64.0.2", "100.64.0.3");
+    doc.activeElement = pairOf("100.64.0.2");
+    update("100.64.0.2", "100.64.0.3");
+    assert.ok(doc.activeElement === pairOf("100.64.0.2"));
+    update("100.64.0.3");
+    assert.equal(doc.activeElement.textContent, "Computers on this network");
+    update("100.64.0.3");
+    assert.ok(sec(m, "lan").contains(doc.activeElement), "the heading keeps focus on the next snapshot");
+    m.panel.unmount();
+  } finally { delete Element.prototype.focus; }
+});
+
 test("LAN: fokus pemilih alamat bertahan saat perangkat lain ditemukan", async () => {
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
@@ -981,16 +1021,19 @@ const diagStart = async (m, host = "192.168.1.20") => {
   await tick();
 };
 
-test("urutan: langkah, lalu LAN -> terpasang -> diagnosis -> manual; kanan: komputer ini lebih dulu", async () => {
-  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+test("the page reads as one task: steps, this computer, nearby computers, then other routes", async () => {
+  const m = await mountVis();
   assert.equal(role(m, "steps").children.length, 3);
+  const names = col => col.children.map(c => c.getAttribute("data-section") ?? c.getAttribute("data-role") ?? c.getAttribute("class"));
+  assert.deepEqual(names(m.root), ["connect-head", "steps", "me", "connect-messages", null, "connect-grid"]);
   const [left, right] = m.root.children.at(-1).children;
-  const names = (col) => col.children.map((c) => c.getAttribute("data-section") ?? c.getAttribute("data-role"));
-  assert.deepEqual(names(left), ["lan", "paired", "diagnosis", "manual"]);
-  assert.deepEqual(names(right), ["me", "tailscale", "ble"]);
+  assert.deepEqual(names(left), ["lan", "diagnosis", "paired"]);
+  assert.deepEqual(names(right), ["other"]);
+  assert.deepEqual(names(right.children[0]).filter(n => n !== "group-title" && n),
+    ["manual", "tailscale", "ble", "local-details", "firewall-help"]);
   assert.equal(sec(m, "me").querySelector('[data-role="support"]'), null);
-  m.panel.update(m.raw.state);
-  assert.ok(sec(m, "me").querySelector('[aria-label="This computer’s LAN address"]'));
+  m.panel.update(m.s);
+  for (const route of ["manual", "tailscale", "ble"]) assert.ok(!sec(m, route).querySelector("details").hasAttribute("open"), route);
 });
 
 test("manual address and diagnosis disclosures expose their native open state", async t => {
@@ -1011,24 +1054,27 @@ test("manual address and diagnosis disclosures expose their native open state", 
   }
 });
 
-test("LAN kosong: Enter address instead membuka formulir manual dan memfokus kolom alamat", async () => {
-  const focused = [];
-  Element.prototype.focus = function () { focused.push(this); };
-  try {
-    const m = await mountVis();
-    m.panel.update({ ...m.s, candidates: [] });
-    const box = sec(m, "manual").querySelector("details");
-    assert.equal(box.hasAttribute("open"), false);
-    assert.match(txt(sec(m, "lan").querySelector('[data-role="lan-empty"]')), /^Searching for computers on this network…/);
-    sec(m, "lan").querySelector('[data-action="show-manual"]').click();
-    assert.equal(box.hasAttribute("open"), true);
-    assert.ok(focused.at(-1) === sec(m, "manual").querySelector('[data-field="host"]'));
-    m.panel.update(m.s);
-    assert.equal(sec(m, "lan").querySelector('[data-action="show-manual"]').hidden, true);
-    m.panel.unmount();
-  } finally {
-    delete Element.prototype.focus;
-  }
+test("the address form has a single entrance and says what each folded route has to offer", async () => {
+  const m = await mountVis();
+  assert.ok(!m.root.querySelector('[data-action="show-manual"]'));
+  const box = sec(m, "manual").querySelector("details");
+  assert.equal(box.hasAttribute("open"), false);
+  assert.ok(m.panel.showManual() === sec(m, "manual").querySelector('[data-field="host"]'));
+  assert.equal(box.hasAttribute("open"), true);
+  const note = name => txt(sec(m, name).querySelector('[data-role="route-note"]'));
+  const s = structuredClone(m.s);
+  s.me.tailscale = { state: "running", addresses: [] };
+  s.candidates = [{ name: "Lab", addresses: ["100.64.0.9"], source: "tailscale" }];
+  m.panel.update(s);
+  assert.equal(note("tailscale"), "1 found");
+  s.candidates = [];
+  m.panel.update(structuredClone(s));
+  assert.equal(note("tailscale"), "Running");
+  assert.equal(note("ble"), "");
+  sec(m, "ble").querySelector('[data-action="ble-scan"]').click();
+  await tick();
+  assert.equal(note("ble"), "Searching…");
+  m.panel.unmount();
 });
 
 test("manual: alamat komputer ini sendiri ditolak tanpa invoke", async () => {
@@ -1134,7 +1180,7 @@ test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa 
     { name: "tcp", status: "ok", detail: "connected", elapsed_ms: 1 },
     { name: "tls", status: "ok", detail: "", elapsed_ms: 1 },
   ] });
-  assert.equal(txt(role(m, "verdict")), `${ep} is reachable. Device identity was not checked.`);
+  assert.equal(txt(role(m, "verdict")), `${ep} is reachable. The computer’s identity was not checked.`);
   assert.notEqual(role(m, "verdict").getAttribute("data-state"), "failed");
   assert.equal(role(m, "verdict-advice"), null);
 });
@@ -1182,41 +1228,88 @@ test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection 
   assert.equal(sec(m, "paired").hidden, true);
 });
 
-test("Devices and Network share one pairing window request until the engine confirms it", async t => {
-  const env = await setupFake();
+test("the pairing window waits for the engine before offering the opposite action", async t => {
   let failClose;
-  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, pairing_open() {},
-    pairing_close: () => new Promise((_, fail) => { failClose = fail; }) } });
-  const doc = createDocument(["devices", "connect"]);
-  const ctx = { ipc: env.ipc, state: env.state, os: "windows" };
-  const devices = (await import("../ui/panels/devices.js")).mount(doc.querySelector('[data-panel="devices"]'), ctx);
-  const network = connect.mount(doc.querySelector('[data-panel="connect"]'), ctx);
-  t.after(() => { devices.unmount(); network.unmount(); });
-  const update = open_until => {
-    const s = { ...env.raw.state, pairing: { open_until, attempts_left: 2 } };
-    devices.update(s);
-    network.update(s);
-  };
-  const buttons = action => doc.querySelectorAll(`[data-action="pairing-${action}"]`).filter(b => !b.hidden);
+  const m = await mountWith({ pairing_open() {}, pairing_close: () => new Promise((_, fail) => { failClose = fail; }) }, { os: "windows" });
+  t.after(() => m.panel.unmount());
+  const update = open_until => m.panel.update({ ...m.raw.state, pairing: { open_until, attempts_left: 2 } });
+  const open = m.root.querySelector('[data-action="pairing-open"]'), close = m.root.querySelector('[data-action="pairing-close"]');
   update(null);
-  buttons("open")[0].click();
+  open.click();
+  open.click();
   await tick();
   update(null);
-  assert.equal(buttons("open").length, 2);
-  assert.ok(buttons("open").every(b => b.getAttribute("aria-disabled") === "true"));
-  buttons("open")[1].click();
-  assert.equal(cmds(env, "pairing_open").length, 1);
+  assert.equal(open.getAttribute("aria-disabled"), "true");
+  assert.equal(cmds(m, "pairing_open").length, 1);
   update(Date.now() + 60000);
-  assert.ok(buttons("close").every(b => !b.hasAttribute("aria-disabled")));
-  for (const b of buttons("close")) b.click();
-  assert.equal(cmds(env, "pairing_close").length, 1);
+  assert.ok(open.hidden && !close.hidden && !close.hasAttribute("aria-disabled"));
+  close.click();
+  close.click();
+  assert.equal(cmds(m, "pairing_close").length, 1);
   update(null);
   failClose(new Error("Old close failure"));
   await tick();
-  assert.ok(buttons("open").every(b => !b.hasAttribute("aria-disabled")));
-  assert.equal(doc.querySelector('[data-device-status]').textContent, "");
+  assert.ok(!open.hidden && !open.hasAttribute("aria-disabled"));
+  assert.ok(role(m, "error").hidden);
 });
 
+test("asking to connect accepts requests once, and nothing else reopens the window", async t => {
+  const m = await mountWith({ pairing_open() {}, pairing_close() {}, pair_with: () => ({ attempt: 5 }) }, { os: "windows" });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1795949950000 });
+  const settle = () => new Promise(setImmediate);
+  const update = (pairing, me = {}) => m.panel.update({ ...m.raw.state, pairing, me: { ...m.raw.state.me, ...me } });
+  const opened = () => cmds(m, "pairing_open").length;
+  update({}, { listening: false });
+  m.panel.begin();
+  await settle();
+  assert.equal(opened(), 0, "incoming connections stay off");
+  update({ awaiting_decision: true, incoming_attempt: 3 });
+  m.panel.begin();
+  await settle();
+  assert.equal(opened(), 0, "a code is already waiting for an answer");
+  update({});
+  m.panel.begin();
+  m.panel.begin();
+  await settle();
+  assert.equal(opened(), 1);
+  update({ open_until: Date.now() + 60000, attempts_left: 3 });
+  m.panel.begin();
+  assert.equal(opened(), 1);
+  assert.equal(txt(role(m, "countdown")), "1:00 left · 3 attempts left");
+  const stop = m.root.querySelector('[data-action="pairing-close"]');
+  t.mock.timers.tick(15000);
+  assert.equal(txt(role(m, "countdown")), "0:45 left · 3 attempts left");
+  update({ open_until: Date.now() + 45000, attempts_left: 1 });
+  assert.equal(txt(role(m, "countdown")), "0:45 left · 1 attempt left");
+  assert.ok(m.root.querySelector('[data-action="pairing-close"]') === stop, "the button keeps its place and focus");
+  t.mock.timers.tick(46000);
+  assert.ok(role(m, "countdown").hidden && stop.hidden);
+  assert.match(txt(role(m, "pairing-open")), /60 seconds are over/);
+  t.mock.timers.tick(600000);
+  assert.equal(opened(), 1, "expiry never reopens the window");
+});
+
+test("connecting from this side stops accepting requests once it succeeds", async t => {
+  let attempt = 0;
+  const m = await mountWith({ pairing_close() {}, pair_with: () => ({ attempt: ++attempt }) }, { os: "windows" });
+  t.after(() => m.panel.unmount());
+  const result = extra => m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ...extra });
+  const dial = async () => { sec(m, "lan").querySelector('[data-action="pair"]').click(); await tick(); };
+  m.panel.update({ ...m.raw.state, pairing: { open_until: Date.now() + 50000, attempts_left: 3 } });
+  await dial();
+  result({ ok: false, why: "rejected" });
+  assert.equal(cmds(m, "pairing_close").length, 0, "a declined request can still be answered from the other side");
+  await dial();
+  result({ ok: true });
+  assert.equal(cmds(m, "pairing_close").length, 1);
+  m.panel.update({ ...m.raw.state, pairing: {} });
+  await dial();
+  result({ ok: true });
+  assert.equal(cmds(m, "pairing_close").length, 1);
+});
+
+// Devices reports the outcome of a request that was started on this page.
 async function retryAcrossPanels(t) {
   const env = await setupFake();
   let attempt = 0;
@@ -1264,12 +1357,12 @@ async function retryAcrossPanels(t) {
     { endpoint: address, steps: [{ name: "tcp", status: "failed", code: "timeout" }] });
   const retry = async (index = 0, beforeReply) => {
     early = beforeReply;
-    devices.querySelector(`[data-candidate="${index}"]`).querySelector('[data-action="pair"]').click();
+    sec({ root }, "lan").querySelector(`[data-candidate="${["Desk", "Laptop"][index]}"]`).querySelector('[data-action="pair"]').click();
     await tick();
     early = null;
     assert.deepEqual(cmds(env, "pair_with").at(-1).args.endpoint, { type: "ip", value: index ? other : address });
   };
-  return { env, at, host, timeout, late, retry, result, devices, network, manual, notices };
+  return { env, at, host, timeout, late, retry, result, devices, panel, network, manual, notices };
 }
 
 async function mountWithPendingCheckListener(t) {
@@ -1632,12 +1725,12 @@ test("a retry from Network clears the matching Devices alert and leaves unrelate
   pair.click();
   await tick();
   result(false, "target_window_closed");
-  assert.match(status.textContent, /Allow pairing/);
-  assert.ok([...notices.values()].some(text => /Allow pairing/.test(text)));
+  assert.match(status.textContent, /isn’t accepting requests/);
+  assert.ok([...notices.values()].some(text => /isn’t accepting requests/.test(text)));
   host.value = "192.168.1.25";
   host.dispatch("input");
   pair.click();
-  assert.match(status.textContent, /Allow pairing/);
+  assert.match(status.textContent, /isn’t accepting requests/);
   await tick();
   result(false, "connection_timeout");
   assert.match(status.textContent, /timed out/);
@@ -1652,20 +1745,21 @@ test("a retry from Network clears the matching Devices alert and leaves unrelate
   assert.equal(status.textContent, "Pairing succeeded");
 });
 
-test("a retry from Network preserves a newer Devices connection error", async t => {
-  const { devices, manual, timeout, notices } = await retryAcrossPanels(t);
+test("a new request preserves a newer Devices connection error", async t => {
+  const { env, devices, panel, manual, timeout, notices } = await retryAcrossPanels(t);
   devices.hidden = true;
+  panel.update({ ...env.raw.state, pairing: {} });
   await timeout();
-  devices.querySelector('[data-action="pairing-open"]').click();
+  devices.querySelector('[data-action="connect"]').click();
   await tick();
   const status = devices.querySelector("[data-device-status]");
-  assert.match(status.textContent, /temporarily unavailable/);
+  assert.match(status.textContent, /unavailable/);
   manual.querySelector('[data-action="pair"]').click();
-  assert.match(status.textContent, /temporarily unavailable/);
+  assert.match(status.textContent, /unavailable/);
   assert.equal(notices.size, 1);
 });
 
-test("retry from Devices clears Network's matching message and diagnosis, including late replies", async t => {
+test("a retry from the list clears the previous message and diagnosis, including late replies", async t => {
   const { env, at, timeout, late, retry, result } = await retryAcrossPanels(t);
   for (const [ok, why] of [[true, null], [false, "rejected"], [false, "target_window_closed"],
     [false, "expired"], [false, "access_changed"]]) {
@@ -1677,41 +1771,14 @@ test("retry from Devices clears Network's matching message and diagnosis, includ
     result(ok, why);
     late();
     assert.equal(at("diagnosis").hidden, true);
-    assert.ok(at("error").hidden && at("status").hidden);
+    assert.doesNotMatch(at("error").textContent, /timed out/);
+    assert.equal(at("error").hidden, ok);
+    assert.equal(at("status").hidden, !ok);
     assert.equal(cmds(env, "diagnose").length, count);
   }
 });
 
-test("retry from Devices preserves another address and clears the matching one even before the IPC reply", async t => {
-  const { at, timeout, late, retry, result, devices } = await retryAcrossPanels(t);
-  await timeout();
-  late();
-  await retry(1);
-  result(true);
-  assert.ok(!at("diagnosis").hidden);
-  assert.match(at("error").textContent, /timed out/);
-  await retry(0, () => result(false, "rejected"));
-  late();
-  assert.equal(at("diagnosis").hidden, true);
-  assert.ok(at("error").hidden);
-  assert.match(devices.querySelector("[data-device-status]").textContent, /declined/);
-});
-
-test("retry from Devices preserves a new validation error in the manual form", async t => {
-  const { at, host, timeout, retry, result } = await retryAcrossPanels(t);
-  await timeout();
-  host.value = "not a valid address";
-  host.dispatch("input");
-  host.closest("details").querySelector('[data-action="check"]').click();
-  await tick();
-  const error = at("error").textContent;
-  assert.ok(error && !error.includes("timed out"));
-  await retry();
-  result(true);
-  assert.equal(at("error").textContent, error);
-});
-
-test("a late check during a Devices retry cannot contradict its decision", async t => {
+test("a late check during a retry cannot contradict its decision", async t => {
   const { env, at, timeout, retry, result, host, late } = await retryAcrossPanels(t);
   await timeout();
   await retry();
@@ -1744,7 +1811,8 @@ test("the first result before pair_with returns remains final on both panels", a
   const { at, devices, result, retry } = await retryAcrossPanels(t);
   await retry(0, () => { result(false, "rejected"); result(true); });
   assert.equal(devices.querySelector("[data-device-status]").textContent, "Pairing was declined.");
-  assert.ok(at("diagnosis").hidden && at("error").hidden);
+  assert.ok(at("diagnosis").hidden);
+  assert.equal(at("error").textContent, "Pairing was declined.");
 });
 
 test("a duplicate terminal event cannot replace a newer pairing decision", async t => {
@@ -1780,7 +1848,7 @@ for (const open of [true, false]) {
       t.mock.timers.tick(1);
       await new Promise(setImmediate);
       assert.equal(replies.length, 1);
-      assert.match(notices[0] ?? "", /not confirmed/);
+      assert.match(notices[0] ?? "", /Could not confirm whether this computer accepts requests/);
       assert.ok(!button.hasAttribute("aria-disabled"));
       button.click();
       button.click();
@@ -1816,15 +1884,15 @@ test("an unconfirmed pairing window can be retried without automatically opening
   assert.equal(allow.getAttribute("aria-disabled"), "true");
   t.mock.timers.tick(5000);
   assert.equal(cmds(m, "pairing_open").length, 1);
-  assert.match(notices[0], /not confirmed/);
+  assert.match(notices[0], /Could not confirm whether this computer accepts requests/);
   assert.ok(!allow.hasAttribute("aria-disabled"));
   allow.click();
   assert.equal(cmds(m, "pairing_open").length, 2);
 });
 
-test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tambahan saat dipasang", async () => {
+test("this computer accepts requests only on request, and mounting the page sends nothing else", async () => {
   const shown = [];
-  const m = await mountWith({ lan_browse: () => ({}), pairing_open: () => ({}), pairing_close: () => ({}) }, { os: "macos", show: (p) => shown.push(p) });
+  const m = await mountWith({ lan_browse: () => ({}), pairing_open: () => ({}), pairing_close: () => ({}) }, { os: "macos", show: (...args) => shown.push(args) });
   await tick();
   assert.deepEqual(m.ipc.calls(), [{ cmd: "lan_browse", args: { on: true } }]);
   const s = structuredClone(m.raw.state);
@@ -1833,7 +1901,6 @@ test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tamba
   const me = sec(m, "me");
   const allow = me.querySelector('[data-action="pairing-open"]');
   const stop = me.querySelector('[data-action="pairing-close"]');
-  assert.equal(txt(me.querySelector('[data-role="me-name"]')), s.me.name);
   assert.equal(me.querySelector('[data-role="pairing-hint"]').hidden, false);
   assert.equal(me.querySelector('[data-role="pairing-open"]').hidden, true);
   assert.ok(!allow.hidden && stop.hidden && !allow.hasAttribute("disabled"));
@@ -1843,7 +1910,7 @@ test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tamba
   // jendela terbuka
   s.pairing.open_until = Date.now() + 60_000;
   m.panel.update(structuredClone(s));
-  assert.equal(txt(me.querySelector('[data-role="pairing-open"]')), `Ready to pair. On the other computer, select Pair next to ${s.me.name}.`);
+  assert.equal(txt(me.querySelector('[data-role="pairing-open"]')), `Ready. The other computer sees this one as ${s.me.name}.`);
   assert.ok(allow.hidden && !stop.hidden);
   assert.equal(txt(stop), "Stop");
   stop.click();
@@ -1858,11 +1925,11 @@ test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tamba
   s.pairing.open_until = null;
   s.me.listening = false;
   m.panel.update(structuredClone(s));
-  assert.equal(txt(me.querySelector('[data-role="listening-off"]')), "Incoming connections are off.");
+  assert.match(txt(me.querySelector('[data-role="listening-off"]')), /Incoming connections are off.*Settings.*still connect/);
   assert.equal(me.querySelector('[data-role="listening-off"]').hidden, false);
   assert.ok(allow.hasAttribute("disabled"));
   me.querySelector('[data-action="settings"]').click();
-  assert.deepEqual(shown, ["settings"]);
+  assert.deepEqual(shown, [["settings", { listening: true }]]);
   m.panel.unmount();
 });
 
@@ -1920,8 +1987,8 @@ test("a new pairing decision clears an earlier network failure without starting 
     await tick();
     m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, why });
   };
-  for (const [why, message] of [["rejected", /declined/], ["closed", /window closed.*Allow pairing/],
-    ["attempts_exhausted", /No pairing attempts left.*Allow pairing/], ["target_window_closed", /Allow pairing/],
+  for (const [why, message] of [["rejected", /declined/], ["closed", /too late.*Connect a computer/],
+    ["attempts_exhausted", /No attempts left.*Connect a computer/], ["target_window_closed", /isn’t accepting requests/],
     ["expired", /code expired/], ["access_changed", /changed access/], ["gagal_simpan", /save the pairing/]]) {
     await tryPair("connection_timeout");
     sendDiagnosis(m, failure);
@@ -1952,17 +2019,17 @@ test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu dia
   man.querySelector('[data-field="host"]').value = "10.0.0.2";
 
   await pairNow();
-  assert.match(txt(role(m, "status")), /^Pairing request sent\. If no code appears, select Allow pairing on the other computer/);
+  assert.match(txt(role(m, "status")), /^Pairing request sent\. If no code appears, select Connect a computer on the other computer/);
   result({ attempt: 999 }); // percobaan lain (mis. dari panel Devices): diabaikan
   assert.equal(role(m, "error").hidden, true);
   result({ why: "target_window_closed" });
-  assert.equal(txt(role(m, "error")), "Select Allow pairing on the other computer, then select Pair again.");
+  assert.equal(txt(role(m, "error")), "The other computer isn’t accepting requests. Select Connect a computer there, then try again.");
   assert.equal(role(m, "status").hidden, true);
   assert.equal(cmds(m, "diagnose").length, 0);
 
   await pairNow();
   result({ why: "expired" });
-  assert.match(txt(role(m, "error")), /pairing code expired.*Allow pairing.*new code/);
+  assert.match(txt(role(m, "error")), /pairing code expired.*Connect a computer.*new code/);
   assert.equal(cmds(m, "diagnose").length, 0);
 
   await pairNow();
@@ -2121,15 +2188,11 @@ test("a late Enter from the input method keeps the address until a fresh press",
   assert.deepEqual(cmds(m, "pair_with").map(c => c.args.endpoint.value), ["192.0.2.15:24832"]);
 });
 
-test("Pairing is guarded until the matching result across manual input, rediscovery and Devices", async t => {
+test("Pairing is guarded until the matching result across manual input and rediscovery", async t => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
-  const devices = await import("../ui/panels/devices.js");
-  const root = m.doc.createElement("section");
-  const panel = devices.mount(root, m.ctx);
-  t.after(() => { panel.unmount(); m.panel.unmount(); });
+  t.after(() => m.panel.unmount());
   const state = structuredClone(m.raw.state);
   m.panel.update(state);
-  panel.update(state);
   const host = sec(m, "manual").querySelector('[data-field="host"]');
   host.value = "10.0.0.2";
   for (const event of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
@@ -2143,14 +2206,11 @@ test("Pairing is guarded until the matching result across manual input, rediscov
   m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 999, ok: false });
   state.candidates[0].name += " updated";
   m.panel.update(state);
-  panel.update(state);
-  for (const target of [m.root, root]) {
-    const pairs = target.querySelectorAll('[data-action="pair"]');
-    assert.ok(pairs.length);
-    for (const b of pairs) {
-      assert.equal(b.getAttribute("aria-disabled"), "true");
-      b.click();
-    }
+  const pairs = m.root.querySelectorAll('[data-action="pair"]');
+  assert.ok(pairs.length > 1);
+  for (const b of pairs) {
+    assert.equal(b.getAttribute("aria-disabled"), "true");
+    b.click();
   }
   await tick();
   assert.equal(cmds(m, "pair_with").length, 1);
@@ -2158,7 +2218,7 @@ test("Pairing is guarded until the matching result across manual input, rediscov
   completePair(m);
   assert.equal(txt(role(m, "status")), "Paired.");
   assert.ok(role(m, "error").hidden);
-  const candidate = root.querySelector('[data-action="pair"]');
+  const candidate = sec(m, "lan").querySelector('[data-action="pair"]');
   assert.ok(!candidate.hasAttribute("aria-disabled"));
   candidate.click();
   host.dispatch("keydown", { key: "Enter" });
@@ -2190,7 +2250,7 @@ test("pairing_result yang tiba sebelum jawaban pair_with tetap diproses", async 
   m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "target_window_closed" });
   release();
   await tick();
-  assert.match(txt(role(m, "error")), /^Select Allow pairing on the other computer/);
+  assert.match(txt(role(m, "error")), /isn’t accepting requests/);
   assert.equal(role(m, "status").hidden, true);
 });
 
@@ -2286,13 +2346,13 @@ test("interrupted discovery is visible and a new LAN search requests a fresh sub
   const retry = sec(m, "lan").querySelector('[data-action="lan-retry"]');
   assert.equal(retry.hidden, false);
   assert.match(txt(role(m, "lan-error")), /stopped/i);
-  assert.equal(role(m, "lan-empty").hidden, true);
+  assert.ok(role(m, "lan-empty").closest("[hidden]"));
   retry.click();
   await tick();
   assert.deepEqual(cmds(m, "lan_browse").at(-1).args, { on: true, refresh: true });
   m.panel.update({ ...empty, discovery: { lan_interrupted: false } });
   assert.equal(retry.hidden, true);
-  assert.equal(role(m, "lan-empty").hidden, false);
+  assert.ok(!role(m, "lan-empty").closest("[hidden]"));
   m.panel.update(empty);
   assert.equal(retry.hidden, false);
   m.panel.update({ ...empty, discovery: { lan_interrupted: false } });
@@ -2365,8 +2425,8 @@ test("Bluetooth ends an empty search and offers a retry without discarding visib
   t.mock.timers.tick(60000);
   await new Promise(setImmediate);
   assert.deepEqual(bleOnOff(m), [true, false]);
-  assert.match(txt(role(m, "ble-status")), /No Bluetooth devices/);
-  assert.equal(txt(scan), "Find devices");
+  assert.match(txt(role(m, "ble-status")), /No computers found over Bluetooth/);
+  assert.equal(txt(scan), "Find computers");
   scan.click();
   await new Promise(setImmediate);
   m.s.candidates = [{ name: "Studio", source: "ble", ble_id: "station-a", addresses: [] }];

@@ -1,4 +1,5 @@
 import { listenerScope } from "../lib/dom.js";
+import { helpButton } from "../lib/help.js";
 import { transferDirection } from "../lib/sharing.js";
 import { transferStatus } from "../lib/transfer-status.js";
 import {
@@ -28,6 +29,7 @@ export function mount(root, ctx) {
   // perubahan (mis. engine menolak semua nama dengan Notice).
   const resolving = new Map();
   const revealing = new Map();
+  const triedNames = new Map(); // offer -> names already submitted for its conflicts
   const reviewKey = t => JSON.stringify([t.direction, t.peer, t.counterparty, t.origin?.device, t.label, t.total, t.state?.type, t.review?.token]);
   const conflictSig = t => JSON.stringify([reviewKey(t), t.state?.entries ?? null]);
   const notes = new Map(); // offer -> pesan galat/info lokal
@@ -45,20 +47,26 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
-  const listBox = h("div", {});
-  const listHeading = title("tr-daftar-judul", "history", "Transfers", { tabindex: "-1" });
+  const activeUl = h("ul", { class: "ui-rows" }), historyUl = h("ul", { class: "ui-rows" });
+  const activeEmpty = text("p", { class: "ui-empty" }, "No transfer has started yet.");
+  const activeHeading = title("tr-active-title", "files", "In progress", { tabindex: "-1" });
+  const historyHeading = title("tr-history-title", "history", "History", { tabindex: "-1" });
   const clearDone = btn("Clear history", () => {
     hide(tracker.visible(state?.transfers).filter(isTerminal).map(t => t.offer));
   }, { "data-fk": "t|clear" });
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
-  const actionList = h("ul", {});
+  const actionList = h("ul", { class: "ui-rows" });
   const secActions = h("section", { class: "panel-group", "aria-labelledby": "tr-action-title", "data-transfers": "pending" },
     title("tr-action-title", "files", "Needs your attention"), actionList);
-  const secTransfers = h("section", { class: "panel-group", "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
-    h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
-  const sender = createFileSender(root, ctx, render, listHeading);
+  const secActive = h("section", { class: "panel-group", "aria-labelledby": "tr-active-title", "data-transfers": "active" },
+    activeHeading, activeEmpty, activeUl);
+  const secHistory = h("section", { class: "panel-group", "aria-labelledby": "tr-history-title", "data-transfers": "history" },
+    h("div", { class: "transfer-head" }, historyHeading, clearDone), historyUl);
+  const sender = createFileSender(root, ctx, render, activeHeading);
   const clipboard = createClipboardSection(root, ctx, render);
-  const grid = h("div", { class: "transfer-grid" }, secActions, sender.section, clipboard.section, secTransfers);
+  // Decisions first, then work under way. Empty lists take no space.
+  const grid = h("div", { class: "transfer-grid" }, secActions, secActive, sender.section, clipboard.section, secHistory, announce);
+  const listHeading = () => !secActive.hidden ? activeHeading : !secHistory.hidden ? historyHeading : sender.heading;
 
   // Only full snapshots carry recipient routes and clipboard confirmations.
   function ingestSnapshot(snapshot) {
@@ -92,12 +100,13 @@ export function mount(root, ctx) {
       }
       if (cards.get(t.offer)?.li.getAttribute("data-state") !== t.state?.type) notes.delete(t.offer);
     }
-    for (const m of [notes, seenStatus, cards]) {
+    for (const m of [notes, seenStatus, cards, triedNames]) {
       for (const id of m.keys()) if (!live.has(id)) m.delete(id);
     }
     for (const requests of [answers, resolving, cancelling, revealing]) {
       for (const id of requests.keys()) if (!live.has(id)) clearRequest(requests, id);
     }
+    ctx.transfersChanged?.(state?.transfers);
   }
 
   // ---------------------------------------------------------------- daftar transfer
@@ -175,8 +184,9 @@ export function mount(root, ctx) {
   }
 
   function renderConflict(t, li, view, current) {
+    if (!triedNames.has(t.offer)) triedNames.set(t.offer, new Set());
     conflictChoices(doc, li, {
-      offer: t.offer, entries: t.state.entries ?? [], view, current,
+      offer: t.offer, entries: t.state.entries ?? [], view, current, tried: triedNames.get(t.offer),
       locked: resolving.has(t.offer) || cancelling.has(t.offer),
       clearNote() {
         if (!notes.delete(t.offer)) return;
@@ -358,7 +368,8 @@ export function mount(root, ctx) {
     const st = t.state ?? {};
     const answer = answers.get(t.offer);
     const { status, entries } = transferStatus(t, answer?.action);
-    summary.appendChild(text("p", { "data-status": "" }, status));
+    const saved = st.type === "done" && st.entries?.length && st.entries.every(e => e.outcome?.type === "published");
+    summary.appendChild(text("p", { "data-status": "", "data-complete": saved ? "" : null }, status));
     const prev = seenStatus.get(t.offer);
     if (needsAction(t)) li.setAttribute("data-awaiting", "");
     if (prev !== status && (prev !== undefined || needsAction(t))) {
@@ -427,6 +438,11 @@ export function mount(root, ctx) {
     }
     const n = answer?.error ?? notes.get(t.offer);
     if (n) li.appendChild(text("p", { "data-note": "" }, n));
+    if (st.type === "failed" || st.type === "conflict") {
+      const help = helpButton(doc, ctx, st.type === "failed" ? "transfers" : "conflicts", t.label);
+      help.setAttribute("data-fk", `t:${t.offer}|help`);
+      li.appendChild(help);
+    }
     return { li, prog, line, estimate, deadline, review };
   }
 
@@ -441,6 +457,7 @@ export function mount(root, ctx) {
     const action = t.state?.type === "conflict" ? "Resolve names" : "Respond";
     const remaining = secs < 60 ? `${secs} second${secs === 1 ? "" : "s"}`
       : `${Math.floor(secs / 60)} min${secs % 60 ? ` ${secs % 60} sec` : ""}`;
+    if (secs <= 30) c.deadline.setAttribute("data-soon", ""); else c.deadline.removeAttribute("data-soon");
     setText(c.deadline, secs > 0 ? `${action} in about ${remaining}.` : "Time to respond is almost up.");
     return secs > 0 ? left - (secs - 1) * 1000 : Infinity;
   }
@@ -449,12 +466,12 @@ export function mount(root, ctx) {
     const a = doc.activeElement;
     // Tombol yang ditekan (Sembunyikan di kartu, atau Bersihkan riwayat) bisa hilang: fokus pindah
     // ke kartu tersisa pertama, atau ke judul daftar.
-    const hadFocus = a && (listBox.contains(a) || a === clearDone);
+    const hadFocus = a && (historyUl.contains(a) || a === clearDone);
     for (const offer of offers) clearRequest(revealing, offer);
     tracker.dismiss(state?.transfers, offers);
     render();
-    const lost = !doc.activeElement || (!listBox.contains(doc.activeElement) && doc.activeElement !== clearDone) || clearDone.hidden;
-    if (hadFocus && lost) (listBox.querySelector("[data-transfer]") ?? listHeading).focus?.();
+    const lost = !doc.activeElement || (!historyUl.contains(doc.activeElement) && doc.activeElement !== clearDone) || secHistory.hidden;
+    if (hadFocus && lost) (historyUl.querySelector("[data-transfer]") ?? listHeading()).focus?.();
     const message = offers.length > 1 ? `${offers.length} transfers hidden.` : "Transfer hidden.";
     if (ctx.toast) ctx.toast(message);
     else shout(announce, message);
@@ -525,8 +542,6 @@ export function mount(root, ctx) {
     return estimate.wake;
   }
 
-  const listUl = h("ul", {});
-  const listEmpty = text("p", { class: "transfer-empty" }, "No transfers yet.");
   function drawTransfers() {
     const list = tracker.visible(state?.transfers);
     const changes = [];
@@ -552,21 +567,36 @@ export function mount(root, ctx) {
       wake = Math.min(wake, fillProgress(c, t, now), fillDeadline(c, t));
       return c.li;
     });
-    // Keep time-sensitive decisions ahead of both sharing tools. Only move
-    // the affected rows, never the whole grid or an unrelated focused field.
-    const pending = list.filter(needsAction).length;
-    secActions.hidden = !pending;
-    sync(actionList, lis.slice(0, pending));
-    sync(listUl, lis.slice(pending));
-    clearDone.hidden = !list.some(isTerminal);
-    setText(listEmpty, pending ? "No other transfers." : "No transfers yet.");
-    sync(listBox, [list.length > pending ? listUl : listEmpty]);
+    // Keep time-sensitive decisions and running work ahead of both sharing
+    // tools. Only move the affected rows, never an unrelated focused field.
+    const only = match => lis.filter((_, i) => match(list[i]));
+    const active = only(t => !needsAction(t) && !isTerminal(t)), history = only(isTerminal);
+    sync(actionList, only(needsAction));
+    sync(activeUl, active);
+    sync(historyUl, history);
+    secActions.hidden = !actionList.children.length;
+    activeEmpty.hidden = !!active.length;
+    // An unconfirmed offer keeps this place visible: Check transfers leads here.
+    secActive.hidden = !active.length && !sender.unconfirmed();
+    if (secActive.hidden && doc.activeElement === activeHeading) sender.heading.focus?.();
+    secHistory.hidden = !history.length;
     for (const [list, top] of scroll) list.scrollTop = top;
     if (changes.length) setText(announce, changes.join(" "));
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.
     clearTimeout(stallTimer);
     stallTimer = wake === Infinity ? null : setTimeout(render, wake + 1);
     stallTimer?.unref?.();
+  }
+
+  // One primary action: the first decision someone waits for, otherwise sending.
+  function markPrimary() {
+    const waiting = actionList.querySelector("[data-awaiting]");
+    const next = !waiting ? grid.querySelector('[data-action="send-files"]')
+      : waiting.querySelector(`[data-fk="t:${waiting.getAttribute("data-transfer")}|accept"]`) ?? waiting.querySelector("[data-apply-choices]");
+    for (const button of grid.querySelectorAll("button")) {
+      if (button === next) button.classList.add("ui-primary");
+      else if (button.classList.contains("ui-primary")) button.classList.remove("ui-primary");
+    }
   }
 
   // ---------------------------------------------------------------- render
@@ -585,12 +615,13 @@ export function mount(root, ctx) {
       sender.draw();
       drawTransfers();
       clipboard.draw();
+      markPrimary();
     }
     if (!key) return;
     const keyed = [...root.querySelectorAll("[data-fk]")];
     let b = keyed.find((e) => e.getAttribute("data-fk") === key)
       ?? keyed.find((e) => e.getAttribute("data-fk") === key.split("|")[0])
-      ?? (fromPending ? actionList.querySelector("[data-transfer]") ?? listHeading : null);
+      ?? (fromPending ? actionList.querySelector("[data-transfer]") ?? listHeading() : null);
     // The same recipient may switch between a connection link and a selection button.
     if (key.startsWith("z:") && (!b || b.hasAttribute("disabled"))) {
       const prefix = key.split("|")[0] + "|";
@@ -602,7 +633,7 @@ export function mount(root, ctx) {
     b.focus?.({ preventScroll: true });
     // Resolved offers move below both sharing tools. Reveal the new focus once,
     // without scrolling for unrelated progress updates or edits to conflict names.
-    if (fromPending && !root.hidden && (b.hasAttribute("data-transfer") || b === listHeading)) {
+    if (fromPending && !root.hidden && (b.hasAttribute("data-transfer") || b === listHeading())) {
       b.scrollIntoView?.({ block: "nearest" });
     }
     if (caret && b.getAttribute("data-fk") === key) b.setSelectionRange?.(...caret);

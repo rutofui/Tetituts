@@ -63,7 +63,9 @@ export function mountFeedback(doc) {
   }
   function reveal() {
     const text = owner?.getAttribute("data-tooltip");
-    if (!text || !available() || !owner.getClientRects?.().length) return hide();
+    // Some buttons show their label or only an icon, depending on the width.
+    const labelled = owner.textContent === text && parseFloat(win.getComputedStyle(owner).fontSize) > 0;
+    if (!text || labelled || !available() || !owner.getClientRects?.().length) return hide();
     const rect = owner.getBoundingClientRect();
     const bounds = surface.contains(owner) ? surface.getBoundingClientRect?.() : null;
     if (rect.bottom <= (bounds?.top ?? 0) || rect.top >= (bounds?.bottom ?? win.innerHeight) ||
@@ -73,11 +75,13 @@ export function mountFeedback(doc) {
     const { offsetWidth: w, offsetHeight: h } = tip;
     const above = rect.top - h - 7;
     const below = rect.bottom + 7;
-    const x = Math.min(win.innerWidth - w - 8, rect.left + (rect.width - w) / 2);
-    const y = above >= 8 ? above : Math.min(below, win.innerHeight - h - 8);
+    // Beside the sidebar, so that a hint doesn't cover the next menu item.
+    const beside = !bounds && surface.getBoundingClientRect?.().left >= rect.right;
+    const x = beside ? rect.right + 7 : Math.min(win.innerWidth - w - 8, rect.left + (rect.width - w) / 2);
+    const y = beside ? rect.top + (rect.height - h) / 2 : above >= 8 ? above : Math.min(below, win.innerHeight - h - 8);
     tip.style.left = Math.max(8, x) + "px";
     tip.style.top = Math.max(8, y) + "px";
-    if (text !== owner.getAttribute("aria-label")) {
+    if (text !== owner.getAttribute("aria-label") && text !== owner.textContent) {
       owner.setAttribute("aria-describedby", [owner.getAttribute("aria-describedby"), tipId].filter(Boolean).join(" "));
     }
     observer?.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["hidden", "inert", "data-tooltip"] });

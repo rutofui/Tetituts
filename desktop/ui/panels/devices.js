@@ -1,14 +1,13 @@
-import { lanDiscovery, localAddressList } from "../lib/discovery.js";
 import { listenerScope, liveStatus } from "../lib/dom.js";
-import { connectionState, deviceCode, deviceLabel } from "../lib/device-label.js";
+import { connectionState, deviceLabel } from "../lib/device-label.js";
 import { captureFailed, captureIssue, controlReason, crossingGuide, macInputNeeds, macInputRoles, sharedInputReason, SHARED_START } from "../lib/control.js";
 import { sessionView, sharedPointerEnabled } from "../lib/session.js";
-import { BROADCAST_NEEDS_CONTROL, allPerms, pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
+import { BROADCAST_NEEDS_CONTROL, allPerms, pairingRequests, pairingWindow } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
 import { sessionOs } from "../lib/support.js";
 import { createPairingDialog } from "./devices/dialog.js";
 import { HINT_CONTROLLER, HINT_CONTROLLER_SHARED } from "./devices/labels.js";
-import { createNearbyDevices } from "./devices/nearby.js";
+
 import { createPeerRows, same } from "./devices/peers.js";
 import { routeLabel, slowRouteNotice } from "./devices/route.js";
 import { createDeviceView } from "./devices/view.js";
@@ -17,7 +16,6 @@ export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const subscriptions = listenerScope();
   const checkRoute = slowRouteNotice(ctx.notify);
-  const discovery = lanDiscovery(ctx);
   let pairingMessage = null;
   const pairing = pairingRequests(ctx, root, {
     onPairing(event, dial) {
@@ -26,26 +24,25 @@ export function mount(root, ctx) {
       onPairing(event, dial);
     },
     onDismiss: attempt => dismissComparison(attempt),
-    onWindowChange() { renderAdd(); renderWindow(); resolvePairing(); },
+    onWindowChange() { renderAdd(); resolvePairing(); },
+    onEarlier: (name, message) => reportEarlier(name, message),
     onOtherPair(endpoint) {
       if (pairingMessage?.type === endpoint.type && pairingMessage.value === endpoint.value) say("");
     },
   });
-  const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   let state = null;
   let dead = false;
-  let timer = null;
+  let windowTimer;
   // A pairing result can arrive before the command that caused it returns.
   let pairingResultVersion = 0;
   let followup = null;
-  let adding = false;
   const pendingLinks = new Map();
 
   const getState = () => state;
   const view = createDeviceView(root, missingPeer);
   const { el, btn, attached, focusKey, restoreFocus, usable } = view;
   const status = el("p", { class: "dev-status", "data-device-status": "", ...liveStatus });
-  // Shell mengumumkan lokasi pointer. Tambahkan hanya petunjuk penyiapan di sini.
+  // The shell announces where the pointer is. Add only setup guidance here.
   const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note" });
   pointerNote.hidden = true;
   const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
@@ -54,28 +51,23 @@ export function mount(root, ctx) {
   const hintText = el("span", { "data-hint": "controller", id: "dev-controller-hint" });
   hint.append(hintText, btn("settings", "Open Settings", () => ctx.show("settings")));
   const head = el("div", { class: "dev-head" });
-  const heading = el("h2", { id: "dev-h-peers", tabindex: "-1" }, "Paired devices");
-  const addDevice = btn("add-device", "Add device", () => {
-    if (!add.hidden) {
-      adding = false;
-      renderAdd();
-      addDevice.focus?.();
-    } else showAddDevice()?.focus?.();
-  }, { "aria-controls": "dev-add" });
-  head.append(heading, addDevice);
+  const heading = el("h2", { id: "dev-h-peers", tabindex: "-1" }, "Your computers");
+  // Pairing happens in one place. While it is going on, this only leads there.
+  const addDevice = btn("add-device", "Connect a computer", () =>
+    ctx.show("connect", pairingActive() ? {} : { start: true }));
+  // One computer's page replaces the list. Its title is the computer's name.
+  let opened = null;
+  const allPeers = btn("all-computers", "All computers", () => {
+    const id = opened;
+    openPeer(null);
+    (Array.from(peersEl.querySelectorAll("[data-peer]")).find(p => p.getAttribute("data-peer") === id)
+      ?.querySelector('[data-action="details"]') ?? heading).focus?.();
+  });
+  allPeers.hidden = true;
+  head.append(allPeers, heading, addDevice);
   const peersEl = el("section", { class: "dev-section panel-group", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
-  const add = el("div", { class: "dev-add", id: "dev-add" });
   const next = el("div", { class: "dev-next", "data-section": "after-pairing" });
   next.hidden = true;
-  const winEl = el("section", { class: "dev-section panel-group", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
-  const winControls = el("div", { class: "dev-window-actions" });
-  const retry = pairing.retryButton();
-  const localDetails = el("details", { class: "dev-details" });
-  const localSummary = el("summary", { "data-field": "local-code" });
-  const localId = el("code", { "data-field": "local-id" });
-  localDetails.append(localSummary, localId, addresses.root);
-  winEl.append(winControls, localDetails);
-  let firstUse;
 
   // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
   let errNotice = 0;
@@ -125,7 +117,7 @@ export function mount(root, ctx) {
     } else errNotice = ctx.notify?.(notification, opts) ?? 0;
   }
   function reportSaveError(id, message, detail, before) {
-    const opts = { panel: "devices", device: id, label: "Review device" };
+    const opts = { panel: "devices", device: id, label: "Open Devices" };
     const notification = `${deviceLabel(state, id)} · ${detail}`;
     // Keep a new comparison or result in the main status. Its notification
     // and the failed save have independent lifetimes, even on another tab.
@@ -154,7 +146,7 @@ export function mount(root, ctx) {
       linkError = link;
     } else {
       const notice = ctx.notify?.(`${deviceLabel(state, link.id)} · ${message}`,
-        { panel: "devices", device: link.id, label: "Review device" });
+        { panel: "devices", device: link.id, label: "Open Devices" });
       if (notice) linkNotices.set(link.id, { ...link, notice });
     }
   }
@@ -200,7 +192,7 @@ export function mount(root, ctx) {
       request.timer = setTimeout(async () => {
         try { await ctx.state.refresh(); }
         catch { /* The user can retry explicitly if the phase is still unknown. */ }
-        linkProblem(request, `Could not confirm the connection change for ${deviceLabel(state, p.id)}. Check the other device before trying again.`);
+        linkProblem(request, `Could not confirm the connection change for ${deviceLabel(state, p.id)}. Check the other computer before trying again.`);
       }, 5000);
       request.timer.unref?.();
       await run(`peer_${action}`, { peer: p.id }, request);
@@ -209,102 +201,35 @@ export function mount(root, ctx) {
     return button;
   }
 
-  const { candEl, renderCandidates } = createNearbyDevices(doc, ctx, view, {
-    discovery, pairing, getState, say, sayError,
-    showEarlierFailure(endpoint, name, message) {
-      if (pairingMessage === endpoint) say("");
-      reportEarlier(name, message);
-    },
-  });
   const rows = createPeerRows(ctx, view, {
     peersEl, getState, resultVersion: () => pairingResultVersion, connectionButton, onPermissionChange,
     resolvePairing: () => resolvePairing(), render, run, say, reportSaveError,
+    openPeer: id => { openPeer(id); heading.focus?.(); },
   });
   const { dlgSlot, earlier, reportEarlier, onKey, resolvePairing, onPairing, dismissComparison, stopDialog } = createPairingDialog(root, ctx, view, {
     heading, pairing, getState, isDead: () => dead, permissionsPending: rows.permissionsPending,
     onResult, say, sayError, commandError,
   });
-  add.append(candEl, winEl);
-  root.replaceChildren(head, status, earlier, pairing.statusCheck(), next, add, pointerNote, peersEl, permBanner, hint, dlgSlot);
+  root.replaceChildren(head, status, earlier, next, pointerNote, peersEl, permBanner, hint, dlgSlot);
   subscriptions.on(doc, "keydown", onKey);
 
-  const winOpen = () => pairingWindow(ctx, state?.pairing).canStop;
-  const countdownText = () =>
-    `Time left to receive requests: ${Math.max(0, Math.ceil((state.pairing.open_until - Date.now()) / 1000))} s.`;
+  const pairingActive = () => {
+    const { canStop, missing } = pairingWindow(ctx, state?.pairing);
+    return canStop || missing;
+  };
   function renderAdd() {
-    const showWindow = winOpen() || pairingWindow(ctx, state?.pairing).missing;
-    add.hidden = !state || (!firstUse && !adding && !showWindow);
-    addDevice.hidden = !state || firstUse || showWindow;
-    addDevice.textContent = add.hidden ? "Add device" : "Done";
-    addDevice.setAttribute("aria-expanded", String(!add.hidden));
-    heading.textContent = firstUse ? "Add your first device" : "Paired devices";
-    peersEl.hidden = firstUse;
-  }
-  function showAddDevice() {
-    if (!state) return heading;
-    adding = true;
-    renderAdd();
-    if (winOpen()) return winEl.querySelector('[data-action="pairing-close"]');
-    const candidates = Array.from(candEl.querySelectorAll("[data-candidate]"));
-    const first = candidates.find(row => !row.querySelector('[data-field="paired"]') && usable(row.querySelector('[data-action="pair"]')));
-    return first?.querySelector('[data-action="pair"]') ?? candEl.querySelector('[id="dev-h-cand"]');
-  }
-  function renderWindow() {
-    const pv = state?.pairing;
-    const change = open => event => {
-      const button = event.currentTarget ?? event.target;
-      if (dead || !attached(button) || button.hasAttribute("aria-disabled") || winOpen() === open) return;
-      say("");
-      pairing.setWindow(open).catch(e => sayError(e?.message || "Could not change the pairing window."));
-    };
-    const info = el("div");
-    info.append(el("h3", { id: "dev-h-win", class: "group-title", "data-icon": "computer" },
-      pv?.awaiting_decision ? "Pairing in progress" : "Incoming pairing"));
-    const kids = [info];
-    if (pv?.awaiting_decision) {
-      const { message, canStop, canRetry } = pairingWindow(ctx, pv);
-      info.append(el("p", { id: "dev-review-status", ...liveStatus }, message));
-      retry.hidden = !canRetry;
-      if (canRetry) {
-        retry.setAttribute("aria-describedby", "dev-review-status");
-        kids.push(retry);
-      }
-      if (canStop) kids.push(btn("pairing-close", "Close pairing", change(false)));
-    } else if (winOpen()) {
-      info.append(el("p", { "data-field": "countdown" }, countdownText()));
-      info.append(el("p", {}, `On the other computer, select Pair next to ${state?.me?.name || "this computer’s name"}.`));
-      info.append(el("p", { "data-field": "attempts" }, `Attempts remaining: ${pv.attempts_left}`));
-      kids.push(btn("pairing-close", "Close pairing", change(false)));
-    } else {
-      const listening = state?.me?.listening !== false;
-      info.append(listening
-        ? el("p", {}, "Allow another computer to pair with this one for 60 seconds.")
-        : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
-      const reason = pv?.closed_reason === "paired" ? "Paired successfully" : listening && pairingRetryHint(pv);
-      if (reason) info.append(el("p", { "data-field": "closed_reason" }, reason));
-      if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
-      kids.push(btn("pairing-open", "Allow pairing on this computer", change(true),
-        listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", "data-tooltip": "Turn on “Accept incoming connections” in Settings" }));
-    }
-    addresses.update(state?.me);
-    const id = state?.me?.id;
-    const code = deviceCode(state, id);
-    localDetails.hidden = !code && addresses.root.hidden;
-    localSummary.textContent = [code && `This computer’s ID · ${code}`, !addresses.root.hidden && "Local addresses"].filter(Boolean).join(" · ");
-    localId.hidden = !id;
-    if (localId.textContent !== id) localId.textContent = id ?? "";
-    winControls.replaceChildren(...kids);
-    pairing.syncWindow(pairingWindow(ctx, pv).receiving);
-    if (winOpen() && !pv?.awaiting_decision) timer ??= setInterval(tick, 1000);
-    else stopTimer();
-  }
-  function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
-  function tick() {
-    if (dead) return stopTimer();
-    const c = winEl.querySelector('[data-field="countdown"]');
-    // Memperbarui teks di tempat menjaga fokus pada tombol penutup.
-    if (c && winOpen()) c.textContent = countdownText();
-    else { renderWindow(); renderAdd(); }
+    const { open, missing } = pairingWindow(ctx, state?.pairing);
+    const label = missing ? "Review pairing" : open ? "Accepting requests · View" : "Connect a computer";
+    if (addDevice.textContent !== label) addDevice.textContent = label;
+    // The tab above already leads there. Repeat it only when the list is empty
+    // or pairing is going on.
+    const focused = doc.activeElement === addDevice;
+    addDevice.hidden = !state || !!opened || (state.peers.length > 0 && !pairingActive());
+    if (focused && addDevice.hidden && !root.hidden) heading.focus?.();
+    clearTimeout(windowTimer);
+    if (!open) return;
+    windowTimer = setTimeout(renderAdd, Math.min(state.pairing.open_until - Date.now() + 50, 2 ** 31 - 1));
+    windowTimer.unref?.();
   }
 
   function onPermissionChange(id, edited = false) {
@@ -327,7 +252,6 @@ export function mount(root, ctx) {
       const previous = current && allPerms(current);
       followup = { id: ev.peer, ...pendingGoal,
         previousPerms: previous && !same(previous, pendingAnswer.perms) ? previous : null };
-      adding = false;
       render();
     }
   }
@@ -347,10 +271,74 @@ export function mount(root, ctx) {
     return art;
   }
 
+  const SIDE_LABEL = { left: "Left", right: "Right", above: "Above", below: "Below" };
+  const layoutDoc = () => JSON.stringify(state?.layout?.doc);
+  // The engine places every new computer on the right. Ask once where it
+  // really is, so the first trial does not start from the wrong edge.
+  function sideQuestion() {
+    if (!followup || followup.placed) return null;
+    return followup.placing?.choices ?? ctx.sideChoices?.(followup.id) ?? null;
+  }
+  const focusNext = () => {
+    if (!root.hidden) next.querySelector("button")?.focus?.();
+  };
+  async function place(side, choices) {
+    const target = followup;
+    if (!target || target.placing || dead) return;
+    if (side === choices.side) {
+      target.placed = true;
+      renderNext();
+      return focusNext();
+    }
+    target.placing = { side, choices };
+    target.placeFailed = false;
+    target.layoutBefore = layoutDoc();
+    renderNext();
+    next.querySelector(`[data-action="place-${side}"]`)?.focus?.();
+    const saved = await ctx.placeDevice(target.id, side).catch(() => false);
+    target.placing = null;
+    if (saved) target.placed = true;
+    else {
+      target.placeFailed = true;
+      target.layoutBefore = null;
+    }
+    if (dead || followup !== target) return;
+    const held = next.contains(doc.activeElement);
+    renderNext();
+    if (held) focusNext();
+  }
+  function sideControls({ choices, busy }) {
+    const group = el("div", { class: "dev-sides", role: "group", "aria-labelledby": "dev-next-text" });
+    for (const { side, taken } of choices.sides) {
+      const button = btn(`place-${side}`, SIDE_LABEL[side], () => {
+        if (!taken && attached(button)) place(side, choices);
+      }, { "aria-pressed": String(side === (busy ?? choices.side)) });
+      if (taken) {
+        button.setAttribute("aria-label", `${SIDE_LABEL[side]} is occupied by ${taken}`);
+        button.setAttribute("data-tooltip", `${SIDE_LABEL[side]} is occupied by ${taken}`);
+      }
+      if (taken || busy) button.setAttribute("aria-disabled", "true");
+      if (busy === side) button.setAttribute("aria-busy", "true");
+      group.append(button);
+    }
+    return group;
+  }
+  let shownSides = "";
+  const sidesKey = () => JSON.stringify([sideQuestion(), !!followup?.placing]);
+  function syncPlacement() {
+    if (dead || !followup || followup.placing || sidesKey() === shownSides) return;
+    const fk = focusKey();
+    const before = doc.activeElement;
+    renderNext();
+    if (fk && !attached(before)) restoreFocus(fk);
+  }
+
   // PairingResult can precede the matching AppState. Never select another
   // peer by name and never send test input or files on the user's behalf.
   function renderNext() {
-    if (!followup) {
+    shownSides = sidesKey();
+    // Setup guidance belongs to the list and to the computer it is about.
+    if (!followup || (opened && opened !== followup.id)) {
       next.hidden = true;
       next.replaceChildren();
       return;
@@ -373,9 +361,9 @@ export function mount(root, ctx) {
     const remotePointerReady = peer?.caps?.includes("shared_pointer");
     const recovery = sessionOs(state?.backends, ctx.os) === "macos"
       ? "Return using the menu bar" : "Choose Return to this computer";
-    let message, diagram;
-    if (!peer || peer.pending_pair) message = "Waiting for this device to finish pairing.";
-    else if (followup.previousPerms || rows.permissionsPending(id) || !peer.my_perms) message = `Checking permissions for ${name}…`;
+    let message, diagram, sides;
+    if (!peer || peer.pending_pair) message = "Waiting for the other computer to finish pairing.";
+    else if (followup.previousPerms || rows.permissionsPending(id) || !peer.my_perms) message = `Checking access for ${name}…`;
     else if (!peer.online) {
       message = peer.connecting ? `Connecting to ${name}…` : `${name} is paired but not connected.`;
       controls.append(btn("next-connect", "Review connection", () => showDevice(id)?.focus?.()));
@@ -385,37 +373,37 @@ export function mount(root, ctx) {
       message = peer.os === "linux"
         ? `Shared pointer isn’t supported on Linux. Review the access you granted to ${name}.`
         : `Shared pointer needs control in both directions. This computer hasn’t allowed ${name} to control it.`;
-      controls.append(btn("next-permissions", "Review permissions", () => showDevice(id, "control")?.focus?.()));
+      controls.append(btn("next-permissions", "Review access", () => showDevice(id, "control")?.focus?.()));
     } else if (!outgoing && perms.broadcast && !perms.control) {
       message = `${BROADCAST_NEEDS_CONTROL} Review the access you granted to ${name}.`;
-      controls.append(btn("next-permissions", "Review permissions", () => showDevice(id, "control")?.focus?.()));
+      controls.append(btn("next-permissions", "Review access", () => showDevice(id, "control")?.focus?.()));
     } else if (!outgoing && !perms.control) {
       message = `Connected to ${name}.`;
       if (perms.files_send || perms.files_receive || perms.clip_read || perms.clip_write) {
-        message += " Review the destination and permissions in Sharing.";
+        message += " Review the destination and access in Sharing.";
         jump("Open Sharing", "transfer");
       } else {
         message += ` No access granted to ${name}.`;
-        controls.append(btn("next-permissions", "Review permissions", () => showDevice(id)?.focus?.()));
+        controls.append(btn("next-permissions", "Review access", () => showDevice(id)?.focus?.()));
       }
     } else if ((shared || outgoing) && !peer.their_perms?.control) {
-      message = `${name} hasn’t allowed mouse and keyboard control. Review permissions on ${name} in Devices.`;
+      message = `${name} hasn’t allowed mouse and keyboard control. On ${name}, open Devices and allow it for this computer.`;
     } else if (missingInput) {
       message = `Allow ${missingInput} on this Mac to use the mouse and keyboard.`;
-      jump("Review permissions", "onboarding", { inputRoles });
+      jump("Open System permissions", "onboarding", { inputRoles });
     } else if (state.session_blocked) {
       message = sessionView(state, ctx.os).message;
     } else if (shared && !state.settings?.shared_pointer) {
-      message = `Turn on “Share one pointer across devices” in Settings on ${remotePointerReady ? "this computer" : "both computers"}.`;
+      message = `Turn on “Shared pointer” in Settings on ${remotePointerReady ? "this computer" : "both computers"}.`;
       jump("Open Settings", "settings", { sharedPointer: true });
     } else if ((shared || outgoing) && captureIssue(state)) {
       message = captureIssue(state);
       if (captureFailed(state)) jump("Open Settings", "settings", { capture: true });
     } else if (shared && sharedInputReason(state, ctx.os)) {
       message = sharedInputReason(state, ctx.os);
-      jump("Review permissions", "onboarding", { inputRoles });
+      jump("Open System permissions", "onboarding", { inputRoles });
     } else if (shared && !remotePointerReady) {
-      message = `On ${name}, check that “Share one pointer across devices” is on in Settings and Tetituts has input permissions.`;
+      message = `On ${name}, check that “Shared pointer” is on in Settings and Tetituts has its system permissions.`;
     } else if (!shared && !outgoing) {
       message = `To try controlling this computer, use the mouse and keyboard on ${name}. To stop, choose Take back control at the top of this window.`;
     } else {
@@ -429,6 +417,24 @@ export function mount(root, ctx) {
       const recoverFirst = session.kind === "broadcast" || (!shared && session.kind === "incoming");
       if (recoverFirst || (remote && !guide)) {
         message = `${session.message}. Choose “${session.label}” before testing the edge from this computer.`;
+      } else if (!remote && !reason && (sides = sideQuestion())) {
+        message = `Where is ${name}? Choose its side of this computer.`;
+        controls.append(btn("place-skip", "Skip", () => {
+          if (!followup || followup.placing) return;
+          followup.placed = true;
+          renderNext();
+          focusNext();
+        }));
+      } else if (followup.placeFailed) {
+        message = `The position of ${name} wasn’t saved. Your change is still in Arrange displays.`;
+        jump("Arrange displays", "layout", { device: id });
+        controls.append(btn("place-skip", "Skip", () => {
+          if (followup) followup.placeFailed = false;
+          renderNext();
+          focusNext();
+        }));
+      } else if (followup.layoutBefore && followup.layoutBefore === layoutDoc()) {
+        message = "Updating the screen edges…";
       } else if (reason || !guide) {
         message = reason || `Check the display positions and the edge connecting this computer to ${name}.`;
         jump("Arrange displays", "layout");
@@ -451,7 +457,12 @@ export function mount(root, ctx) {
           ? `The pointer is on ${name}. ${guide.text} Check that the pointer returns to this computer.`
           : `${recovery}${chord ? ` or press ${chord}` : ""}. ${guide.text} Check that the pointer moves to ${name} and back.`;
         finish("It worked", "trial-done");
-        controls.append(btn("next-position", "Change position", () => ctx.show("layout", { device: id })));
+        controls.append(btn("next-position", "Change position", () => {
+          if (remote || !ctx.sideChoices?.(id)) return ctx.show("layout", { device: id });
+          Object.assign(followup, { placed: false, layoutBefore: null });
+          renderNext();
+          focusNext();
+        }));
         controls.append(btn("next-help", "It didn’t work", () => {
           followup.help = true;
           renderNext();
@@ -467,22 +478,34 @@ export function mount(root, ctx) {
     }
     finish("Finish later");
     next.hidden = false;
-    next.replaceChildren(...(diagram ? [diagram] : []), el("p", {}, message), controls);
+    next.replaceChildren(...(diagram ? [diagram] : []), el("p", { id: "dev-next-text" }, message),
+      ...(sides ? [sideControls({ choices: sides, busy: followup.placing?.side })] : []), controls);
   }
 
   function missingPeer() {
-    say("This device is no longer paired. Choose another device or pair it again.");
+    say("That computer is no longer paired. Choose another one or connect it again.");
     return heading;
   }
-  function showDevice(id, permission) {
+  function openPeer(id) {
+    if (opened === id) return;
+    opened = id;
+    render();
+  }
+  function showDevice(id, permission, connection) {
+    const peer = state?.peers?.find(p => p.id === id);
+    if (!peer) { openPeer(null); return missingPeer(); }
+    openPeer(id);
     const row = Array.from(peersEl.querySelectorAll("[data-peer]")).find(p => p.getAttribute("data-peer") === id);
-    if (!row) return missingPeer();
     const link = row.querySelector("[data-connection]");
-    if (!permission && link && !state.peers.find(p => p.id === id)?.online) return link;
-    row.querySelector("details").setAttribute("open", "");
+    if (!permission && link && !peer.online) return link;
     const recheck = row.querySelector('[data-action="check-settings"]');
     if (recheck) return recheck;
-    return permission ? row.querySelector(`[data-perm="${permission}"]`) : row.querySelector("summary");
+    if (connection) {
+      const pane = row.querySelector('[data-pane="diagnostics"]');
+      pane.setAttribute("open", "");
+      return pane.querySelector("summary");
+    }
+    return permission ? row.querySelector(`[data-perm="${permission}"]`) : heading;
   }
   function updateControl() {
     for (const button of peersEl.querySelectorAll('[data-action="focus"]')) {
@@ -495,9 +518,15 @@ export function mount(root, ctx) {
   function render() {
     const fk = focusKey();
     const focusedBefore = fk ? doc.activeElement : null;
-    const addingFocused = doc.activeElement === addDevice;
+
     const peers = state?.peers ?? [];
     const paired = new Set(peers.map(p => p.id));
+    if (state && !paired.has(opened)) opened = null;
+    const title = opened ? deviceLabel(state, opened) : "Your computers";
+    if (heading.textContent !== title) heading.textContent = title;
+    allPeers.hidden = !opened;
+    if (opened) peersEl.setAttribute("data-view-page", "device");
+    else peersEl.removeAttribute("data-view-page");
     if (followup && paired.has(followup.id)) followup.seen = true;
     else if (followup?.seen) followup = null;
     const enabled = sharedPointerEnabled(state, ctx.os);
@@ -506,8 +535,8 @@ export function mount(root, ctx) {
     permBanner.hidden = !needMacPerm;
     if (needMacPerm) {
       permBanner.replaceChildren(
-        el("span", {}, "Open the permissions guide to enable mouse and keyboard control. You can still pair devices and review incoming files."),
-        btn("open-onboarding", "Open permissions guide", () => ctx.show("onboarding")),
+        el("span", {}, "Mouse and keyboard control needs system permissions on this Mac. You can still connect computers and review incoming files."),
+        btn("open-onboarding", "Open System permissions", () => ctx.show("onboarding")),
       );
     } else {
       permBanner.replaceChildren();
@@ -520,38 +549,36 @@ export function mount(root, ctx) {
     pointerNote.hidden = !!followup || !enabled || session.kind !== "unknown";
     if (!hint.hidden && enabled) hintText.textContent = HINT_CONTROLLER_SHARED;
     pointerNote.textContent = pointerNote.hidden ? "" : eligible ? sharedInputReason(state, ctx.os) || `Shared pointer enabled. ${SHARED_START}`
-      : "Shared pointer enabled. Connect a compatible device and allow control in both directions.";
+      : "Shared pointer enabled. Connect a compatible computer and allow control in both directions.";
     const current = link => peers.some(p => p.id === link.id && connectionState(p) === link.phase);
     for (const link of pendingLinks.values()) if (!current(link)) finishLink(link);
     for (const link of linkNotices.values()) if (!current(link)) clearLinkNotice(link.id);
     if (linkError && !current(linkError)) say("");
     const previous = new Map(Array.from(peersEl.querySelectorAll("[data-peer]"), row => [row.getAttribute("data-peer"), row]));
-    const pl = el("ul", { class: "dev-list" });
+    const pl = el("ul", { class: "dev-list ui-rows" });
     const chord = formatChord(state?.settings?.chord, sessionOs(state?.backends, ctx.os));
-    pl.append(...peers.map((p) => rows.peerRow(p, previous.get(p.id), chord, session, state, followup)));
+    pl.append(...peers.map((p) => {
+      const row = rows.peerRow(p, previous.get(p.id), chord, session, state, followup, p.id === opened);
+      row.hidden = !!opened && p.id !== opened;
+      return row;
+    }));
     const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Return to this computer: ${chord}.`);
     const showHint = !followup && session.kind === "local" && chord && peers.some(p => !controlReason(state, p, ctx.os));
-    peersEl.replaceChildren(...(showHint ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" }, "Loading devices…"));
+    peersEl.replaceChildren(...(showHint ? [shortcut] : []), peers.length ? pl : el("p", { class: "ui-empty" }, !state ? "Loading computers…"
+      : "No computers yet. Connect one to share your mouse, keyboard, clipboard and files."));
     updateControl();
-    firstUse = !!state && !peers.length;
-    if (winOpen()) adding = true;
     renderAdd();
-    renderCandidates(state);
-    winEl.hidden = !state;
-    renderWindow();
     renderNext();
-    // Elemen terfokus yang masih terpasang tidak perlu (dan tidak boleh) difokus ulang.
-    if (addingFocused && addDevice.hidden) heading.focus?.();
-    else if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
+    // A focused element that is still attached must not be focused again.
+    if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
   }
 
-  subscriptions.on(discovery, "change", render);
   let lastView, lastLatency;
   function update(s) {
     if (dead) return;
     state = s ?? null;
     const recovered = rows.reconcile(s);
-    if (s) checkRoute(s.peers);
+    if (s) checkRoute(s.peers, id => deviceLabel(s, id));
     resolvePairing();
     // A transfer can deliver ten snapshots per second. Keep the actual buttons,
     // checkboxes and disclosures under the pointer while their data is unchanged.
@@ -565,7 +592,7 @@ export function mount(root, ctx) {
       return { ...p, route };
     });
     const samples = latency.join(",");
-    const view = JSON.stringify([ctx.os, s?.me, devices, s?.roster, s?.candidates, s?.pairing, winOpen(),
+    const view = JSON.stringify([ctx.os, s?.me, devices, s?.roster, s?.pairing,
       s?.focus, s?.controlled_by, s?.shared_controllers, s?.pointer_on, s?.session_blocked,
       s?.backends?.session, s?.backends?.wayland, s?.backends?.caps, s?.capture,
       s?.settings?.chord, s?.settings?.shared_pointer, s?.settings?.auto_accept_files, s?.os_permissions, s?.layout, s?.support,
@@ -593,7 +620,10 @@ export function mount(root, ctx) {
 
   return {
     updateControl,
-    showAddDevice,
+    syncPlacement,
+    get page() { return opened; },
+    // The Devices tab always leads to the list. Back returns to one computer.
+    showPage(id) { openPeer(state?.peers?.some(p => p.id === id) ? id : null); },
     showDevice,
     showFilePermission: id => showDevice(id, "files_send"),
     showClipboardPermission: (id, direction) => showDevice(id, direction === "write" ? "clip_write" : "clip_read"),
@@ -603,7 +633,7 @@ export function mount(root, ctx) {
       dead = true;
       subscriptions.clear();
       pairing.stop();
-      stopTimer();
+      clearTimeout(windowTimer);
       stopDialog();
       rows.clear();
       dropNotice();

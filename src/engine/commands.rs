@@ -187,7 +187,7 @@ impl Engine {
                 // Revalidate immediately before sending, on the same actor turn.
                 if edge.cross_screen || !self.build_state().file_edges().contains(&edge) {
                     return Err(invalid(
-                        "The screen edge, connection or file permissions changed. Drag again.",
+                        "The screen edge, connection or file access changed. Drag again.",
                     ));
                 }
                 self.send_on_route(edge.peer, paths, Some(false), None, None)
@@ -204,7 +204,7 @@ impl Engine {
                 {
                     return Err(engine_err(
                         api::codes::NOT_AVAILABLE,
-                        "The connection changed. Review the device and try again.",
+                        "The connection changed. Review the computer and try again.",
                     ));
                 }
                 self.cmd_sharing(Cmd::ClipboardSend { peer })
@@ -311,7 +311,7 @@ impl Engine {
             {
                 return Err(engine_err(
                     api::codes::NOT_AVAILABLE,
-                    "A connection, monitor or permission changed. Review the Broadcast targets and try again.",
+                    "A connection, monitor or access changed. Review the Broadcast targets and try again.",
                 ));
             }
             targets.push(member.into());
@@ -326,7 +326,7 @@ impl Engine {
     ) -> Result<Reply, EngineError> {
         self.require_controller()?;
         if members.is_empty() {
-            return Err(invalid("Select at least one device to start Broadcast."));
+            return Err(invalid("Select at least one computer to start Broadcast."));
         }
         for (p, _) in &members {
             self.require_peer(p)?;

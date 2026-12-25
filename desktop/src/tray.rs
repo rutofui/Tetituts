@@ -18,7 +18,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcut, ShortcutState};
-use tetituts::engine::api::{AppState, BroadcastModeView, Chord, EngineCommand, FocusMode};
+use tetituts::engine::api::{AppState, BroadcastModeView, Chord, EngineCommand, FocusMode, Theme};
 use tetituts::proto::{DeviceId, FocusTarget};
 
 pub const TRAY_ID: &str = "main";
@@ -103,11 +103,11 @@ fn peer_name(state: &AppState, id: &DeviceId) -> String {
         .chain(state.peers.iter().map(|p| (&p.id, p.name.as_str())))
         .chain(state.roster.iter().map(|p| (&p.id, p.name.as_str())));
     let Some((_, name)) = devices.clone().find(|(other, _)| *other == id) else {
-        return "another device".into();
+        return "another computer".into();
     };
     fn display_name(s: &str) -> &str {
         match s.trim() {
-            "" => "Unnamed device",
+            "" => "Unnamed computer",
             name => name,
         }
     }
@@ -196,8 +196,8 @@ pub fn status_text(state: &AppState) -> String {
             };
             return match n {
                 0 => format!("Starting Broadcast{input}"),
-                1 => format!("Broadcasting to 1 device{input}"),
-                _ => format!("Broadcasting to {n} devices{input}"),
+                1 => format!("Broadcasting to 1 computer{input}"),
+                _ => format!("Broadcasting to {n} computers{input}"),
             };
         }
         FocusMode::Local if state.settings.shared_pointer && !cfg!(target_os = "linux") => {
@@ -207,8 +207,8 @@ pub fn status_text(state: &AppState) -> String {
     }
     match state.peers.iter().filter(|p| p.online).count() {
         0 => "Not connected".to_string(),
-        1 => "Connected to 1 device".to_string(),
-        n => format!("Connected to {n} devices"),
+        1 => "Connected to 1 computer".to_string(),
+        n => format!("Connected to {n} computers"),
     }
 }
 
@@ -271,7 +271,7 @@ fn recovery(state: &AppState) -> Option<Recovery> {
     }
 }
 
-const ALLOW_PAIRING: &str = "Allow pairing (60 seconds)";
+const CONNECT: &str = "Connect a computer";
 
 fn can_open_pairing(state: &AppState) -> bool {
     state.me.listening && state.pairing.open_until.is_none() && !state.pairing.awaiting_decision
@@ -281,9 +281,9 @@ fn pair_label(state: &AppState) -> &'static str {
     if state.pairing.awaiting_decision {
         "Pairing in progress"
     } else if state.pairing.open_until.is_some() {
-        "Pairing is open"
+        "Accepting requests"
     } else {
-        ALLOW_PAIRING
+        CONNECT
     }
 }
 
@@ -349,6 +349,7 @@ pub fn desired_shortcut(state: &AppState) -> Option<String> {
 pub struct AppSyncState {
     autostart: Mutex<LoginSync>,
     shortcut: Mutex<ShortcutRegistration>,
+    theme: Mutex<Theme>,
 }
 
 struct TrayCtl<R: Runtime> {
@@ -416,7 +417,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let title = crate::app_title(&app.config().identifier);
     let show = MenuItem::with_id(app, ID_SHOW, format!("Open {title}"), true, None::<&str>)?;
     let recover = MenuItem::with_id(app, ID_RECOVER, LOCAL_LABEL, false, None::<&str>)?;
-    let pair = MenuItem::with_id(app, ID_PAIR, ALLOW_PAIRING, true, None::<&str>)?;
+    let pair = MenuItem::with_id(app, ID_PAIR, CONNECT, true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
     let pause = CheckMenuItem::with_id(
@@ -485,6 +486,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     if let Some(sync) = app.try_state::<AppSyncState>() {
+        apply_theme(app, &sync, state.settings.theme);
         let _ = apply_autostart(app, &sync, state, false);
         apply_shortcut(app, &sync, state);
     }
@@ -691,6 +693,31 @@ fn apply_autostart<R: Runtime>(
         }
     }
     result
+}
+
+/// The native theme also reaches the page: `prefers-color-scheme` follows it
+/// in all three WebViews, together with the title bar and the menus.
+fn apply_theme<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Theme) {
+    if let Some(theme) = sync.theme_change(want) {
+        app.set_theme(theme);
+    }
+}
+
+impl AppSyncState {
+    /// The native theme to set when the saved choice differs from the applied
+    /// one. The inner `None` follows the system.
+    fn theme_change(&self, want: Theme) -> Option<Option<tauri::Theme>> {
+        let mut applied = self.theme.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::replace(&mut *applied, want) != want).then(|| native_theme(want))
+    }
+}
+
+pub(crate) fn native_theme(theme: Theme) -> Option<tauri::Theme> {
+    match theme {
+        Theme::System => None,
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::Dark => Some(tauri::Theme::Dark),
+    }
 }
 
 #[derive(Default)]
@@ -948,8 +975,8 @@ pub(crate) fn main_prompt_hook<R: Runtime>(app: &AppHandle<R>) -> crate::runtime
     })
 }
 
-/// Menu yang memunculkan jendela utama: "Izinkan pemasangan" juga, agar hitung mundur dan
-/// dialog kode di panel Perangkat terlihat.
+/// Items that bring up the main window. "Connect a computer" is one of them, so that the
+/// countdown and the code dialog are visible.
 fn menu_shows_main(id: &str) -> bool {
     matches!(id, ID_SHOW | ID_PAIR)
 }
@@ -1045,7 +1072,7 @@ mod tests {
         assert!(menu_shows_main(ID_SHOW));
         assert!(
             menu_shows_main(ID_PAIR),
-            "hitung mundur pemasangan harus terlihat"
+            "the pairing countdown must be visible"
         );
         for id in [ID_RECOVER, ID_PAUSE, ID_QUIT] {
             assert!(!menu_shows_main(id), "{id}");
@@ -1067,7 +1094,7 @@ mod tests {
     #[test]
     fn status_covers_every_mode() {
         let mut s = fixture();
-        assert_eq!(status_text(&s), "Connected to 1 device"); // Office PC online
+        assert_eq!(status_text(&s), "Connected to 1 computer"); // Office PC online
         for p in &mut s.peers {
             p.online = false;
         }
@@ -1082,7 +1109,7 @@ mod tests {
             peer: [0u8; 32],
             broadcast: false,
         });
-        assert_eq!(status_text(&s), "Controlled by another device");
+        assert_eq!(status_text(&s), "Controlled by another computer");
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
         s.focus.peer = Some(peer_id(&s, "Office PC"));
@@ -1170,11 +1197,14 @@ mod tests {
         for p in &mut state.peers {
             p.online = true;
         }
-        assert_eq!(status_text(&state), "Broadcasting to 2 devices · Keyboard");
+        assert_eq!(
+            status_text(&state),
+            "Broadcasting to 2 computers · Keyboard"
+        );
         let mac = peer_id(&state, "Mac Mini");
         state.focus.evicted.push(mac);
         let partial = view(&state);
-        assert_eq!(partial.status, "Broadcasting to 1 device · Keyboard");
+        assert_eq!(partial.status, "Broadcasting to 1 computer · Keyboard");
         assert_eq!(partial.recovery, Some(Recovery::StopBroadcast));
         state.focus.members = Some(Vec::new());
         let starting = view(&state);
@@ -1232,7 +1262,7 @@ mod tests {
         let v = view(&s);
         assert_eq!(v.recovery, None);
         assert!(v.pairing_enabled && !v.pause_checked);
-        assert_eq!(v.pairing_label, "Allow pairing (60 seconds)");
+        assert_eq!(v.pairing_label, "Connect a computer");
 
         s.controlled_by = Some(ControlledBy {
             peer: peer_id(&s, "Mac Mini"),
@@ -1251,7 +1281,7 @@ mod tests {
         s.clipboard.paused = true;
         let v = view(&s);
         assert!(!v.pairing_enabled && v.pause_checked);
-        assert_eq!(v.pairing_label, "Pairing is open");
+        assert_eq!(v.pairing_label, "Accepting requests");
 
         s.pairing.awaiting_decision = true;
         assert_eq!(view(&s).pairing_label, "Pairing in progress");
@@ -1499,6 +1529,21 @@ mod tests {
                 EngineCommand::TakeOver,
             ]
         );
+    }
+
+    #[test]
+    fn the_window_theme_follows_the_saved_setting() {
+        // Tauri's mock runtime has no `set_theme`, so this covers the decision.
+        let sync = AppSyncState::default();
+        assert_eq!(sync.theme_change(Theme::System), None);
+        for (saved, native) in [
+            (Theme::Dark, Some(tauri::Theme::Dark)),
+            (Theme::Light, Some(tauri::Theme::Light)),
+            (Theme::System, None),
+        ] {
+            assert_eq!(sync.theme_change(saved), Some(native));
+            assert_eq!(sync.theme_change(saved), None, "set only once");
+        }
     }
 
     #[test]

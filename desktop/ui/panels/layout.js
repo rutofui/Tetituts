@@ -2,6 +2,7 @@ import { element, liveStatus } from "../lib/dom.js";
 import { isComposingKey } from "../lib/keyboard.js";
 import { resultListener } from "../lib/state.js";
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
+import { placeCaptions, widen } from "../lib/captions.js";
 import { displayIndex } from "../lib/displays.js";
 import { routeScreens, validLayout, validPreview } from "../lib/layout-validation.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
@@ -72,6 +73,7 @@ export function mount(root, ctx) {
   bRedo.setAttribute("aria-keyshortcuts", "Control+Shift+Z Meta+Shift+Z Control+Y");
   const history = h("div", { class: "layout-history", role: "group", "aria-label": "Draft history" }, bUndo, bRedo);
   const bApply = btn("apply", "Apply");
+  bApply.classList.add("ui-primary");
   const bCancel = btn("cancel", "Cancel");
   const bOverride = btn("override", "Replace latest with my draft");
   const bAuto = btn("auto-arrange", "Auto-arrange");
@@ -88,25 +90,25 @@ export function mount(root, ctx) {
   const monitors = h("div", { class: "layout-monitors" });
   const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
   const crossingKey = h("span", { class: "layout-crossing-key", text: "Cursor crossing", hidden: true });
-  const emptyMap = h("p", { class: "layout-empty", text: "No monitors in this layout yet." });
+  const emptyMap = h("p", { class: "ui-empty", text: "No monitors in this layout yet." });
   const bRetry = btn("retry-preview", "Check again");
   const previewMessage = h("p", { ...liveStatus });
   const previewProblem = h("div", { class: "layout-check-error", hidden: true }, previewMessage, bRetry);
   const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, ...liveStatus, hidden: true });
   const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Monitor layout map" }, emptyMap, crossingKey, monitors, overlay);
-  const legend = h("ul", { class: "layout-legend", "aria-label": "Monitor numbers by device", hidden: true });
-  const devList = h("ul", { "data-devices": true, "aria-label": "Devices" });
+  const legend = h("ul", { class: "layout-legend", "aria-label": "Monitor numbers by computer", hidden: true });
+  const devList = h("ul", { "data-devices": true, "aria-label": "Computers" });
   const routeList = h("ul", { "data-route-list": true, "aria-label": "Active routes" });
   const conflictList = h("ul", { "data-conflicts": true, "aria-label": "Conflicts" });
   const tray = h("ul", { "data-unplaced": true });
   const unplaced = h("section", {}, h("h3", { text: "Unplaced" }), tray);
   const routesHeading = h("h3", { text: "Cursor crossing edges" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Layout details" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Drag screens together until the edges touch, or use the arrows. Screens on one computer move together." });
+  const hint = h("p", { class: "layout-hint", text: "Drag screens until their edges touch. Screens on one computer move together." });
   const profileHint = h("span", { "data-profile-hint": true, hidden: true,
     text: " Apply saves this arrangement for the current displays. It returns when you reconnect them." });
   const moveHint = h("span", { id: "layout-move-keys", class: "sr-only",
-    text: ` Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.` });
+    text: ` Use the arrow keys to move the computer by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.` });
   hint.append(profileHint, moveHint);
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge, history);
   const positionLabel = h("span", { id: "layout-position-label" });
@@ -118,19 +120,22 @@ export function mount(root, ctx) {
   });
   const position = h("div", { class: "layout-position", role: "group", "aria-labelledby": "layout-position-label", hidden: true },
     positionLabel, h("div", { class: "layout-sides" }, ...positions.map(p => p.b)));
-  const group = h("select", { "aria-label": "Device to move", "data-move-device": true });
+  const group = h("select", { "aria-label": "Computer to move", "data-move-device": true });
   const size = h("select", { "aria-label": "Move by", "data-move-step": true },
     ...[1, STEP, BIG_STEP].map(n => h("option", { value: String(n), text: `${n} px` })));
   size.value = String(STEP);
   const arrows = [["Left", "←"], ["Up", "↑"], ["Down", "↓"], ["Right", "→"]].map(([dir, symbol]) => {
     const b = btn(`move-${dir.toLowerCase()}`, symbol);
-    b.setAttribute("aria-label", `Move selected device ${dir.toLowerCase()}`);
+    b.setAttribute("aria-label", `Move selected computer ${dir.toLowerCase()}`);
     b.setAttribute("data-tooltip", b.getAttribute("aria-label"));
     b.addEventListener("click", () => move(selected, KEYS[`Arrow${dir}`], Number(size.value)));
     return b;
   });
-  const controls = h("div", { class: "layout-move", role: "group", "aria-label": "Move displays" },
-    h("span", { text: "Move" }), group, size, h("div", { class: "layout-arrows" }, ...arrows));
+  // Dragging and choosing a side cover most arrangements. Exact steps stay
+  // one click away, and the arrow keys always work on a focused display.
+  const controls = h("details", { class: "layout-fine-tune" }, h("summary", { text: "Fine-tune" }),
+    h("div", { class: "layout-move", role: "group", "aria-label": "Move displays" },
+      h("span", { text: "Move" }), group, size, h("div", { class: "layout-arrows" }, ...arrows)));
   group.addEventListener("change", () => selectGroup(group.value));
   const save = h("div", { class: "layout-save" }, bCancel, bApply, bOverride);
   const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bLoad, save);
@@ -165,13 +170,12 @@ export function mount(root, ctx) {
   // With several computers, placement always acts on the selected one.
   // Both ends need a single screen that matches the current hardware.
   // This describes the draft's geometry. Crossing routes still come from the engine.
-  function screenPair(rects) {
+  function screenPair(rects, id = draft.devices.length === 2 ? null : selected) {
     if (!loaded || !st?.me?.id || incoming || active.conflicts.length || shown.conflicts.length ||
         !baseDetected || active.detected.length !== draft.devices.length || draft.devices.length < 2 ||
         draft.unplaced.length || draft.unplaced_monitors.length) return null;
     const local = rects.find(r => deviceKey(r.device) === "self");
-    const other = rects.find(r => deviceKey(r.device) !== "self" &&
-      (draft.devices.length === 2 || r.device === selected));
+    const other = rects.find(r => deviceKey(r.device) !== "self" && (id == null || r.device === id));
     const remote = other && peer(other.device);
     if (!local || !remote?.online || remote.pending_pair) return null;
     for (const r of [local, other]) {
@@ -225,6 +229,31 @@ export function mount(root, ctx) {
       }
     }
   }
+  // Setup asks for a side without opening this editor. It must never touch a
+  // draft, so it is only offered while the saved layout is on screen.
+  const sidePair = id => dead || busy || drag || dirty() ? null : screenPair(rectsNow(), id);
+  function sideChoices(id) {
+    const pair = sidePair(id);
+    return pair && {
+      side: pair.side,
+      sides: positions.map(({ side }) => {
+        const { occupied } = placement(pair, side);
+        return { side, taken: occupied ? nameOf(occupied.device) : null };
+      }),
+    };
+  }
+  async function placeDevice(id, side) {
+    const pair = sidePair(id);
+    if (!pair) return false;
+    if (pair.side === side) return true;
+    const { other } = pair;
+    const { x, y, occupied } = placement(pair, side);
+    if (occupied) return false;
+    selectGroup(other.device);
+    setDraft(shift(draft, other.device, x - other.x, y - other.y));
+    await apply(active.doc, baseDetected);
+    return !dead && !dirty() && !incoming;
+  }
   function positionPeer(side) {
     if (dead || busy || drag) return;
     const pair = screenPair(rectsNow());
@@ -257,7 +286,7 @@ export function mount(root, ctx) {
     const signature = JSON.stringify(options);
     if (signature !== groupOptions) {
       groupOptions = signature;
-      group.replaceChildren(h("option", { value: "", text: "Select a device" }),
+      group.replaceChildren(h("option", { value: "", text: "Select a computer" }),
         ...options.map(([value, text]) => h("option", { value, text })));
     }
     selectGroup(ids.includes(selected) ? selected : "", rects);
@@ -293,6 +322,13 @@ export function mount(root, ctx) {
           return remove;
         }))));
   }
+  function alignLegend(rects) {
+    if (drag) return; // Names follow once the display is released.
+    const spans = new Map();
+    for (const r of rects) widen(spans, r.device, toView(r, view));
+    const rows = [...legend.children];
+    placeCaptions(legend, rows, rows.map(row => spans.get(row.getAttribute("data-legend-device"))), map.clientWidth);
+  }
   function computeView(rects) {
     const b = bounds(rects);
     const wide = b ? { x: b.x - b.w / 4, y: b.y - b.h / 4, w: b.w * 1.5, h: b.h * 1.5 } : [];
@@ -303,7 +339,7 @@ export function mount(root, ctx) {
     switch (c.type) {
       case "monitor_unplaced": return `Place ${monName(c.monitor)} so the cursor can reach it.`;
       case "monitor_resized": return `${monName(c.monitor)} changed size from ${c.was?.join("×")} to ${c.now?.join("×")}. Check its position.`;
-      case "duplicate_device": return `Device ${nameOf(c.device)} appears more than once.`;
+      case "duplicate_device": return `${nameOf(c.device)} appears more than once.`;
       case "duplicate_monitor": return `${monName(c.monitor)} appears more than once.`;
       case "device_unplaced": return `Place ${nameOf(c.device)} in the layout.`;
       case "invalid_rect": return `${monName(c.monitor)} has an invalid size.`;
@@ -443,6 +479,7 @@ export function mount(root, ctx) {
     }
     if (explicitFocus && cards[focusKey]) selected = cards[focusKey].getAttribute("data-device");
     updateLegend(devices, receiver);
+    alignLegend(rects);
     updateGroups(rects);
     if (cards[focusKey] !== dom.activeElement) cards[focusKey]?.focus?.();
 
@@ -497,7 +534,7 @@ export function mount(root, ctx) {
         : "Saved on this computer";
       syncBadge.hidden = false;
     } else if (loaded && isDraft) {
-      syncBadge.textContent = "Local draft. Select Apply to save.";
+      syncBadge.textContent = "Unsaved changes. Select Apply to save.";
       syncBadge.hidden = false;
     } else {
       syncBadge.textContent = "";
@@ -655,7 +692,7 @@ export function mount(root, ctx) {
     next.unplaced_monitors = next.unplaced_monitors.filter(m => m.device !== device || m.id !== id);
     const label = screenLabel(device, id);
     setDraft(next);
-    say(`${label} removed from draft. Apply to save or Cancel to restore.`);
+    say(`${label} removed from this draft.`);
     status.focus?.();
   }
   // Isi tata letak yang dapat disunting, tanpa metadata `sync` dan tanpa bergantung pada
@@ -670,9 +707,9 @@ export function mount(root, ctx) {
     unplaced_monitors: (d?.unplaced_monitors ?? []).map((m) => `${m.device}:${m.id}`).sort(),
   });
   const dirty = () => canon(draft) !== canon(active.doc);
-  // Pesan status mengikuti draf yang sama dengan tombol Terapkan/Batal: gerakan yang kembali ke
-  // posisi tersimpan tidak diumumkan sebagai perubahan.
-  const sayDraft = () => say(dirty() ? "Changes are unsaved." : "Restored the saved layout.");
+  // The badge in the heading already reports an unsaved draft. Only announce
+  // a move that ends at the saved position.
+  const sayDraft = () => say(dirty() ? "" : "Restored the saved layout.");
   const previews = resultListener(ctx.ipc, ctx.ipc.EVENTS.layout_preview, ev => {
     if (dead || ev?.req !== req || drag || busy || !shown.sent) return;
     if (!validPreview(ev, draft, active.detected, deviceKey)) return previewFailed(req);
@@ -732,7 +769,7 @@ export function mount(root, ctx) {
       confirmBase = null;
       say(displaysChanged(l)
         ? "The monitors changed. Your draft is preserved. Reload the latest layout before editing these displays."
-        : "Layout changed on this or another device. Your draft is preserved. Reload the latest layout or replace it with your draft.");
+        : "Layout changed on this or another computer. Your draft is preserved. Reload the latest layout or replace it with your draft.");
     } else {
       if (incoming) {
         sayDraft();
@@ -878,7 +915,7 @@ export function mount(root, ctx) {
     if (collisions(globalRects(next))) return say("Move another monitor first to make room.", true);
     if (monitorId === undefined) next.unplaced = next.unplaced.filter((d) => deviceKey(d) !== id);
     next.unplaced_monitors = next.unplaced_monitors.filter((m) => deviceKey(m.device) !== id || (monitorId !== undefined && m.id !== monitorId));
-    say(`${monitorId === undefined ? "Device" : "Monitor"} placed. Select Apply to save.`);
+    say(`${monitorId === undefined ? "Computer" : "Monitor"} placed.`);
     setDraft(next, `${group?.device ?? id}:${mons[0].id}`); // fokus ke kartu baru: langsung bisa digeser dengan panah
   }
 
@@ -1261,6 +1298,8 @@ export function mount(root, ctx) {
   return {
     restartBlock: () => busy ? "Wait for the layout to finish saving."
       : drag || dirty() ? "Apply or cancel your layout changes before restarting." : null,
+    sideChoices,
+    placeDevice,
     showDevice(id) {
       const target = deviceKey(id);
       for (const { card } of cardNodes.values()) {

@@ -1,7 +1,7 @@
 //! Perubahan per bidang dari panel. Jeda clipboard punya perintah sendiri.
 //! Validasi konflik dan penerapan memakai salinan milik aktor saat memproses
 //! perintah, sehingga perubahan dari tray atau pairing tidak hilang.
-use super::{codes, Chord, EngineError, Settings};
+use super::{codes, Chord, EngineError, Settings, Theme};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -25,6 +25,7 @@ pub struct SettingsPatch {
     pub diagnostics: Option<SettingEdit<bool>>,
     pub autostart: Option<SettingEdit<bool>>,
     pub shared_pointer: Option<SettingEdit<bool>>,
+    pub theme: Option<SettingEdit<Theme>>,
     pub exp_drag_native: Option<SettingEdit<bool>>,
     pub exp_ble: Option<SettingEdit<bool>>,
     pub exp_wayland: Option<SettingEdit<bool>>,
@@ -56,6 +57,7 @@ impl SettingsPatch {
         apply(&mut s.diagnostics, self.diagnostics)?;
         apply(&mut s.autostart, self.autostart)?;
         apply(&mut s.shared_pointer, self.shared_pointer)?;
+        apply(&mut s.theme, self.theme)?;
         apply(&mut s.integrations.drag_native, self.exp_drag_native)?;
         apply(&mut s.integrations.ble, self.exp_ble)?;
         apply(&mut s.integrations.wayland, self.exp_wayland)?;

@@ -16,13 +16,13 @@ required.update({
     "fixtures", "shell-start", "state-snapshot", "file-drop-review", "transfer-edit-rename",
     "lan-search-and-paging", "layout-keyboard-history", "file-selection-review", "file-batch-review", "preparation-progress",
     "destination-progress", "save-progress", "file-offer-expiry", "pairing-decision-after-timeout",
-    "pairing-retry-from-devices",
+    "pairing-retry-from-list",
     "pairing-prompt-from-connect", "pairing-review", "pairing-confirm-permissions", "pairing-repeat-review",
     "pairing-after-approval", "pairing-retry-after-close", "same-name-permission-and-address-shortcuts", "unmount", "console-errors",
 })
 # WebView2 implements zoom accelerators in the OS, outside the DOM.
-if sys.platform != "win32":
-    required.add("webkit-zoom-shortcuts")
+# The native theme has only been tried in WebView2 so far.
+required.add("webkit-zoom-shortcuts" if sys.platform != "win32" else "theme")
 actions = report["actions"]
 for action in actions:
     if action.get("status") != "pass":

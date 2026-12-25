@@ -991,9 +991,9 @@ impl ClipSync {
         }
         if !info.mine.clip_read || (files && !info.mine.files_send) {
             let reason = if !info.mine.clip_read {
-                "This device needs clipboard read permission"
+                "This computer needs clipboard read access"
             } else {
-                "This device needs permission to send files"
+                "This computer needs access to send files"
             };
             self.permission_issue = Some(PermissionIssue {
                 source: Endpoint::Local,

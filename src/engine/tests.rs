@@ -699,7 +699,7 @@ fn portal_button_interruption_supplies_local_advice_instead_of_a_second_warning(
 fn storage_errors_suggest_recovery_without_exposing_paths() {
     use io::ErrorKind::*;
     for (kind, tip) in [
-        (PermissionDenied, "permission"),
+        (PermissionDenied, "can write to its settings folder"),
         (ReadOnlyFilesystem, "read-only"),
         (StorageFull, "free up space"),
         (QuotaExceeded, "free up space"),
@@ -786,6 +786,32 @@ fn listening_retry_for_bluetooth_preserves_the_active_port_and_scan() {
     assert_eq!(eng.core.net.ble_view().unwrap().scan_id, scan);
     assert_eq!(eng.settings_rev(), revision);
     assert_eq!(store.save_settings_calls(), writes);
+}
+
+#[test]
+fn the_theme_is_saved_alone_and_a_stale_choice_is_refused() {
+    let (mut eng, store) = pairing_engine();
+    let edit = |json: &str| serde_json::from_str::<api::SettingsPatch>(json).unwrap();
+    let before = eng.core.settings.clone();
+    let dark = r#"{"theme":{"before":"system","after":"dark"}}"#;
+    let Reply::SettingsPatched { settings, .. } = eng.cmd_patch_settings(edit(dark)).unwrap()
+    else {
+        panic!("a patch answers with the saved settings");
+    };
+    let expected = api::Settings {
+        theme: api::Theme::Dark,
+        ..before
+    };
+    assert_eq!(settings, expected);
+    assert_eq!(store.settings(), Some(expected.clone()));
+    let stale = r#"{"theme":{"before":"system","after":"light"}}"#;
+    let error = eng.cmd_patch_settings(edit(stale)).unwrap_err();
+    assert_eq!(error.code, api::codes::SETTINGS_CONFLICT);
+    assert_eq!(eng.core.settings, expected);
+    assert!(serde_json::from_str::<api::SettingsPatch>(
+        r#"{"theme":{"before":"system","after":"sepia"}}"#
+    )
+    .is_err());
 }
 
 #[test]
@@ -1072,7 +1098,7 @@ fn closing_reasons_have_short_private_free_text() {
         .unwrap()
         .contains("TimedOut"));
     assert_eq!(deny_text(DenyReason::Locked), "screen is locked");
-    assert_eq!(end_text(EndReason::Revoked), "permission was revoked");
+    assert_eq!(end_text(EndReason::Revoked), "access was removed");
 }
 
 #[test]

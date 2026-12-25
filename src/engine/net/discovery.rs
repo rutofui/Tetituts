@@ -11,7 +11,7 @@ fn identity_step(trust: &TrustStore, certificate: Option<&[u8]>) -> DiagStep {
         return DiagStep::new(
             "trust",
             DiagStatus::Skipped,
-            "No device identity to check",
+            "No computer identity to check",
             0,
         );
     };
@@ -22,15 +22,15 @@ fn identity_step(trust: &TrustStore, certificate: Option<&[u8]>) -> DiagStep {
     let elapsed = started.elapsed().as_millis() as u64;
     let (message, advice) = match pending {
         Some(false) => return DiagStep::new(
-            "trust", DiagStatus::Ok, "The device identity matches a completed local pairing.", elapsed,
+            "trust", DiagStatus::Ok, "The computer’s identity matches a completed local pairing.", elapsed,
         ),
         Some(true) => (
             "Pairing is still pending",
             "Finish pairing on both computers, then check again.",
         ),
         None => (
-            "This computer does not recognize the device at this address",
-            "If you expected a paired computer, check the address first. To add a computer, select Allow pairing on it and compare the codes on both screens.",
+            "This computer does not recognize the computer at this address",
+            "If you expected a paired computer, check the address first. To add a computer, select Connect a computer on it and compare the codes on both screens.",
         ),
     };
     netdiag::Diagnosis {

@@ -982,7 +982,7 @@ impl Net {
         if !manual.contains(&target.to_string()) && manual.len() >= routes::MAX_MANUAL_TARGETS {
             return Err(EngineError::new(
                 ERR_MANUAL_FULL,
-                "This device already has 8 manual addresses. Remove one before adding another.",
+                "That computer already has 8 manual addresses. Remove one before adding another.",
             ));
         }
         self.routes.add(peer, target, RouteSource::Manual);

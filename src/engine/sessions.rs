@@ -92,12 +92,12 @@ impl Engine {
                 ByeReason::VersionMismatch => {
                     self.notice(
                         notice::VERSION_MISMATCH,
-                        "The other device uses a different protocol version.",
+                        "The other computer uses a different protocol version.",
                     );
                     Some("protocol versions differ".to_string())
                 }
-                ByeReason::Revoked => Some("the other device revoked trust".to_string()),
-                ByeReason::Shutdown => Some("the other device shut down".to_string()),
+                ByeReason::Revoked => Some("the other computer removed the pairing".to_string()),
+                ByeReason::Shutdown => Some("the other computer shut down".to_string()),
                 ByeReason::Duplicate => None,
             };
             let e = self.entry_mut(peer);
@@ -140,12 +140,12 @@ impl Engine {
             if pending {
                 self.remove_pending(
                     peer,
-                    "The other device rejected the pairing because it did not recognize the certificate. The pairing entry was removed.",
+                    "The other computer rejected the pairing because it did not recognize the certificate. The pairing entry was removed.",
                 );
                 return;
             }
             self.entry_mut(peer).last_error =
-                Some("rejected by the other device (unknown certificate)".into());
+                Some("rejected by the other computer (unknown certificate)".into());
         } else if errors.iter().all(|(_, e)| e.duplicate) && !errors.is_empty() {
             self.entry_mut(peer).last_error = None;
         } else {
@@ -356,7 +356,7 @@ impl Engine {
         ) {
             self.notice(
                 notice::VERSION_MISMATCH,
-                "The other device uses a different protocol version.",
+                "The other computer uses a different protocol version.",
             );
         }
         let lived = now.saturating_duration_since(live.started);
@@ -456,7 +456,10 @@ impl Engine {
             changed = true;
         }
         if changed && self.commit_peers(None, None).is_err() {
-            self.notice(notice::STORE_FAILED, "Could not save the device list.");
+            self.notice(
+                notice::STORE_FAILED,
+                "Could not save the list of computers.",
+            );
         }
         let route_kind = self.core.net.active_route(peer).map(|r| r.kind);
         let timing = session_lease_timing(&self.core.cfg, route_kind, class, remote);
@@ -805,14 +808,16 @@ impl Engine {
 pub(super) fn close_error(why: &CloseWhy) -> Option<String> {
     match why {
         CloseWhy::Local => None,
-        CloseWhy::PeerBye(ByeReason::Shutdown) => Some("the other device shut down".into()),
+        CloseWhy::PeerBye(ByeReason::Shutdown) => Some("the other computer shut down".into()),
         CloseWhy::PeerBye(ByeReason::Duplicate) => None,
-        CloseWhy::PeerBye(ByeReason::Revoked) => Some("the other device revoked trust".into()),
+        CloseWhy::PeerBye(ByeReason::Revoked) => {
+            Some("the other computer removed the pairing".into())
+        }
         CloseWhy::PeerBye(ByeReason::VersionMismatch) | CloseWhy::VersionMismatch(_) => {
             Some("protocol versions differ".into())
         }
         CloseWhy::Transport(kind) => Some(format!("connection dropped ({kind:?})")),
-        CloseWhy::HelloTimeout => Some("the other device did not send a Hello message".into()),
+        CloseWhy::HelloTimeout => Some("the other computer did not send a Hello message".into()),
         CloseWhy::Protocol(_) => Some("protocol violation".into()),
     }
 }

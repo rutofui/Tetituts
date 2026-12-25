@@ -235,7 +235,7 @@ impl FileStore {
         let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
             self.set_aside(PEERS, "peers.json.corrupt", &bytes)?;
             startup.notices.push(("profile_devices",
-                "The device list could not be read. Tetituts saved a backup in this profile. Review Devices before pairing again.".into()));
+                "The list of computers could not be read. Tetituts saved a backup in this profile. Review Devices before pairing again.".into()));
             return Ok(Vec::new());
         };
         let total = items.len();
@@ -246,7 +246,7 @@ impl FileStore {
         if total != peers.len() {
             self.backup("peers.json.corrupt", &bytes)?;
             startup.notices.push(("profile_devices",
-                "Some saved devices could not be loaded. Tetituts kept the original list in this profile. Check which computers are still paired.".into()));
+                "Some saved computers could not be loaded. Tetituts kept the original list in this profile. Check which computers are still paired.".into()));
         }
         Ok(peers)
     }
@@ -450,7 +450,7 @@ fn save_credential(entry: &keyring::Entry, record: &[u8]) -> Result<(), String> 
             if saved.is_ok_and(|bytes| bytes.as_slice() == record) {
                 Ok(())
             } else {
-                Err("Tetituts could not confirm that your login keyring saved this device’s identity. Check that Secret Service is available, then reopen Tetituts.".into())
+                Err("Tetituts could not confirm that your login keyring saved this computer’s identity. Check that Secret Service is available, then reopen Tetituts.".into())
             }
         }
         Err(error) => Err(credential_error(error)),
@@ -492,7 +492,7 @@ fn load_identity(
     match read_credential(|| entry.get_secret()) {
         Ok(secret) => {
             Identity::from_credential_record(&secret).map_err(|_| {
-                "Tetituts could not read the saved device identity. Restore the credential for this profile or use a new profile and pair again. The saved credential and pairings are unchanged.".to_owned()
+                "Tetituts could not read this computer’s saved identity. Restore the credential for this profile or use a new profile and pair again. The saved credential and pairings are unchanged.".to_owned()
             })
         }
         Err(keyring::Error::NoEntry) => {
@@ -503,9 +503,9 @@ fn load_identity(
             });
             if paired || store.path("peers.json.corrupt").try_exists().map_err(|e| e.to_string())? {
                 return Err(if bundle_id == crate::QA_ID {
-                    "This test build needs a separate device identity. Restore this test profile’s credential. If you used an older test build, launch with --profile newtest and pair again. Existing pairings have been preserved.".into()
+                    "This test build needs a separate identity. Restore this test profile’s credential. If you used an older test build, launch with --profile newtest and pair again. Existing pairings have been preserved.".into()
                 } else {
-                    "Device identity is missing. Restore the credential for this profile or create a new profile and pair again. Existing pairings have been preserved.".into()
+                    "This computer’s identity is missing. Restore the credential for this profile or create a new profile and pair again. Existing pairings have been preserved.".into()
                 });
             }
             let identity = Identity::generate().map_err(|e| e.to_string())?;

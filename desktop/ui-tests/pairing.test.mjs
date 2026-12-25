@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  PERMS, allPerms, editPairingPermission, pairingChoices, pairingDecision, pairingRequest,
-  pairingSelected, pairingSummary, reviewPairingRequest, togglePairingChoice,
+  PERMS, editPairingPermission, pairingChoices, pairingDecision, pairingRequest,
+  pairingRequested, pairingSelected, pairingSummary, reviewPairingRequest, togglePairingChoice,
 } from "../ui/lib/pairing.js";
 
 const fingerprint = "a".repeat(64);
@@ -23,20 +23,19 @@ function* requests() {
   }
 }
 
-test("review suggests only supported incoming access and preserves every combination of saved grants", () => {
+test("a review selects nothing by itself and preserves every combination of saved grants", () => {
   const savedChoices = [null, ...Array.from({ length: 2 ** keys.length }, (_, mask) => Object.freeze(grants(mask)))];
   for (const request of requests()) {
     for (const supported of [true, false]) {
-      const incoming = allPerms({
-        control: request.control || (request.shared_pointer && supported),
-        clip_write: request.clipboard, files_receive: request.files,
-      });
+      const asked = { control: request.control, text: request.clipboard, files: request.files,
+        shared: request.shared_pointer && supported };
       for (const saved of savedChoices) {
         const d = start(false, saved);
         assert.ok(d.waiting);
         reviewPairingRequest(d, request, supported);
         assert.ok(!d.waiting && !d.make);
-        assert.deepEqual(d.perms, saved ?? incoming);
+        assert.deepEqual(d.perms, saved ?? grants(0));
+        for (const [key, value] of Object.entries(asked)) assert.equal(pairingRequested(d, key), value);
         if (!supported) assert.notEqual(d.mode, "shared");
         togglePairingChoice(d, "none", false);
         assert.deepEqual(d.perms, grants(0));
@@ -70,15 +69,15 @@ test("shortcuts and manual edits always disclose local grants and send a consist
       for (const [choice] of pairingChoices) {
         const next = { ...d, perms: { ...d.perms } };
         togglePairingChoice(next, choice, controller);
-        if (choice === "none") {
-          assert.ok(pairingSelected(next, "none"));
-        } else {
-          for (const reverse of ["clip_write", "files_receive", "broadcast"]) {
-            assert.equal(next.perms[reverse], d.perms[reverse]);
-          }
+        for (const reverse of ["clip_write", "files_receive", "broadcast"]) {
+          assert.equal(next.perms[reverse], d.perms[reverse]);
         }
         queue.push(next);
       }
+      const without = { ...d, perms: { ...d.perms } };
+      togglePairingChoice(without, "none", controller);
+      assert.ok(pairingSelected(without, "none"));
+      queue.push(without);
       for (const permission of [...keys, "make_controller"]) {
         const next = { ...d, perms: { ...d.perms } };
         editPairingPermission(next, permission, !(permission === "make_controller" ? d.make : d.perms[permission]));

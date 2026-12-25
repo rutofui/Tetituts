@@ -1,10 +1,11 @@
+import { helpButton } from "../../lib/help.js";
 import { peerKeyboard } from "../../lib/keyboard.js";
 import { CONNECTION, connectionState, deviceLabel } from "../../lib/device-label.js";
 import { controlReason, macInputNeeds, needsWaylandEdge, showControl, waylandEdgeHint } from "../../lib/control.js";
 import { sessionReceiverLabel } from "../../lib/session.js";
 import { PERMS, allPerms } from "../../lib/pairing.js";
 import { sessionOs, supportFor } from "../../lib/support.js";
-import { CAPS, PLATFORMS, THEIR } from "./labels.js";
+import { ACCESS, CAPS, PLATFORMS, SHORTCUTS } from "./labels.js";
 
 import { routeLabel } from "./route.js";
 
@@ -19,8 +20,8 @@ const fileOptions = (o, perms) => ({ files: {
 export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 function edgeHint(state, p, name, mac, files, canSend) {
-  if (!canSend) return "Allow sending files above.";
-  if (!p.online) return "Connect this device directly to use its edge.";
+  if (!canSend) return "Allow files from this computer above.";
+  if (!p.online) return "Connect to it directly to use its edge.";
   if (!p.their_perms?.files_receive || !p.caps?.includes("file_receive")) return `Allow receiving files on ${name}.`;
   const sides = new Set((state.layout?.routes ?? [])
     .filter(r => (r.from[0] === "self" || r.from[0] === state.me?.id) && r.to[0] === p.id)
@@ -31,7 +32,7 @@ function edgeHint(state, p, name, mac, files, canSend) {
     return `Edge transfers are off. ${mac ? "Turn on drag" : "Choose one option above"} to use the ${edge}.`;
   }
   if (files.cross_screen) {
-    if (!p.caps?.includes("folder_drag")) return "Cross-screen drag needs a compatible Tetituts build on both devices (Windows or macOS).";
+    if (!p.caps?.includes("folder_drag")) return "Cross-screen drag needs a compatible Tetituts build on both computers (Windows or macOS).";
     const missing = mac && macInputNeeds(state.os_permissions, { source: true, target: false }).label;
     if (missing) return `Allow ${missing} on this Mac to drag files from Finder.`;
     const folder = p.os === "macos" ? "Finder" : p.os === "windows" ? "Explorer" : "local";
@@ -44,7 +45,7 @@ function edgeHint(state, p, name, mac, files, canSend) {
 }
 
 export function createPeerRows(ctx, { el, btn, check, attached }, {
-  peersEl, getState, resultVersion, connectionButton, onPermissionChange, resolvePairing, render, run, say, reportSaveError,
+  peersEl, getState, resultVersion, connectionButton, onPermissionChange, resolvePairing, render, run, say, reportSaveError, openPeer,
 }) {
   let forgetAsk = null;
   // Each command replaces a whole group. Keep the latest edit visible while
@@ -92,9 +93,9 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
 
   function removalWarning(id, task) {
     const message = task.rejected
-      ? "Could not forget this device. It may still have access."
-      : "Could not confirm removal. This device may still have access.";
-    const tip = task.storage ? " Check storage and write permissions, then try again." : "";
+      ? "Could not forget the computer. It may still have access."
+      : "Could not confirm removal. The computer may still have access.";
+    const tip = task.storage ? " Check storage and write access, then try again." : "";
     failed(forgetting, id, message + tip, task.before).task = task;
   }
 
@@ -190,9 +191,9 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
   function failed(map, id, message, before, expected) {
     clearFailure(map, id);
     if (!failures.has(id)) failures.set(id, new Map());
-    const group = map === pendingPerms ? "Permissions"
-      : map === pendingOpts ? "Keyboard and connection"
-      : map === pendingFiles ? "Quick file transfers" : null;
+    const group = map === pendingPerms ? "Access"
+      : map === pendingOpts ? "Connection and keyboard"
+      : map === pendingFiles ? "File shortcuts" : null;
     const detail = group ? `${group} · ${message}` : message;
     const dismiss = reportSaveError(id, message, detail, before);
     const issue = { detail, dismiss, expected };
@@ -400,12 +401,12 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
       if (permissions) resolvePairing();
       showSaving(id);
       if (clearFailure(map, id) || edit.fileAccess) render();
-      if (before === resultVersion() && !failures.size) say(permissions ? "Permissions updated." : "Options updated.");
+      if (before === resultVersion() && !failures.size) say(permissions ? "Access updated." : "Options updated.");
       return;
     }
   }
 
-  function peerRow(p, previous, chord, session, state, followup) {
+  function peerRow(p, previous, chord, session, state, followup, opened) {
     const row = el("li", { class: "dev-peer", "data-peer": p.id });
     const info = el("div", { class: "dev-info" });
     const name = deviceLabel(state, p.id);
@@ -429,8 +430,13 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     identity.append(meta);
     // Catatan di bawah nama memakai lebar kartu penuh, bukan kolom info yang sempit.
     const notes = [];
-    if (phase === "disconnected" && p.last_error) notes.push(el("p", { class: "dev-hint" },
-      "Check that Tetituts is open on the other computer and both devices can reach each other."));
+    if (phase === "disconnected" && p.last_error) {
+      const hint = el("p", { class: "dev-hint", "data-field": "offline-help" },
+        "Check that Tetituts is open on the other computer and both computers can reach each other.");
+      const help = helpButton(peersEl.ownerDocument, ctx, "offline", name);
+      help.setAttribute("data-fk", `${p.id}:offline-help`);
+      notes.push(hint, help);
+    }
 
     const acts = el("div", { class: "dev-actions" });
     const request = uncertain.get(p.id);
@@ -438,7 +444,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     const locked = !!removal || !!request?.removal;
     const held = removal?.held ?? request?.held;
     if (removal) notes.push(el("p", { class: "dev-hint", role: "status", "data-field": "forget-status" },
-      "Forgetting device… It may still have access until removal is confirmed."));
+      "Forgetting computer… It may still have access until removal is confirmed."));
     if (!locked && phase === "connected" && showControl(state, p, ctx.os) &&
         !(followup && (!state.me.controller || (followup.id === p.id && !followup.outgoing)))) {
       const why = controlReason(state, p, ctx.os) || (needsWaylandEdge(state) && waylandEdgeHint(state, p.id));
@@ -465,7 +471,15 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
       acts.append(focus);
     }
     // Keep Disconnect available while we check whether access was revoked.
-    if (p.online || p.connecting || (!locked && !p.pending_pair)) acts.append(connectionButton(p, phase));
+    if (p.online || p.connecting || (!locked && !p.pending_pair)) {
+      const link = connectionButton(p, phase);
+      link.setAttribute("aria-label", `${link.textContent} · ${name}`);
+      acts.append(link);
+    }
+    const manageButton = btn("details", "Manage", () => attached(row) && openPeer(p.id), { "aria-label": `Manage ${name}` });
+    // The page itself is titled with the name.
+    manageButton.hidden = identity.querySelector("strong").hidden = !!opened;
+    acts.append(manageButton);
     if (request) {
       const warning = el("div", { class: "dev-actions" });
       const note = el("span", { "data-field": "save-warning", role: "status" });
@@ -473,7 +487,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
       // Keep the focused button in place while the read is pending.
       request.sync = () => {
         note.textContent = request.reading ? "Checking saved settings…"
-          : request.removal ? "This device may still have access. Check whether it is still paired."
+          : request.removal ? "The computer may still have access. Check whether it is still paired."
           : "Could not confirm changes. Check the saved settings before making more changes.";
         retry.setAttribute("aria-disabled", String(!!request.reading));
         retry.setAttribute("aria-busy", String(!!request.reading));
@@ -488,76 +502,93 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     }
     row.append(info, acts, ...notes);
 
-    const disclosure = (action, title) => {
-      const box = el("details", { class: "dev-details", "data-pane": action });
-      if (previous?.querySelector(`[data-pane="${action}"]`)?.hasAttribute("open")) box.setAttribute("open", "");
-      box.append(el("summary", { "data-action": action }, title));
-      return box;
+    // The page for one computer. The list keeps it ready but hidden, so an
+    // edit in progress and open sections survive going back and forth.
+    const body = el("div", { class: "dev-page" });
+    body.hidden = !opened;
+    const pane = (title, attrs) => {
+      const section = el("section", { class: "panel-group dev-pane", "aria-label": title, ...attrs });
+      section.append(el("h3", {}, title));
+      return section;
     };
-    const details = disclosure("details", "Permissions and settings");
-    const manage = el("div", { class: "dev-actions" });
-    if (forgetAsk === p.id && !locked) {
-      manage.append(el("span", { "data-field": "forget-ask" }, `Forget ${name}? To connect again, you’ll need to pair it again.`));
-      manage.append(btn("forget-confirm", "Yes, forget device", event => {
-        if (event.detail > 1 || forgetAsk !== p.id || !attached(manage)) return;
-        void forget(p.id);
-      }));
-      manage.append(btn("forget-cancel", "Cancel", () => {
-        if (!attached(manage)) return;
-        forgetAsk = null;
-        render();
-      }));
-    } else {
-      const button = btn("forget", removal ? "Forgetting device…" : "Forget device", event => {
-        if (locked || event.detail > 1 || !attached(manage)) return;
-        forgetAsk = p.id;
-        render();
-      });
-      if (locked) button.setAttribute("aria-disabled", "true");
-      if (removal) button.setAttribute("aria-busy", "true");
-      manage.append(button);
-    }
+    // Sections that most people set once. The summary says what is on.
+    const disclosure = (key, title) => {
+      const box = el("details", { class: "panel-group dev-pane dev-details", "data-pane": key });
+      if (previous?.querySelector(`[data-pane="${key}"]`)?.hasAttribute("open")) box.setAttribute("open", "");
+      const summary = el("summary", { "data-action": key });
+      const status = el("span", { class: "dev-pane-state", "data-field": `${key}-state` });
+      summary.append(el("strong", {}, title), status);
+      box.append(summary);
+      return { box, say: text => {
+        if (status.textContent !== text) status.textContent = text;
+        summary.setAttribute("aria-label", `${title}, ${text}`);
+      } };
+    };
 
     const mine = held?.get(pendingPerms) ?? pendingPerms.get(p.id)?.value ?? allPerms(p.my_perms);
+    const theirs = p.their_perms && allPerms(p.their_perms);
     let quickFiles;
-    const fs = el("fieldset", { class: "dev-perms" });
-    fs.append(el("legend", {}, `Permissions for ${name}`));
+    const access = pane("Access", { "data-pane": "access" });
     const changeStatus = el("p", { class: "dev-hint", "data-field": "change-status" });
     showSaving(p.id, changeStatus);
-    fs.append(changeStatus);
-    const permissions = el("div", { class: "dev-permission-groups" });
-    let section;
-    for (const [k, label, group] of PERMS) {
-      if (group) {
-        section = el("div", { role: "group", "aria-label": group });
-        section.append(el("h3", {}, group));
-        permissions.append(section);
+    const table = el("table", { class: "dev-access" });
+    const headings = el("tr");
+    const direction = (from, to) => {
+      const cell = el("th", { scope: "col" });
+      cell.append(el("span", {}, from), el("span", { "aria-hidden": "true" }, " → "), el("span", { class: "sr-only" }, " to "), el("span", {}, to));
+      return cell;
+    };
+    headings.append(el("td"), direction(name, "This computer"), direction("This computer", name));
+    const tbody = el("tbody");
+    const cells = [];
+    const syncAccess = () => { for (const sync of cells) sync(); };
+    const granted = key => !!table.querySelector(`[data-perm="${key}"]`)?.checked;
+    for (const { title, hint, ways } of ACCESS) {
+      const line = el("tr");
+      const head = el("th", { scope: "row" }, title);
+      if (hint) head.append(el("span", { class: "dev-hint" }, hint));
+      line.append(head);
+      for (const { own, other } of ways) {
+        const cell = el("td");
+        const id = `dev-access-${own ?? "their-" + other}-${p.id}`;
+        const status = el("span", { class: "dev-access-state", id, ...(other && { "data-their": other }) });
+        if (own) {
+          const toggle = check(status, mine[own], () => {
+            if (uncertain.has(p.id) || forgetting.has(p.id) || !attached(table)) return;
+            const perms = Object.fromEntries(PERMS.map(([key]) => [key, granted(key)]));
+            // File shortcuts replace both directions at once. Wait for the
+            // access command before constructing another group of options.
+            const fileAccess = own === "files_send" || own === "files_receive";
+            if (fileAccess && quickFiles) quickFiles.disabled = true;
+            syncAccess();
+            void savePeer(pendingPerms, p.id, perms, mine, fileAccess);
+            onPermissionChange(p.id, true);
+          }, { "data-perm": own, class: "ui-switch", role: "switch",
+            "aria-label": PERMS.find(([key]) => key === own)[1](name), "aria-describedby": id });
+          cell.append(toggle);
+        } else cell.append(status);
+        cells.push(() => {
+          const allowed = !other || theirs?.[other];
+          const text = own && !granted(own) ? "Off"
+            : other && !theirs ? "Checking…"
+            : own === "broadcast" && !granted("control") ? "Needs mouse and keyboard"
+            : allowed ? "Allowed" : own ? "Off on the other computer" : "Not allowed there";
+          if (status.textContent !== text) status.textContent = text;
+          status.setAttribute("data-allowed", String(text === "Allowed"));
+        });
+        line.append(cell);
       }
-      section.append(check(label(name), mine[k], () => {
-        if (uncertain.has(p.id) || forgetting.has(p.id) || !attached(fs)) return;
-        const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
-        // Quick options replace both directions at once. Wait for the
-        // permission command before constructing another group of options.
-        const fileAccess = k === "files_send" || k === "files_receive";
-        if (fileAccess && quickFiles) quickFiles.disabled = true;
-        void savePeer(pendingPerms, p.id, perms, mine, fileAccess);
-        onPermissionChange(p.id, true);
-      }, { "data-perm": k }));
+      tbody.append(line);
     }
-    fs.append(permissions);
-    details.append(fs);
-    const theirs = allPerms(p.their_perms);
-    const on = PERMS.filter(([k]) => theirs[k]).map(([k]) => k);
-    const grants = el("div", { class: "dev-grants", "data-field": "their_perms" });
-    grants.append(el("strong", {}, `Access granted by ${name}`));
-    if (!p.their_perms) grants.append(el("span", {}, "Checking permissions…"));
-    else if (!on.length) grants.append(el("span", {}, "No permissions granted."));
-    else {
-      const list = el("ul");
-      for (const key of on) list.append(el("li", {}, THEIR[key](name)));
-      grants.append(list);
+    const thead = el("thead");
+    thead.append(headings);
+    table.append(thead, tbody);
+    syncAccess();
+    access.append(changeStatus, table);
+    if (theirs && ACCESS.some(({ ways }) => ways.some(({ other }) => other && !theirs[other]))) {
+      access.append(el("p", { class: "dev-hint", "data-field": "their-access-hint" },
+        "To allow what is off there, open Devices on the other computer."));
     }
-    details.append(grants);
 
     const o = held?.get(pendingOpts) ?? pendingOpts.get(p.id)?.value ?? allOpts(p.options);
     const os = el("div", { class: "dev-options" });
@@ -565,43 +596,50 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     const keys = peerKeyboard(local, p.os, o.swap_ctrl_cmd);
     const keyHintId = `dev-keyboard-${p.id}`;
     const keyHint = el("p", { id: keyHintId, class: "dev-hint", "data-field": "keyboard-mapping" }, keys.hint);
+    const link = disclosure("diagnostics", "Connection and keyboard");
+    const linkState = auto => link.say(auto ? "Connects automatically" : "Connects when you ask");
     const sendOpt = () => {
       if (uncertain.has(p.id) || forgetting.has(p.id) || !attached(os)) return;
       const on = (k) => !!os.querySelector(`[data-option="${k}"]`)?.checked;
       const v = { auto_connect: on("auto_connect"), swap_ctrl_cmd: on("swap_ctrl_cmd") };
       keyHint.textContent = peerKeyboard(local, p.os, v.swap_ctrl_cmd).hint;
+      linkState(v.auto_connect);
       void savePeer(pendingOpts, p.id, v, o);
     };
     os.append(check("Connect automatically", o.auto_connect, sendOpt, { "data-option": "auto_connect", class: "ui-switch", role: "switch" }));
     os.append(check(keys.label, o.swap_ctrl_cmd, sendOpt, {
       "data-option": "swap_ctrl_cmd", class: "ui-switch", role: "switch", "aria-describedby": keyHintId,
     }), keyHint);
+    linkState(o.auto_connect);
+    link.box.append(os);
+
+    const shortcuts = disclosure("shortcuts", "File shortcuts");
     if (!p.pending_pair) {
-      const access = {
+      const allowedFiles = {
         files_send: mine.files_send && p.my_perms?.files_send,
         files_receive: mine.files_receive && p.my_perms?.files_receive,
       };
-      const { files } = fileOptions(held?.get(pendingFiles) ?? pendingFiles.get(p.id)?.value ?? p.options, access);
+      const { files } = fileOptions(held?.get(pendingFiles) ?? pendingFiles.get(p.id)?.value ?? p.options, allowedFiles);
       const group = el("fieldset", { class: "dev-perms dev-file-options" });
       quickFiles = group;
       const change = pendingPerms.get(p.id);
       group.disabled = !!(change?.fileAccess && change.sending);
-      group.append(el("legend", {}, "Quick file transfers"));
-      const os = sessionOs(state.backends, ctx.os);
-      const mac = os === "macos";
+      group.append(el("legend", { class: "sr-only" }, "File shortcuts"));
+      const mac = local === "macos";
       const hint = el("p", { class: "dev-hint", "data-field": "edge-hint" });
+      const summarize = next => shortcuts.say(Object.keys(SHORTCUTS).filter(key => next[key]).map(key => SHORTCUTS[key]).join(", ") || "Off");
       let contact;
       const showTrigger = next => {
         if (!contact) return;
         contact.hidden = !next.edge_send;
         const input = contact.querySelector("input");
         input.checked = !!next.on_contact;
-        input.disabled = !access.files_send || !next.edge_send;
+        input.disabled = !allowedFiles.files_send || !next.edge_send;
       };
-      const toggle = (key, label, allowed) => {
+      const toggle = (key, label, allowed, note) => {
         const box = check(label, files[key], (value) => {
           if (!allowed || group.disabled || uncertain.has(p.id) || forgetting.has(p.id) || !attached(group)) return;
-          const current = fileOptions(pendingFiles.get(p.id)?.value ?? { files }, access).files;
+          const current = fileOptions(pendingFiles.get(p.id)?.value ?? { files }, allowedFiles).files;
           const next = { ...current, [key]: value };
           if (value && (key === "edge_send" || key === "cross_screen")) {
             const other = key === "edge_send" ? "cross_screen" : "edge_send";
@@ -611,57 +649,80 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
           }
           if (!next.edge_send || !next.on_contact) delete next.on_contact;
           showTrigger(next);
-          hint.textContent = edgeHint(state, p, name, mac, next, access.files_send);
+          summarize(next);
+          hint.textContent = edgeHint(state, p, name, mac, next, allowedFiles.files_send);
           void savePeer(pendingFiles, p.id, { files: next }, { files });
-        }, { "data-option": key, class: "ui-switch", role: "switch" });
+        }, { "data-option": key, class: "ui-switch", role: "switch", ...(note && { "aria-describedby": note }) });
         box.querySelector("input").disabled = !allowed;
         group.append(box);
         return box;
       };
-      if (os === "windows" || os === "macos") {
-        toggle("cross_screen", `Drag files across screens to ${name}`, access.files_send);
+      if (local === "windows" || local === "macos") {
+        toggle("cross_screen", "Drag files across screens", allowedFiles.files_send);
         if (!mac) {
-          toggle("edge_send", `Send files at the screen edge to ${name}`, access.files_send);
-          contact = toggle("on_contact", "Send immediately on contact, before release", access.files_send);
+          toggle("edge_send", "Send files at the screen edge", allowedFiles.files_send);
+          contact = toggle("on_contact", "Send immediately on contact, before release", allowedFiles.files_send);
           showTrigger(files);
         }
-        hint.textContent = edgeHint(state, p, name, mac, files, access.files_send);
+        hint.textContent = edgeHint(state, p, name, mac, files, allowedFiles.files_send);
         group.append(hint,
           btn("edge-layout", "Arrange displays", () => ctx.show("layout", { device: p.id })));
-        toggle("allow_drop", `Let ${name} drop files into open folders`, access.files_receive);
-        group.append(el("p", { class: "dev-hint" }, mac
+        toggle("allow_drop", "Let it drop files into open folders here", allowedFiles.files_receive, `dev-drop-${p.id}`);
+        group.append(el("p", { class: "dev-hint", id: `dev-drop-${p.id}` }, mac
           ? "Use empty space in a local Finder folder. Allow Accessibility on this Mac to receive drops and Input Monitoring to drag from Finder."
           : "Enable this on the receiver. Drop in open local folders or on the Windows desktop. You can still review incoming files."));
-        if (mac && macInputNeeds(state.os_permissions, { source: access.files_send, target: access.files_receive }).label) {
-          group.append(btn("drag-permissions", "Review Mac permissions", () => ctx.show("onboarding")));
+        if (mac && macInputNeeds(state.os_permissions, { source: allowedFiles.files_send, target: allowedFiles.files_receive }).label) {
+          group.append(btn("drag-permissions", "Open System permissions", () => ctx.show("onboarding")));
         }
       }
-      toggle("accept_direct", `Automatically accept direct file transfers from ${name}`, access.files_receive);
-      group.append(el("p", { class: "dev-hint" }, !p.my_perms?.files_receive ? "Allow receiving files above."
-        : state.settings?.auto_accept_files ? "Automatic acceptance is already on for all allowed devices in Settings."
-        : "This device can save files without asking, including manual sends and allowed drops into other folders."));
-      details.append(group);
+      toggle("accept_direct", "Accept its direct file transfers automatically", allowedFiles.files_receive, `dev-accept-${p.id}`);
+      group.append(el("p", { class: "dev-hint", id: `dev-accept-${p.id}` }, !p.my_perms?.files_receive ? "Allow files to this computer above."
+        : state.settings?.auto_accept_files ? "Automatic acceptance is already on for all allowed computers in Settings."
+        : "It can save files without asking, including manual sends and allowed drops into other folders."));
+      shortcuts.box.append(group);
+      summarize(files);
     }
-    details.append(os, manage);
-    if (request || removal) {
-      for (const input of details.querySelectorAll("input")) input.disabled = true;
-    }
-    const diagnostics = disclosure("diagnostics", "Connection details");
-    if (p.last_error) diagnostics.append(el("p", { "data-field": "last_error" }, `Previous error · ${p.last_error}`));
-    if (p.addresses?.length) diagnostics.append(el("p", { "data-field": "addresses" }, `Known addresses · ${p.addresses.join(", ")}`));
+
+    if (p.last_error) link.box.append(el("p", { "data-field": "last_error" }, `Previous error · ${p.last_error}`));
+    if (p.addresses?.length) link.box.append(el("p", { "data-field": "addresses" }, `Known addresses · ${p.addresses.join(", ")}`));
     const caps = (p.caps ?? []).map((c) => CAPS[c] ?? c).join(", ");
-    diagnostics.append(el("p", { "data-field": "caps" }, `Capabilities · ${caps || "unknown"}`));
+    link.box.append(el("p", { "data-field": "caps" }, `Capabilities · ${caps || "unknown"}`));
     if (r && p.os) {
       const label = supportFor(state?.support, { os: p.os, role: "target", feature: "inject", route: r.kind });
-      if (label) diagnostics.append(el("p", { "data-field": "control-support" }, `Remote control · ${label}`));
+      if (label) link.box.append(el("p", { "data-field": "control-support" }, `Remote control · ${label}`));
     }
-    diagnostics.append(btn("review-network", "Network & Tailscale", () => ctx.show("connect")));
-    const tools = el("div", { class: "dev-tools" });
-    tools.append(details, diagnostics);
-    row.append(tools);
-    for (const action of row.querySelectorAll("[data-action]")) {
-      if (action.getAttribute("data-action") !== "focus") action.setAttribute("aria-label", `${action.textContent} · ${name}`);
+    link.box.append(btn("review-network", "Try another way to connect", () => ctx.show("connect")));
+
+    const remove = pane("Remove", { "data-pane": "remove" });
+    const manage = el("div", { class: "dev-actions" });
+    if (forgetAsk === p.id && !locked) {
+      manage.append(el("span", { "data-field": "forget-ask" }, `Forget ${name}? To connect again, you’ll need to pair it again.`));
+      manage.append(btn("forget-confirm", "Yes, forget computer", event => {
+        if (event.detail > 1 || forgetAsk !== p.id || !attached(manage)) return;
+        void forget(p.id);
+      }));
+      manage.append(btn("forget-cancel", "Cancel", () => {
+        if (!attached(manage)) return;
+        forgetAsk = null;
+        render();
+      }));
+    } else {
+      const button = btn("forget", removal ? "Forgetting computer…" : "Forget computer", event => {
+        if (locked || event.detail > 1 || !attached(manage)) return;
+        forgetAsk = p.id;
+        render();
+      });
+      if (locked) button.setAttribute("aria-disabled", "true");
+      if (removal) button.setAttribute("aria-busy", "true");
+      manage.append(el("span", { class: "dev-hint" }, "Ends the pairing and all access between both computers."), button);
     }
+    remove.append(manage);
+
+    body.append(access, ...(p.pending_pair ? [] : [shortcuts.box]), link.box, remove);
+    if (request || removal) {
+      for (const input of body.querySelectorAll("input")) input.disabled = true;
+    }
+    row.append(body);
     return row;
   }
 
@@ -700,7 +761,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
           continue;
         }
         discard(id);
-        if (task.before === resultVersion() && !failures.size) say("Device forgotten.");
+        if (task.before === resultVersion() && !failures.size) say("Computer forgotten.");
         recovered = true;
       }
     }

@@ -92,7 +92,7 @@ pub fn peer_set_options(
         (ReviewedOptions::Files { files: before }, None, None, Some(after)) => {
             PeerEdit::Files(SettingEdit { before, after })
         }
-        _ => return Err(crate::ipc::invalid("Choose one group of device options.")),
+        _ => return Err(crate::ipc::invalid("Choose one group of options.")),
     };
     rt.done(EngineCommand::EditPeer {
         peer: peer.device_id(),
@@ -193,7 +193,7 @@ mod tests {
         let h = Harness::with_reply(|_| {
             Err(EngineError::new(
                 "bukan_pengendali",
-                "This device is not a controller.",
+                "This computer is not set to control other computers.",
             ))
         });
         assert_eq!(

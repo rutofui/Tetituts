@@ -54,8 +54,9 @@ test("Files, clipboard and Broadcast identify the same computers by ID after reo
     const peer = doc.querySelector(`[data-peer="${id}"]`);
     assert.equal(peer.querySelector('[data-field="name"]').textContent, label(id));
     assert.match(peer.querySelector('[data-action="disconnect"]').getAttribute("aria-label"), new RegExp(label(id)));
+    assert.equal(peer.querySelector('[data-action="details"]').getAttribute("aria-label"), `Manage ${label(id)}`);
     assert.equal(fk(doc, `z:${id}|pick`).getAttribute("aria-label"), `Select: ${label(id)}`);
-    assert.equal(fk(doc, `c|send|${id}`).textContent, `Send to ${label(id)}`);
+    assert.equal(fk(doc, `c|send|${id}`).textContent, `Send clipboard to ${label(id)}`);
     assert.equal(fk(doc, `b:${id}|pick`).getAttribute("aria-label"), `Select ${label(id)}`);
     assert.equal(fk(doc, `b:${id}|monitor`).getAttribute("aria-label"), `Monitor for ${label(id)}`);
   }
@@ -156,16 +157,16 @@ test("shortcuts open the address or matching file permission and recover when th
   };
   const shell = await start(doc);
   t.after(() => shell.stop());
-  doc.querySelector('[data-action="connect-address"]').click();
+  shell.ctx.show("connect", { manual: true });
   const host = doc.querySelector('[data-field="host"]');
   assert.ok(host.closest("details").hasAttribute("open") && doc.activeElement === host);
   shell.show("transfer");
   const manage = fk(doc, `z:${B}|perms`);
-  assert.equal(manage.getAttribute("aria-label"), `Manage permissions for ${label(B)}`);
+  assert.equal(manage.getAttribute("aria-label"), `Manage access for ${label(B)}`);
   manage.click();
   const permission = doc.querySelector(`[data-peer="${B}"]`).querySelector('[data-perm="files_send"]');
-  assert.ok(permission.closest("details").hasAttribute("open") && doc.activeElement === permission);
-  assert.ok(!doc.querySelector(`[data-peer="${A}"]`).querySelector("details").hasAttribute("open"));
+  assert.ok(!permission.closest("[hidden]") && doc.activeElement === permission);
+  assert.equal(doc.querySelector(`[data-peer="${A}"]`).hidden, true);
   ipc.emit(ipc.EVENTS.state, { ...s, peers: [s.peers[0]] });
   assert.equal(doc.activeElement.getAttribute("id"), "dev-h-peers");
   assert.match(doc.querySelector('[class="dev-status"]').textContent, /no longer paired/);

@@ -22,6 +22,10 @@
       <button type="button" data-nav="broadcast">Broadcast</button>
       <button type="button" data-nav="settings">Settings</button>
     </nav>
+    <div class="shell-tools">
+      <button type="button" data-messages data-tooltip="Recent messages" hidden>Recent messages</button>
+      <button type="button" data-help data-tooltip="Help">Help</button>
+    </div>
     <div class="shell-local" data-local hidden>
       <span>This computer</span>
       <strong data-local-name></strong>
@@ -41,14 +45,14 @@
     </div>
     <p data-restart-pending aria-live="polite" aria-atomic="true" hidden>Preparing to restart Tetituts. Editing is paused until the restart finishes.</p>
     <div data-state-recovery hidden>
-      <p data-state-status aria-live="polite" aria-atomic="true">Device status is unavailable. You can still request control of this computer.</p>
+      <p data-state-status aria-live="polite" aria-atomic="true">The current status is unavailable. You can still request control of this computer.</p>
       <button type="button" data-retry-state>Retry connection</button>
       <button type="button" data-recover-control>Return control here</button>
       <p data-recover-status aria-live="polite" aria-atomic="true"></p>
     </div>
     <section data-panel="home" aria-label="Workspace"></section>
     <section data-panel="devices" aria-label="Devices" hidden></section>
-    <section data-panel="connect" aria-label="Connections" hidden></section>
+    <section data-panel="connect" aria-label="Connect a computer" hidden></section>
     <section data-panel="layout" aria-label="Layout" hidden></section>
     <section data-panel="transfer" aria-label="Sharing" hidden></section>
     <section data-panel="broadcast" aria-label="Broadcast" hidden></section>

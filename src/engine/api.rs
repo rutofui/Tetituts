@@ -282,6 +282,23 @@ pub struct BackendView {
     pub caps: Caps,
 }
 
+/// Colours of this computer's own window. Never sent to another computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Follow the operating system.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    fn is_system(&self) -> bool {
+        *self == Theme::System
+    }
+}
+
 /// `settings.json`. Bidang yang hilang di berkas memakai nilai bawaan
 /// keamanan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +324,9 @@ pub struct Settings {
     /// Tidak diserialkan selagi mati agar berkas/fixture lama tetap identik.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_pointer: bool,
+    /// Left out while it follows the system, like the two choices above.
+    #[serde(skip_serializing_if = "Theme::is_system")]
+    pub theme: Theme,
 }
 
 fn is_true(on: &bool) -> bool {
@@ -332,6 +352,7 @@ impl Settings {
             autostart: false,
             integrations: Integrations::default(),
             shared_pointer: false,
+            theme: Theme::System,
         }
     }
 }
@@ -453,7 +474,7 @@ impl EngineError {
         Self::new(codes::NOT_AVAILABLE, "The engine is unavailable.")
     }
     pub fn bluetooth_unavailable() -> Self {
-        Self::new("ble", "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find devices in Network to retry.")
+        Self::new("ble", "Bluetooth could not start. Check the adapter and Bluetooth access, then choose Find computers in Connect a computer to retry.")
     }
     pub fn stopped() -> Self {
         Self::new(codes::ENGINE_STOPPED, "The engine has stopped.")
@@ -2032,6 +2053,15 @@ mod tests {
         };
         let json = serde_json::to_string(&on).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), on);
+        // The theme follows the system and is only written once it does not.
+        assert_eq!(s.theme, Theme::System);
+        assert!(!serde_json::to_string(&s).unwrap().contains("theme"));
+        for (theme, name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+            let chosen = Settings { theme, ..s.clone() };
+            let json = serde_json::to_value(&chosen).unwrap();
+            assert_eq!(json["theme"], name);
+            assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), chosen);
+        }
         assert_eq!(s.integrations, Integrations::default());
         assert!(!s.integrations.drag_native && !s.integrations.ble && !s.integrations.wayland);
         assert_eq!(Settings::default().port, 24832);
