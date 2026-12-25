@@ -161,9 +161,12 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
+          # Read the report after a failure too, because it names the failed action.
+          status=0
           dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1920x1080x24" \
-            desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/webview.json"
+            desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/webview.json" || status=$?
           python3 desktop/ui-tests/check-webview.py "$RUNNER_TEMP/webview.json"
+          exit "$status"
 
       - name: Test the Wayland WebView at 200% on a wide tiled output
         if: runner.os == 'Linux'
@@ -236,8 +239,10 @@ jobs:
       - name: Exercise the desktop WebView with fake IPC
         run: |
           mkdir -p "$RUNNER_TEMP/ui-checks"
-          desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/ui-checks/report.json"
+          status=0
+          desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/ui-checks/report.json" || status=$?
           python3 desktop/ui-tests/check-webview.py "$RUNNER_TEMP/ui-checks/report.json"
+          exit "$status"
       - name: Check all panels in light and dark WebKit at 100% and 200%
         if: ${{ !cancelled() }}
         run: swift desktop/ui-tests/webkit.swift "$RUNNER_TEMP/ui-checks"
