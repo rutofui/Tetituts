@@ -20,7 +20,7 @@ def descendants(node):
             yield from descendants(child)
 
 
-def wait(app, label, predicate):
+def wait(app, label, predicate, seen=None):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         if app.poll() is not None:
@@ -33,7 +33,8 @@ def wait(app, label, predicate):
             if "atspi_error" not in str(error):
                 raise
         time.sleep(0.15)
-    raise RuntimeError(f"Timed out waiting for {label}")
+    detail = f". Found: {seen()}" if seen else ""
+    raise RuntimeError(f"Timed out waiting for {label}{detail}")
 
 
 def check_settings_accessibility(app, window, button):
@@ -44,15 +45,24 @@ def check_settings_accessibility(app, window, button):
     if len(ids) != 1:
         raise RuntimeError("Expected one visible QA window")
 
-    def has_outline():
-        headings = [e for e in descendants(window) if e.getRole() == pyatspi.ROLE_HEADING]
-        levels = [e.get_attributes().get("level") for e in headings]
-        if levels[:2] != ["1", "2"] or levels.count("1") != 1:
-            return False
-        title = headings[0]
-        return (title.name or title.queryText().getText(0, -1)) == "Settings"
+    # Ubuntu 22.04's WebKitGTK reports the higher AT-SPI role numbers one too
+    # low, so a heading arrives as a document frame. The page's own role is right.
+    def outline():
+        found = []
+        for e in descendants(window):
+            attributes = e.get_attributes() or {}
+            if attributes.get("computed-role") == "heading":
+                found.append((attributes.get("level"), e.name or e.queryText().getText(0, -1)))
+        return found
 
-    wait(app, "Settings heading hierarchy", has_outline)
+    def has_outline():
+        found = outline()
+        levels = [level for level, _ in found]
+        return levels[:2] == ["1", "2"] and levels.count("1") == 1 and found[0][1] == "Settings"
+
+    wait(app, "Settings heading hierarchy", has_outline, outline)
+    # The return shortcut is on its own page of Settings.
+    assert wait(app, "Mouse & keyboard page", lambda: button("Mouse & keyboard")).queryAction().doAction(0)
     subprocess.run(["xdotool", "windowsize", "--sync", ids[0], "680", "610"], timeout=5, check=True)
     # Wait for a fresh WebKit update after resizing before reading the outline.
     shortcut = wait(app, "shortcut with its visible keys first",
@@ -60,7 +70,7 @@ def check_settings_accessibility(app, window, button):
     assert shortcut.queryAction().doAction(0)
     wait(app, "open shortcut editor", lambda: any(
         e.name == "Main key for the return shortcut" for e in descendants(window)))
-    wait(app, "compact Settings heading hierarchy", has_outline)
+    wait(app, "compact Settings heading hierarchy", has_outline, outline)
     print("AT-SPI exposed the Settings headings and shortcut name at compact width.")
     return int(ids[0])
 
