@@ -496,7 +496,9 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
+/// Open a regular file without following links. A missing file, a link or any other
+/// kind of entry means the source changed after the scan.
+fn open_regular(path: &Path) -> io::Result<(File, Identity)> {
     #[cfg(not(unix))]
     {
         // Without O_NOFOLLOW, check path metadata for links before opening.
@@ -517,7 +519,16 @@ fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
         Err(e) => return Err(e),
     };
     let md = file.metadata()?;
-    if !md.is_file() || &Identity::of(&md, &file)? != expected {
+    if !md.is_file() {
+        return Err(source_changed(path));
+    }
+    let identity = Identity::of(&md, &file)?;
+    Ok((file, identity))
+}
+
+fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
+    let (file, identity) = open_regular(path)?;
+    if &identity != expected {
         return Err(source_changed(path));
     }
     Ok(file)
@@ -759,29 +770,7 @@ pub(crate) fn build_manifest_checked(
 }
 
 fn open_scanned(path: &Path, expected: &ScannedMeta) -> io::Result<(File, Identity)> {
-    #[cfg(not(unix))]
-    {
-        match fs::symlink_metadata(path) {
-            Ok(md) if md.file_type().is_symlink() => return Err(source_changed(path)),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(source_changed(path)),
-            Err(e) => return Err(e),
-        }
-    }
-    let file = match open_nofollow(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(source_changed(path)),
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-            return Err(source_changed(path))
-        }
-        Err(e) => return Err(e),
-    };
-    let md = file.metadata()?;
-    if !md.is_file() {
-        return Err(source_changed(path));
-    }
-    let identity = Identity::of(&md, &file)?;
+    let (file, identity) = open_regular(path)?;
     if !expected.matches(&identity) {
         return Err(source_changed(path));
     }

@@ -1,10 +1,12 @@
 import { KEY_LABELS, isSinglePress, modifierLabels, onTextKey } from "../lib/keyboard.js";
 import { captureFailed, captureIssue, WAYLAND_REMOTE_UNAVAILABLE } from "../lib/control.js";
-import { EVENTS, waitForRead } from "../lib/ipc.js";
+import { waitForRead } from "../lib/ipc.js";
 import { listenerRecovery } from "../lib/state.js";
 import { element, listenerScope, liveError, liveStatus } from "../lib/dom.js";
 import { createSettingsDraft, displayFolder, patchKey } from "../lib/settings.js";
 import { supportFor, sessionOs, matrixOs, availableBackends, bluetoothHint, LABEL_UNVERIFIED, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
+import { addDiagnosticActions } from "./settings/diagnostics.js";
+import { createAppUpdates } from "./settings/updates.js";
 
 export { chordValid, validateSettings } from "../lib/settings.js";
 
@@ -16,7 +18,6 @@ const INTEGRATIONS = [
 ];
 
 const errText = (e) => e?.message ?? String(e);
-const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -25,6 +26,7 @@ export function mount(root, ctx) {
   const { on } = subscriptions;
 
   let alive = true;
+  const isAlive = () => alive;
   let pendingSave = null;
   let loadingSettings = false;
   const saving = () => pendingSave !== null;
@@ -32,9 +34,9 @@ export function mount(root, ctx) {
   let bindError = "";
   const listenerRetry = listenerRecovery(ctx, showListener);
   let picking = false;
-  let installing = false;
   let relaunching = false;
-  const restartPending = () => installing || relaunching;
+  let appUpdates = null;
+  const restartPending = () => relaunching || !!appUpdates?.installing();
   let support = ctx.state?.get?.()?.support;
   let backends = ctx.state?.get?.()?.backends;
 
@@ -286,55 +288,17 @@ export function mount(root, ctx) {
   line(diagnostics, "diagnostics", "Keep a local diagnostics log", "checkbox");
   diagnostics.append(el("p", { class: "settings-hint" },
     "Event codes stay on this computer. The log uses up to 2 MiB and excludes input, names and addresses."));
-  const diagnosticStatus = el("p", { class: "settings-hint", ...liveStatus, "data-role": "diagnostics-status" });
-  const actions = el("div", { class: "settings-folder settings-log-actions" });
-  // Both commands can be pending. Only the latest request owns the shared status.
-  let latestDiagnostic = 0;
-  for (const [cmd, label, pending, success, failure] of [
-    ["copy_diagnostics", "Copy diagnostics", "Copying diagnostics…",
-      "Diagnostics copied to the clipboard.", "Could not copy diagnostics. Try again."],
-    ["open_log_folder", "Open log folder", "Opening log folder…",
-      "Log folder opened.", "Could not open the log folder."],
-  ]) {
-    const button = el("button", { type: "button", "data-action": cmd }, label);
-    on(button, "click", async e => {
-      if (!alive || e.detail > 1 || button.hasAttribute("aria-busy")) return;
-      const request = ++latestDiagnostic;
-      button.setAttribute("aria-busy", "true");
-      button.setAttribute("aria-disabled", "true");
-      diagnosticStatus.textContent = pending;
-      try {
-        await ctx.ipc.invoke(cmd, {});
-        if (alive && request === latestDiagnostic) diagnosticStatus.textContent = success;
-      } catch {
-        if (alive && request === latestDiagnostic) diagnosticStatus.textContent = failure;
-      } finally {
-        button.removeAttribute("aria-busy");
-        button.removeAttribute("aria-disabled");
-      }
-    });
-    actions.append(button);
-  }
-  diagnostics.append(actions, diagnosticStatus);
-  const updates = group("update", "App updates", extras);
-  updates.setAttribute("data-app-updates", "");
-  updates.setAttribute("tabindex", "-1");
-  updates.hidden = true;
-  const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
-  let autoUpdateKey = AUTO_UPDATE_KEY;
-  const autoUpdate = el("input", { type: "checkbox", role: "switch", class: "ui-switch", id: "settings-auto-update", disabled: "", "aria-describedby": "settings-auto-update-help" });
-  const autoUpdateRow = el("div", { class: "settings-row" });
-  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate,
-    el("p", { class: "settings-hint", id: "settings-auto-update-help" }, "This preference saves immediately. If you start working before the check finishes, you can install the update later."));
-  autoUpdateRow.hidden = os === "macos";
-  const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Check for updates");
-  const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", ...liveStatus });
-  const progress = el("progress", { max: "100", "aria-label": "Update download progress" });
-  const percent = el("span", { "aria-hidden": "true" });
-  const updateProgress = el("div", { class: "settings-update-progress" });
-  updateProgress.hidden = true;
-  updateProgress.append(progress, percent);
-  updates.append(appVersion, autoUpdateRow, updateButton, updateStatus, updateProgress);
+  addDiagnosticActions(diagnostics, ctx, { el, on, alive: isAlive });
+  appUpdates = createAppUpdates(group("update", "App updates", extras), ctx, {
+    el, subscriptions, os,
+    alive: isAlive,
+    panelHidden: () => root.hidden,
+    relaunching: () => relaunching,
+    editBlock: () => picking ? "Finish choosing a folder before installing the update."
+      : saving() ? "Wait for your settings to finish saving."
+      : hasChanges() ? "Save or discard your changes before installing the update." : null,
+    lockForRestart,
+  });
 
   const integrations = group("integrations", "Device integrations", extras);
   const restart = el("p", { class: "settings-hint", "data-role": "integration-restart" }, "Save and restart the app to apply these changes.");
@@ -457,7 +421,7 @@ export function mount(root, ctx) {
     // Keep the footer's focus target when Discard disappears or a save completes.
     if (canSave(dirty)) save.removeAttribute("aria-disabled");
     else save.setAttribute("aria-disabled", "true");
-    if (waitingForEdits) showUpdateBlock();
+    appUpdates.editsChanged();
     const general = doc.querySelector('[data-view="settings"]');
     if (dirty) {
       general?.setAttribute("data-draft", "");
@@ -626,12 +590,12 @@ export function mount(root, ctx) {
   function lockForRestart() {
     const locked = [...Object.values(controls), pick, save].filter(node => !node.hasAttribute("disabled"));
     for (const node of locked) node.setAttribute("disabled", "");
-    updateButton.disabled = relaunching;
+    appUpdates.setDisabled(relaunching);
     syncDirty();
     return () => {
       if (!alive) return;
       for (const node of locked) node.removeAttribute("disabled");
-      updateButton.disabled = false;
+      appUpdates.setDisabled(false);
       updateSessionControls();
       showLogin();
       showSupport();
@@ -888,138 +852,6 @@ export function mount(root, ctx) {
     markEdited("receive_dir");
   }
 
-  let availableVersion = null, downloadPage = null;
-  let loadingInfo = false, retryInfo = false;
-  let checkingOrInstalling = false;
-  let updateNotice = 0;
-  let waitingForEdits = false;
-  const versionReady = () => `Version ${availableVersion} is available. Tetituts will restart after installation.`;
-  function showUpdateBlock() {
-    waitingForEdits = picking || saving() || hasChanges();
-    const text = picking ? "Finish choosing a folder before installing the update."
-      : saving() ? "Wait for your settings to finish saving."
-      : waitingForEdits ? "Save or discard your changes before installing the update."
-      : versionReady();
-    if (updateStatus.textContent !== text) updateStatus.textContent = text;
-  }
-  const announceUpdate = (message) => {
-    if (root.hidden) {
-      updateNotice = ctx.notify?.(message, {
-        panel: "settings", label: "View update", update: true, ifIdle: true,
-      });
-    }
-  };
-
-  const stopProgress = ctx.ipc.listen?.(EVENTS.app_update_progress, (event) => {
-    if (!alive || !installing) return;
-    if (event?.phase === "installing") {
-      updateStatus.textContent = `Installing version ${availableVersion}…`;
-      updateProgress.hidden = true;
-      return;
-    }
-    if (event?.phase !== "downloading") return;
-    if (updateProgress.hidden) {
-      updateStatus.textContent = `Downloading version ${availableVersion}…`;
-      updateProgress.hidden = false;
-    }
-    const { downloaded, total } = event;
-    if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded) && downloaded >= 0) {
-      const value = Math.min(100, Math.floor(downloaded / total * 100));
-      progress.setAttribute("value", String(value));
-      percent.textContent = `${value}%`;
-    }
-  });
-  subscriptions.add(stopProgress);
-
-  async function doUpdate(onLaunch = false) {
-    if (checkingOrInstalling || loadingInfo || (relaunching && !onLaunch)) return;
-    if (retryInfo) return loadUpdateInfo(false);
-    if (updateButton.hidden) return;
-    if (downloadPage) {
-      if (onLaunch) return;
-      checkingOrInstalling = true;
-      updateButton.setAttribute("aria-disabled", "true");
-      updateButton.setAttribute("aria-busy", "true");
-      updateStatus.textContent = "Opening GitHub Releases…";
-      try {
-        // The native command owns the address and accepts no URL from the page.
-        await ctx.ipc.invoke("app_open_downloads");
-        if (alive) updateStatus.textContent = "Check your browser for the Tetituts release page.";
-      } catch {
-        if (alive) updateStatus.textContent = `Could not open your browser. Go to ${downloadPage}`;
-      } finally {
-        checkingOrInstalling = false;
-        updateButton.removeAttribute("aria-busy");
-        updateButton.removeAttribute("aria-disabled");
-      }
-      return;
-    }
-    checkingOrInstalling = true;
-    let restarting = false;
-    let unlock;
-    updateButton.setAttribute("aria-disabled", "true");
-    updateButton.setAttribute("aria-busy", "true");
-    try {
-      if (!availableVersion) {
-        updateStatus.textContent = "Checking for updates…";
-        // Only read-only operations can be retried after a timeout. An
-        // installer may still be running even if its reply is delayed.
-        availableVersion = await waitForRead(ctx.ipc.invoke("app_update_check"), 25000);
-        if (!alive) return;
-        updateStatus.textContent = availableVersion ? versionReady() : "Tetituts is up to date.";
-        ctx.update_available?.(availableVersion);
-        if (!availableVersion || !onLaunch || relaunching || os === "macos" || !autoUpdate.checked || ctx.idleOnLaunch?.() === false) {
-          if (availableVersion && onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
-          return;
-        }
-      }
-      if (picking || saving() || hasChanges()) {
-        showUpdateBlock();
-        if (onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
-        return;
-      }
-      installing = true;
-      unlock = lockForRestart();
-      ctx.dismiss_notice?.(updateNotice);
-      updateStatus.textContent = "Checking whether Tetituts can restart…";
-      progress.removeAttribute("value");
-      percent.textContent = "";
-      updateProgress.hidden = true;
-      await ctx.ipc.invoke("app_update_install", { version: availableVersion });
-      restarting = true;
-      if (!alive) return;
-      ctx.update_available?.(null);
-      updateStatus.textContent = "Restarting Tetituts…";
-    } catch (e) {
-      if (!alive) return;
-      if (e?.code === "versi_berubah") {
-        availableVersion = null;
-        ctx.update_available?.(null);
-      }
-      if (!onLaunch || autoUpdate.checked || installing) {
-        const message = e?.code === "sesi_aktif"
-          ? errText(e)
-          : `${installing ? "Could not install the update." : "Could not check for updates."} ${errText(e)}`;
-        updateStatus.textContent = message;
-        if (onLaunch && installing) announceUpdate(message);
-      } else {
-        updateStatus.textContent = "";
-      }
-    } finally {
-      updateProgress.hidden = true;
-      updateButton.textContent = restarting
-        ? "Restarting…"
-        : availableVersion ? `Install version ${availableVersion}` : "Check for updates";
-      if (!restarting) {
-        checkingOrInstalling = false;
-        installing = false;
-        unlock?.();
-        updateButton.removeAttribute("aria-disabled");
-        updateButton.removeAttribute("aria-busy");
-      }
-    }
-  }
-
   for (const [f, c] of Object.entries(controls)) {
     const mark = () => markEdited(f);
     on(c, "input", mark);
@@ -1034,74 +866,7 @@ export function mount(root, ctx) {
   onTextKey(controls.port, "Enter", onEnter, on);
   on(save, "click", e => { if (e.detail > 1) return; void doSave(); });
   on(pick, "click", () => { void doPick(); });
-  on(updateButton, "click", () => { void doUpdate(); });
-  on(autoUpdate, "change", () => {
-    try {
-      doc.defaultView.localStorage.setItem(autoUpdateKey, String(autoUpdate.checked));
-    } catch {
-      autoUpdate.checked = !autoUpdate.checked;
-      ctx.notify("Could not save the automatic update setting.");
-    }
-  });
-  async function loadUpdateInfo(onLaunch) {
-    if (!alive || loadingInfo) return;
-    loadingInfo = true;
-    updateButton.setAttribute("aria-busy", "true");
-    updateButton.setAttribute("aria-disabled", "true");
-    updateStatus.textContent = "Loading update information…";
-    try {
-      const info = await waitForRead(ctx.ipc.invoke("app_update_info"));
-      if (!alive) return;
-      if (!info?.version) throw new Error("No app version available.");
-      if (info.profile) autoUpdateKey = AUTO_UPDATE_KEY + "." + info.profile;
-      updates.hidden = false;
-      appVersion.textContent = `Version ${info.version}`;
-      downloadPage = info.enabled ? null : info.download_page || null;
-      updateButton.hidden = !info.enabled && !downloadPage;
-      autoUpdateRow.hidden = !info.enabled || os === "macos";
-      if (!info.enabled) {
-        retryInfo = false;
-        if (downloadPage) {
-          updateButton.setAttribute("data-manual", "");
-          updateButton.textContent = "Open GitHub Releases";
-        }
-        appVersion.textContent += ` · ${info.reason || "Updates are unavailable in this build."}`;
-        updateStatus.textContent = "";
-        return;
-      }
-      // A delayed progress listener must not prevent a manual check.
-      await Promise.all([
-        waitForRead(stopProgress?.ready, 2000).catch(() => {}),
-        waitForRead(ctx.firstState, 20000),
-      ]);
-      if (!alive) return;
-      if (os !== "macos") {
-        try {
-          autoUpdate.checked = doc.defaultView.localStorage.getItem(autoUpdateKey) === "true";
-          autoUpdate.removeAttribute("disabled");
-        } catch {
-          autoUpdate.checked = false;
-          autoUpdateRow.hidden = true;
-        }
-      }
-      retryInfo = false;
-    } catch {
-      if (!alive) return;
-      updates.hidden = false;
-      autoUpdateRow.hidden = true;
-      updateButton.hidden = false;
-      retryInfo = true;
-      updateButton.textContent = "Retry update check";
-      updateStatus.textContent = "Could not load update information. Try again when Tetituts is ready.";
-      return;
-    } finally {
-      loadingInfo = false;
-      updateButton.removeAttribute("aria-busy");
-      updateButton.removeAttribute("aria-disabled");
-    }
-    void doUpdate(onLaunch);
-  }
-  void loadUpdateInfo(true);
+  appUpdates.start();
 
   async function loadSettings() {
     if (!alive || draft.latest || loadingSettings) return;

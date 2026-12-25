@@ -19,8 +19,8 @@ pub(super) enum ReceiveDir {
     Files(PathBuf),
 }
 
-/// Hasil pekerja (`Box<dyn Any + Send>` di `on_job`). Semua membawa (offer, peer,
-/// generasi); yang terkait percobaan juga `attempt`.
+/// A worker result, sent to `on_job` as `Box<dyn Any + Send>`. Each one identifies the offer
+/// and session generation it belongs to. Results of a data attempt also carry `attempt`.
 pub(super) enum Job {
     Manifest {
         offer: OfferId,
@@ -94,13 +94,20 @@ pub(super) enum Job {
     },
 }
 
+fn out_of_space(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 fn classify_send(e: &io::Error) -> DataFailure {
     if is_source_changed(e) {
         return DataFailure::SourceChanged;
     }
     match e.kind() {
-        // `InvalidInput` (EINVAL) sengaja TIDAK fatal: macOS mengembalikannya untuk
-        // soket yang sudah ditutup lawan/penerus, yaitu putus yang dapat dipulihkan.
+        // `InvalidInput` (EINVAL) is deliberately NOT fatal. macOS returns it for a socket
+        // already closed by the peer or a successor, which is a recoverable disconnect.
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
             DataFailure::Fatal("io".into())
         }
@@ -112,10 +119,10 @@ pub(super) fn classify_receive(e: &io::Error) -> DataFailure {
     if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
         return DataFailure::VerifyFailed;
     }
+    if out_of_space(e) {
+        return DataFailure::Fatal("no_space".into());
+    }
     match e.kind() {
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-            DataFailure::Fatal("no_space".into())
-        }
         io::ErrorKind::PermissionDenied
         | io::ErrorKind::FileTooLarge
         | io::ErrorKind::ReadOnlyFilesystem => DataFailure::Fatal("io".into()),
@@ -123,15 +130,24 @@ pub(super) fn classify_receive(e: &io::Error) -> DataFailure {
     }
 }
 
+/// The session and attempt a worker was started for. Results can arrive after either changed.
+#[derive(Clone, Copy)]
+struct Origin {
+    offer: OfferId,
+    peer: DeviceId,
+    gen: u64,
+    attempt: u64,
+}
+
 impl XferPart {
-    /// Sesi kendali `peer` masih hidup dengan generasi `gen`.
+    /// Whether the control session with `peer` is still alive in generation `gen`.
     pub(super) fn session_ok(cx: &HookCtx<'_>, peer: DeviceId, gen: u64) -> bool {
         cx.binding(peer)
             .is_some_and(|b| b.is_alive() && b.generation() == gen)
     }
 
-    /// B-1: pekerja percobaan berjalan tuntas; tidak ada lagi koneksi data yang
-    /// ditunggu (pengawas `DATA_WAIT` hanya untuk percobaan yang belum berjalan).
+    /// B-1: the attempt's worker ran to completion and no data connection is pending.
+    /// The `DATA_WAIT` watchdog only covers attempts that have not started running.
     fn mark_finished(&mut self, offer: OfferId) {
         if let Some(r) = self.run.get_mut(&offer) {
             r.finished = true;
@@ -148,94 +164,33 @@ impl XferPart {
         }
     }
 
-    /// Percobaan `attempt` masih yang berlaku untuk `offer` dan sesi `peer`/`gen` hidup.
-    fn fresh(
-        &self,
-        cx: &HookCtx<'_>,
-        offer: OfferId,
-        peer: DeviceId,
-        gen: u64,
-        attempt: u64,
-    ) -> bool {
-        self.meta.get(&offer).is_some_and(|m| m.involves(peer))
+    /// Whether `from` is still the offer's current attempt on a live session.
+    fn fresh(&self, cx: &HookCtx<'_>, from: Origin) -> bool {
+        self.meta
+            .get(&from.offer)
+            .is_some_and(|m| m.involves(from.peer))
             && self
                 .run
-                .get(&offer)
+                .get(&from.offer)
                 .and_then(|r| r.start.as_ref())
-                .is_some_and(|s| s.attempt == attempt)
-            && Self::session_ok(cx, peer, gen)
+                .is_some_and(|s| s.attempt == from.attempt)
+            && Self::session_ok(cx, from.peer, from.gen)
     }
 
-    /// `Err(job)` bila bukan job transfer.
+    /// Returns `Err(job)` when it is not a transfer job.
     pub fn on_job(
         &mut self,
         cx: &mut HookCtx<'_>,
         job: Box<dyn Any + Send>,
     ) -> Result<(), Box<dyn Any + Send>> {
-        let job = *job.downcast::<Job>()?;
-        let now = cx.now();
-        match job {
-            Job::Manifest { offer, gen, res } => {
-                self.workers.remove(&offer);
-                while let Some((next, paths, cancel)) = self.manifest_queue.pop_front() {
-                    if !cancel.load(Ordering::Acquire) {
-                        self.start_manifest(cx, next, paths, cancel);
-                        break;
-                    }
-                }
-                if self.meta.get(&offer).is_some_and(|m| {
-                    m.purpose == Purpose::Clipboard && !Self::session_ok(cx, m.peer, gen)
-                }) {
-                    return Ok(());
-                }
-                let Some(run) = self
-                    .run
-                    .get_mut(&offer)
-                    .filter(|_| self.meta.contains_key(&offer))
-                else {
-                    self.ev("stale_manifest");
-                    return Ok(());
-                };
-                let outcome = match res {
-                    Ok((manifest, hashes, source)) => {
-                        let skipped = source.skipped().len();
-                        if skipped > 0 {
-                            cx.emit(EngineEvent::Notice {
-                                code: "files_skipped",
-                                message: format!(
-                                    "Skipped {skipped} symbolic links or special files."
-                                ),
-                            });
-                        }
-                        run.manifest = Some(Arc::new(manifest.clone()));
-                        run.source = Some(Arc::new(source));
-                        ManifestOutcome::Ready { manifest, hashes }
-                    }
-                    Err(e)
-                        if e.get_ref()
-                            .is_some_and(|source| source.is::<FileLimitError>()) =>
-                    {
-                        cx.emit(EngineEvent::Notice {
-                            code: "file_too_large",
-                            message: e.to_string(),
-                        });
-                        ManifestOutcome::Failed("file_too_large".into())
-                    }
-                    Err(e) if is_source_changed(&e) => ManifestOutcome::SourceChanged,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        self.ev("manifest_cancelled");
-                        return Ok(());
-                    }
-                    Err(e) => ManifestOutcome::Failed(match e.kind() {
-                        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
-                            "invalid_manifest".into()
-                        }
-                        _ => "io".into(),
-                    }),
-                };
-                let eff = self.mgr.manifest_ready(now, offer, outcome);
-                self.run(cx, eff);
-            }
+        let origin = |offer, peer, gen, attempt| Origin {
+            offer,
+            peer,
+            gen,
+            attempt,
+        };
+        match *job.downcast::<Job>()? {
+            Job::Manifest { offer, gen, res } => self.on_manifest(cx, offer, gen, res),
             Job::Preparing {
                 offer,
                 peer,
@@ -243,8 +198,10 @@ impl XferPart {
                 attempt,
                 prepared,
             } => {
-                if self.fresh(cx, offer, peer, gen, attempt) {
-                    let eff = self.mgr.receiver_preparing(now, offer, attempt, prepared);
+                if self.fresh(cx, origin(offer, peer, gen, attempt)) {
+                    let eff = self
+                        .mgr
+                        .receiver_preparing(cx.now(), offer, attempt, prepared);
                     self.run(cx, eff);
                 }
             }
@@ -254,102 +211,20 @@ impl XferPart {
                 gen,
                 attempt,
                 res,
-            } => {
-                if !self.fresh(cx, offer, peer, gen, attempt) {
-                    self.ev("stale_receiver");
-                    if let Ok((r, _)) = res {
-                        self.dispose(cx, offer, r);
-                    }
-                    return Ok(());
-                }
-                match res {
-                    Ok((receiver, dir)) => {
-                        let run = self.run.get_mut(&offer).expect("fresh attempt");
-                        run.receiver = Some(receiver);
-                        match dir {
-                            ReceiveDir::Clipboard(cache) => run.cache_dir = Some(cache),
-                            ReceiveDir::Files(saved) => {
-                                let meta = self.meta.get_mut(&offer).expect("fresh offer");
-                                meta.saved_dir = Some(saved);
-                            }
-                        }
-                        self.receiver_ready(cx, offer, attempt);
-                    }
-                    Err(e) => {
-                        let err = if e.kind() == io::ErrorKind::StorageFull
-                            || e.kind() == io::ErrorKind::QuotaExceeded
-                        {
-                            SetupError::NoSpace
-                        } else {
-                            SetupError::Failed("io".into())
-                        };
-                        let eff = self.mgr.receiver_ready(now, offer, attempt, Err(err));
-                        self.run(cx, eff);
-                    }
-                }
-            }
+            } => self.on_receiver_ready(cx, origin(offer, peer, gen, attempt), res),
             Job::Dialed {
                 offer,
                 peer,
                 gen,
                 attempt,
                 res,
-            } => {
-                // Hasil dial basi (generasi/percobaan/tawaran berganti): `res` dijatuhkan,
-                // koneksi ditutup.
-                if !self.fresh(cx, offer, peer, gen, attempt) {
-                    self.ev("stale_dialed");
-                    return Ok(());
-                }
-                let leg = self.meta[&offer].leg(peer).unwrap_or(0);
-                if let Some(r) = self.run.get_mut(&offer) {
-                    r.legs[leg].dialing = false;
-                }
-                match res {
-                    Ok(conn) => {
-                        if let Some(r) = self.run.get_mut(&offer) {
-                            r.legs[leg].conn = Some(conn);
-                        }
-                        self.drive(cx, offer);
-                    }
-                    Err(_) => {
-                        self.ev("dial_err");
-                        self.fail(cx, offer, attempt, DataFailure::Disconnected);
-                    }
-                }
-            }
+            } => self.on_dialed(cx, origin(offer, peer, gen, attempt), res),
             Job::Bound {
                 offer,
                 peer,
                 gen,
                 res,
-            } => {
-                // Selalu turunkan: sukses, gagal, maupun basi (B-2(b)).
-                self.binds = self.binds.saturating_sub(1);
-                let ok = self.meta.get(&offer).is_some_and(|m| m.involves(peer))
-                    && (self.run.contains_key(&offer)
-                        || self.meta.get(&offer).is_some_and(|m| m.kind == Kind::Relay))
-                    && Self::session_ok(cx, peer, gen);
-                let (true, Ok(conn)) = (ok, res) else {
-                    self.ev("stale_bound");
-                    return Ok(());
-                };
-                self.ev("bound_ok");
-                let leg = self.meta[&offer].leg(peer).unwrap_or(0);
-                let ready = self
-                    .run
-                    .get(&offer)
-                    .is_some_and(|r| r.start.is_some() && r.answered);
-                if ready {
-                    if let Some(r) = self.run.get_mut(&offer) {
-                        r.legs[leg].conn = Some(conn);
-                    }
-                    self.drive(cx, offer);
-                } else {
-                    // Ikat-lalu-parkir: jawaban/penerima belum siap.
-                    self.park(cx, offer, peer, conn);
-                }
-            }
+            } => self.on_bound(cx, offer, peer, gen, res),
             Job::Progress {
                 offer,
                 peer,
@@ -357,8 +232,8 @@ impl XferPart {
                 attempt,
                 done,
             } => {
-                if self.fresh(cx, offer, peer, gen, attempt) {
-                    let eff = self.mgr.progress(now, offer, attempt, done);
+                if self.fresh(cx, origin(offer, peer, gen, attempt)) {
+                    let eff = self.mgr.progress(cx.now(), offer, attempt, done);
                     self.run(cx, eff);
                 }
             }
@@ -368,27 +243,7 @@ impl XferPart {
                 gen,
                 attempt,
                 res,
-            } => {
-                let live = self.fresh(cx, offer, peer, gen, attempt);
-                self.release_outgoing_worker(offer, attempt);
-                match (res, live) {
-                    (Ok(()), true) => {
-                        self.mark_finished(offer);
-                        self.mgr.data_sent(offer, attempt, now + VERIFIED_TIMEOUT);
-                        self.ev("sent_ok");
-                    }
-                    (Ok(()), false) => self.ev("sent_ok_stale"),
-                    (Err(_), false) => self.ev("stale_sent"),
-                    (Err(e), true) => {
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            self.ev("send_cancelled");
-                        } else {
-                            self.ev("sent_err");
-                            self.fail(cx, offer, attempt, classify_send(&e));
-                        }
-                    }
-                }
-            }
+            } => self.on_sent(cx, origin(offer, peer, gen, attempt), res),
             Job::Received {
                 offer,
                 peer,
@@ -396,93 +251,14 @@ impl XferPart {
                 attempt,
                 receiver,
                 res,
-            } => {
-                // `Receiver` selalu dikembalikan ke keadaan (resume memakainya lagi);
-                // tanpa tawaran lagi, staging dihapus.
-                let live = self.fresh(cx, offer, peer, gen, attempt);
-                match self.run.get_mut(&offer) {
-                    Some(run) => {
-                        run.receiver = Some(receiver);
-                        // Pekerja terima selalu tunggal per tawaran dan baru kembali bila
-                        // ia selesai: bendera SELALU diturunkan, juga untuk hasil sesi mati
-                        // (kembali sebelum `StartReceive{resume}` tiba). Dulu hanya bila
-                        // `live`, sehingga resume menunggu pekerja yang sudah kembali
-                        // selamanya (transfer macet di `Offered`).
-                        run.worker = false;
-                    }
-                    None => {
-                        self.dispose(cx, offer, receiver);
-                        self.ev("received_orphan");
-                        return Ok(());
-                    }
-                }
-                let resumed = self
-                    .run
-                    .get_mut(&offer)
-                    .is_some_and(|r| std::mem::take(&mut r.resume_pending));
-                if resumed {
-                    let a = self.run[&offer].start.as_ref().map(|s| s.attempt);
-                    if let Some(a) = a {
-                        self.receiver_ready(cx, offer, a);
-                    }
-                }
-                if !live {
-                    self.ev("stale_received");
-                    return Ok(());
-                }
-                match res {
-                    Ok(()) => {
-                        self.mark_finished(offer);
-                        self.ev("received_ok");
-                        let eff = self.mgr.receive_complete(now, offer, attempt);
-                        self.run(cx, eff);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        self.ev("receive_cancelled");
-                    }
-                    Err(e) => {
-                        self.ev("received_err");
-                        let mut failure = classify_receive(&e);
-                        // Penerima yang sudah dibatalkan (galat disk) tidak bisa dilanjutkan:
-                        // mengirim ulang hanya akan berputar sampai anggaran coba-ulang habis.
-                        let invalidated = self
-                            .run
-                            .get(&offer)
-                            .and_then(|r| r.receiver.as_ref())
-                            .is_some_and(|r| r.position().is_none() && !r.is_complete());
-                        if invalidated && matches!(failure, DataFailure::Disconnected) {
-                            failure = DataFailure::Fatal("io".into());
-                        }
-                        self.fail(cx, offer, attempt, failure);
-                    }
-                }
-            }
+            } => self.on_received(cx, origin(offer, peer, gen, attempt), receiver, res),
             Job::Relayed {
                 offer,
                 peer,
                 gen,
                 attempt,
                 res,
-            } => {
-                let live = self.fresh(cx, offer, peer, gen, attempt);
-                self.release_outgoing_worker(offer, attempt);
-                match (res, live) {
-                    (Ok(_), true) => {
-                        self.mark_finished(offer);
-                        self.mgr.data_sent(offer, attempt, now + VERIFIED_TIMEOUT);
-                        self.ev("relayed_ok");
-                    }
-                    (Ok(_), false) => self.ev("relayed_ok"),
-                    (Err(_), false) => self.ev("stale_relayed"),
-                    (Err(e), true) => {
-                        if e.kind() != io::ErrorKind::Interrupted {
-                            self.ev("relay_err");
-                            // Relay putus: gagal bersih (`relay_broken`), tanpa resume.
-                            self.fail(cx, offer, attempt, DataFailure::Disconnected);
-                        }
-                    }
-                }
-            }
+            } => self.on_relayed(cx, origin(offer, peer, gen, attempt), res),
             Job::Published {
                 cancel,
                 generation,
@@ -492,91 +268,357 @@ impl XferPart {
                 receiver,
                 res,
             } => {
-                let known = self
-                    .cancel_flag(offer)
-                    .is_some_and(|flag| Arc::ptr_eq(&cancel, &flag))
-                    && self.meta.get(&offer).is_some_and(|m| {
-                        m.purpose != Purpose::Clipboard
-                            || (!cancel.load(Ordering::Acquire)
-                                && self.fresh(cx, offer, peer, generation, attempt))
-                    });
-                if (!known || res.is_err())
-                    && self
-                        .meta
-                        .get(&offer)
-                        .is_some_and(|m| m.purpose != Purpose::Clipboard)
-                {
-                    self.mgr.interrupted_publication(
-                        offer,
-                        &cancel,
-                        receiver.top_level(),
-                        receiver.outcomes(),
-                    );
-                }
-                let Some(run) = self.run.get_mut(&offer).filter(|_| known) else {
-                    self.dispose(cx, offer, receiver);
-                    self.ev("published_orphan");
-                    return Ok(());
-                };
-                let clipboard = self.meta[&offer].purpose == Purpose::Clipboard;
-                // The receiver retains the original names through publication.
-                // Only clipboard success needs a list of paths for the OS.
-                let clip_entries = (clipboard && res.is_ok()).then(|| receiver.top_level());
-                run.saving = None;
-                run.receiver = Some(receiver);
-                match res {
-                    Ok(results) => {
-                        let clip_failed = if let Some(tops) = clip_entries {
-                            let dir = run.cache_dir.clone();
-                            self.clip_result(offer, peer, &tops, dir, &results);
-                            results.len() != tops.len()
-                                || results
-                                    .iter()
-                                    .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. }))
-                        } else {
-                            false
-                        };
-                        let eff = if clip_failed {
-                            self.mgr.publish_failed(now, offer, "io".into())
-                        } else {
-                            self.mgr.publish_finished(now, offer, results)
-                        };
-                        self.run(cx, eff);
-                    }
-                    Err(e) => {
-                        self.ev("publish_err");
-                        if clipboard {
-                            self.bridges.push(Bridge::Failed { from: peer, offer });
-                        }
-                        let why = if matches!(
-                            e.kind(),
-                            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                        ) {
-                            "no_space"
-                        } else if e.kind() == io::ErrorKind::Unsupported {
-                            let message = if clipboard {
-                                "The clipboard cache cannot safely save these files. Try sending them from Files instead."
-                            } else {
-                                "This volume cannot safely save the transfer. Choose a different receive folder and send the files again."
-                            };
-                            cx.emit(EngineEvent::Notice {
-                                code: "files_publish_unsupported",
-                                message: message.into(),
-                            });
-                            "unsafe_volume"
-                        } else {
-                            "io"
-                        };
-                        let eff = self.mgr.publish_failed(now, offer, why.into());
-                        self.run(cx, eff);
-                    }
-                }
+                let from = origin(offer, peer, generation, attempt);
+                self.on_published(cx, from, cancel, receiver, res);
             }
         }
         Ok(())
     }
 
-    /// Clipboard-file: semua entri terbit -> `files_ready` dengan jalur di `Cache`.
+    fn on_manifest(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        gen: u64,
+        res: io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)>,
+    ) {
+        let now = cx.now();
+        self.workers.remove(&offer);
+        while let Some((next, paths, cancel)) = self.manifest_queue.pop_front() {
+            if !cancel.load(Ordering::Acquire) {
+                self.start_manifest(cx, next, paths, cancel);
+                break;
+            }
+        }
+        if self
+            .meta
+            .get(&offer)
+            .is_some_and(|m| m.purpose == Purpose::Clipboard && !Self::session_ok(cx, m.peer, gen))
+        {
+            return;
+        }
+        let Some(run) = self
+            .run
+            .get_mut(&offer)
+            .filter(|_| self.meta.contains_key(&offer))
+        else {
+            self.ev("stale_manifest");
+            return;
+        };
+        let outcome = match res {
+            Ok((manifest, hashes, source)) => {
+                let skipped = source.skipped().len();
+                if skipped > 0 {
+                    cx.emit(EngineEvent::Notice {
+                        code: "files_skipped",
+                        message: format!("Skipped {skipped} symbolic links or special files."),
+                    });
+                }
+                run.manifest = Some(Arc::new(manifest.clone()));
+                run.source = Some(Arc::new(source));
+                ManifestOutcome::Ready { manifest, hashes }
+            }
+            Err(e)
+                if e.get_ref()
+                    .is_some_and(|source| source.is::<FileLimitError>()) =>
+            {
+                cx.emit(EngineEvent::Notice {
+                    code: "file_too_large",
+                    message: e.to_string(),
+                });
+                ManifestOutcome::Failed("file_too_large".into())
+            }
+            Err(e) if is_source_changed(&e) => ManifestOutcome::SourceChanged,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                self.ev("manifest_cancelled");
+                return;
+            }
+            Err(e) => ManifestOutcome::Failed(match e.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                    "invalid_manifest".into()
+                }
+                _ => "io".into(),
+            }),
+        };
+        let eff = self.mgr.manifest_ready(now, offer, outcome);
+        self.run(cx, eff);
+    }
+
+    fn on_receiver_ready(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        from: Origin,
+        res: io::Result<(Receiver, ReceiveDir)>,
+    ) {
+        let Origin { offer, attempt, .. } = from;
+        if !self.fresh(cx, from) {
+            self.ev("stale_receiver");
+            if let Ok((r, _)) = res {
+                self.dispose(cx, offer, r);
+            }
+            return;
+        }
+        match res {
+            Ok((receiver, dir)) => {
+                let run = self.run.get_mut(&offer).expect("fresh attempt");
+                run.receiver = Some(receiver);
+                match dir {
+                    ReceiveDir::Clipboard(cache) => run.cache_dir = Some(cache),
+                    ReceiveDir::Files(saved) => {
+                        let meta = self.meta.get_mut(&offer).expect("fresh offer");
+                        meta.saved_dir = Some(saved);
+                    }
+                }
+                self.receiver_ready(cx, offer, attempt);
+            }
+            Err(e) => {
+                let err = if out_of_space(&e) {
+                    SetupError::NoSpace
+                } else {
+                    SetupError::Failed("io".into())
+                };
+                let eff = self.mgr.receiver_ready(cx.now(), offer, attempt, Err(err));
+                self.run(cx, eff);
+            }
+        }
+    }
+
+    fn on_dialed(&mut self, cx: &mut HookCtx<'_>, from: Origin, res: io::Result<Connection>) {
+        let offer = from.offer;
+        // The generation, attempt or offer changed. Dropping `res` closes the connection.
+        if !self.fresh(cx, from) {
+            self.ev("stale_dialed");
+            return;
+        }
+        let leg = self.meta[&offer].leg(from.peer).unwrap_or(0);
+        if let Some(r) = self.run.get_mut(&offer) {
+            r.legs[leg].dialing = false;
+        }
+        match res {
+            Ok(conn) => {
+                if let Some(r) = self.run.get_mut(&offer) {
+                    r.legs[leg].conn = Some(conn);
+                }
+                self.drive(cx, offer);
+            }
+            Err(_) => {
+                self.ev("dial_err");
+                self.fail(cx, offer, from.attempt, DataFailure::Disconnected);
+            }
+        }
+    }
+
+    fn on_bound(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        res: io::Result<Connection>,
+    ) {
+        // Always decrement, whether the result is a success, a failure or stale (B-2(b)).
+        self.binds = self.binds.saturating_sub(1);
+        let ok = self.meta.get(&offer).is_some_and(|m| {
+            m.involves(peer) && (self.run.contains_key(&offer) || m.kind == Kind::Relay)
+        }) && Self::session_ok(cx, peer, gen);
+        let (true, Ok(conn)) = (ok, res) else {
+            self.ev("stale_bound");
+            return;
+        };
+        self.ev("bound_ok");
+        let leg = self.meta[&offer].leg(peer).unwrap_or(0);
+        match self.run.get_mut(&offer) {
+            Some(run) if run.start.is_some() && run.answered => {
+                run.legs[leg].conn = Some(conn);
+                self.drive(cx, offer);
+            }
+            // Bound before the answer or receiver was ready. Park the connection.
+            _ => self.park(cx, offer, peer, conn),
+        }
+    }
+
+    fn on_sent(&mut self, cx: &mut HookCtx<'_>, from: Origin, res: io::Result<()>) {
+        let Origin { offer, attempt, .. } = from;
+        let live = self.fresh(cx, from);
+        self.release_outgoing_worker(offer, attempt);
+        match (res, live) {
+            (Ok(()), true) => {
+                self.mark_finished(offer);
+                self.mgr
+                    .data_sent(offer, attempt, cx.now() + VERIFIED_TIMEOUT);
+                self.ev("sent_ok");
+            }
+            (Ok(()), false) => self.ev("sent_ok_stale"),
+            (Err(_), false) => self.ev("stale_sent"),
+            (Err(e), true) if e.kind() == io::ErrorKind::Interrupted => self.ev("send_cancelled"),
+            (Err(e), true) => {
+                self.ev("sent_err");
+                self.fail(cx, offer, attempt, classify_send(&e));
+            }
+        }
+    }
+
+    fn on_received(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        from: Origin,
+        receiver: Receiver,
+        res: io::Result<()>,
+    ) {
+        let Origin { offer, attempt, .. } = from;
+        let live = self.fresh(cx, from);
+        // Always keep the `Receiver` for a resume. Delete its staging once the offer is gone.
+        let Some(run) = self.run.get_mut(&offer) else {
+            self.dispose(cx, offer, receiver);
+            self.ev("received_orphan");
+            return;
+        };
+        run.receiver = Some(receiver);
+        // An offer has one receive worker, which only reports back when it is done. ALWAYS
+        // clear the flag, even for a dead session whose result arrives before
+        // `StartReceive{resume}`. Clearing it only when `live` left the resume waiting
+        // forever for a worker that had already returned, with the transfer stuck in `Offered`.
+        run.worker = false;
+        if std::mem::take(&mut run.resume_pending) {
+            if let Some(current) = run.start.as_ref().map(|s| s.attempt) {
+                self.receiver_ready(cx, offer, current);
+            }
+        }
+        if !live {
+            self.ev("stale_received");
+            return;
+        }
+        match res {
+            Ok(()) => {
+                self.mark_finished(offer);
+                self.ev("received_ok");
+                let eff = self.mgr.receive_complete(cx.now(), offer, attempt);
+                self.run(cx, eff);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.ev("receive_cancelled"),
+            Err(e) => {
+                self.ev("received_err");
+                let mut failure = classify_receive(&e);
+                // A receiver invalidated by a disk error cannot continue. Sending again
+                // would only loop until the retry budget runs out.
+                let invalidated = self
+                    .run
+                    .get(&offer)
+                    .and_then(|r| r.receiver.as_ref())
+                    .is_some_and(|r| r.position().is_none() && !r.is_complete());
+                if invalidated && matches!(failure, DataFailure::Disconnected) {
+                    failure = DataFailure::Fatal("io".into());
+                }
+                self.fail(cx, offer, attempt, failure);
+            }
+        }
+    }
+
+    fn on_relayed(&mut self, cx: &mut HookCtx<'_>, from: Origin, res: io::Result<u64>) {
+        let Origin { offer, attempt, .. } = from;
+        let live = self.fresh(cx, from);
+        self.release_outgoing_worker(offer, attempt);
+        match (res, live) {
+            (Ok(_), true) => {
+                self.mark_finished(offer);
+                self.mgr
+                    .data_sent(offer, attempt, cx.now() + VERIFIED_TIMEOUT);
+                self.ev("relayed_ok");
+            }
+            (Ok(_), false) => self.ev("relayed_ok"),
+            (Err(_), false) => self.ev("stale_relayed"),
+            (Err(e), true) if e.kind() == io::ErrorKind::Interrupted => {}
+            (Err(_), true) => {
+                self.ev("relay_err");
+                // A broken relay fails cleanly (`relay_broken`) and cannot resume.
+                self.fail(cx, offer, attempt, DataFailure::Disconnected);
+            }
+        }
+    }
+
+    fn on_published(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        from: Origin,
+        cancel: Arc<AtomicBool>,
+        receiver: Receiver,
+        res: io::Result<Vec<(u32, PublishOutcome)>>,
+    ) {
+        let Origin { offer, peer, .. } = from;
+        let now = cx.now();
+        let purpose = self.meta.get(&offer).map(|m| m.purpose);
+        let known = self
+            .cancel_flag(offer)
+            .is_some_and(|flag| Arc::ptr_eq(&cancel, &flag))
+            && purpose.is_some_and(|purpose| {
+                purpose != Purpose::Clipboard
+                    || (!cancel.load(Ordering::Acquire) && self.fresh(cx, from))
+            });
+        if (!known || res.is_err()) && purpose.is_some_and(|p| p != Purpose::Clipboard) {
+            self.mgr.interrupted_publication(
+                offer,
+                &cancel,
+                receiver.top_level(),
+                receiver.outcomes(),
+            );
+        }
+        let Some(run) = self.run.get_mut(&offer).filter(|_| known) else {
+            self.dispose(cx, offer, receiver);
+            self.ev("published_orphan");
+            return;
+        };
+        let clipboard = purpose == Some(Purpose::Clipboard);
+        // The receiver retains the original names through publication.
+        // Only clipboard success needs a list of paths for the OS.
+        let clip_entries = (clipboard && res.is_ok()).then(|| receiver.top_level());
+        run.saving = None;
+        run.receiver = Some(receiver);
+        let eff = match res {
+            Ok(results) => {
+                let clip_failed = if let Some(tops) = clip_entries {
+                    let dir = run.cache_dir.clone();
+                    self.clip_result(offer, peer, &tops, dir, &results);
+                    results.len() != tops.len()
+                        || results
+                            .iter()
+                            .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. }))
+                } else {
+                    false
+                };
+                if clip_failed {
+                    self.mgr.publish_failed(now, offer, "io".into())
+                } else {
+                    self.mgr.publish_finished(now, offer, results)
+                }
+            }
+            Err(e) => {
+                self.ev("publish_err");
+                if clipboard {
+                    self.bridges.push(Bridge::Failed { from: peer, offer });
+                }
+                let why = if out_of_space(&e) {
+                    "no_space"
+                } else if e.kind() == io::ErrorKind::Unsupported {
+                    let message = if clipboard {
+                        "The clipboard cache cannot safely save these files. Try sending them from Files instead."
+                    } else {
+                        "This volume cannot safely save the transfer. Choose a different receive folder and send the files again."
+                    };
+                    cx.emit(EngineEvent::Notice {
+                        code: "files_publish_unsupported",
+                        message: message.into(),
+                    });
+                    "unsafe_volume"
+                } else {
+                    "io"
+                };
+                self.mgr.publish_failed(now, offer, why.into())
+            }
+        };
+        self.run(cx, eff);
+    }
+
+    /// Report `files_ready` with paths in `Cache` once every clipboard entry is published.
     pub(super) fn clip_result(
         &mut self,
         offer: OfferId,
