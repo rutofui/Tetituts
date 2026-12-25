@@ -85,11 +85,12 @@
 .home-glass i[data-edge="top"] { top: 0; height: 4px; }
 .home-glass i[data-edge="bottom"] { bottom: 0; height: 4px; }
 .home-names { display: grid; gap: 8px; }
-/* Aligned names carry an inline width under their own displays. Otherwise the
-   numbers link a name to its displays and the list claims no position. */
+/* Aligned names carry an inline place under their own displays, in up to three
+   rows. Otherwise the numbers link a name to its displays and the list claims
+   no position. */
 .home-captions, .home-elsewhere { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
-.home-captions[data-aligned="true"] { flex-wrap: nowrap; justify-content: flex-start; gap: 0; }
-.home-captions[data-aligned="true"] button { flex: none; }
+.home-captions[data-aligned="true"] { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: normal; gap: 0; }
+.home-captions[data-aligned="true"] button { grid-column: 1; justify-self: start; align-self: start; }
 .home-elsewhere { align-items: center; gap: 4px 12px; }
 .home-elsewhere > span { color: var(--muted); font-size: var(--caption); }
 .home-names button {
@@ -215,7 +216,9 @@
 
 @media(max-width:780px) {
   .home-art { height: clamp(120px, 29vw, 200px); max-height: 28vh; }
-  .home-desk { gap: 4px; padding: 0 0 8px; }
+  /* The controls below wrap to more lines here. Leave spare room at the end of
+     the page, so that selecting a computer cannot move the map. */
+  .home-desk { flex: none; gap: 4px; padding: 0 0 8px; }
   .home-names { gap: 4px; }
   .home-names button { font-size: var(--caption); padding: 6px; }
   .home-row { padding: 12px 0; }

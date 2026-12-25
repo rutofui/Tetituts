@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  PERMS, editPairingPermission, pairingChoices, pairingDecision, pairingRequest,
-  pairingRequested, pairingSelected, pairingSummary, reviewPairingRequest, togglePairingChoice,
+  PERMS, editPairingPermission, pairingBothWays, pairingChoices, pairingDecision, pairingRequest,
+  pairingRequested, pairingSelected, pairingSummary, reviewPairingRequest, togglePairingBothWays, togglePairingChoice,
 } from "../ui/lib/pairing.js";
 
 const fingerprint = "a".repeat(64);
@@ -59,6 +59,8 @@ test("shortcuts and manual edits always disclose local grants and send a consist
       assert.deepEqual(request, {
         control: d.mode === "control", shared_pointer: d.mode === "shared",
         clipboard: d.perms.clip_read, files: d.perms.files_send,
+        clipboard_return: d.perms.clip_read && d.perms.clip_write,
+        files_return: d.perms.files_send && d.perms.files_receive,
       });
       if (request.control) assert.ok(controller || d.make);
       if (request.shared_pointer) assert.ok(d.perms.control && !d.make);
@@ -69,9 +71,21 @@ test("shortcuts and manual edits always disclose local grants and send a consist
       for (const [choice] of pairingChoices) {
         const next = { ...d, perms: { ...d.perms } };
         togglePairingChoice(next, choice, controller);
-        for (const reverse of ["clip_write", "files_receive", "broadcast"]) {
-          assert.equal(next.perms[reverse], d.perms[reverse]);
+        // Deselecting a feature shown both ways ends both directions. A
+        // reverse grant on its own is never touched by the other choices.
+        for (const [reverse, own] of [["clip_write", "text"], ["files_receive", "files"], ["broadcast"]]) {
+          const ended = own === choice && pairingBothWays(d, own);
+          assert.equal(next.perms[reverse], !ended && d.perms[reverse]);
         }
+        queue.push(next);
+      }
+      for (const choice of ["text", "files"]) {
+        const next = { ...d, perms: { ...d.perms } };
+        togglePairingBothWays(next, choice);
+        assert.equal(pairingBothWays(next, choice), !pairingBothWays(d, choice));
+        assert.ok(pairingSelected(next, choice), "one direction stays when the other ends");
+        const other = choice === "text" ? "files" : "text";
+        assert.equal(pairingBothWays(next, other), pairingBothWays(d, other));
         queue.push(next);
       }
       const without = { ...d, perms: { ...d.perms } };

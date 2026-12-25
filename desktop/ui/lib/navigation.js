@@ -3,6 +3,7 @@ import { formatChord, isComposingKey, matchesReturnChord, modifierLabels } from 
 import { sessionOs } from "./support.js";
 import { sessionView } from "./session.js";
 import { needsAction } from "./transfers.js";
+import { watchSize } from "./resize.js";
 
 export const MENUS = { home: "Workspace", transfer: "Sharing", broadcast: "Broadcast", settings: "Settings" };
 const parents = { devices: "home", layout: "home", connect: "home", onboarding: "settings" };
@@ -100,11 +101,10 @@ export function mountNavigation(doc, show, ctx) {
     menu.style.setProperty("--mark-x", active.offsetLeft + active.offsetWidth / 2 + "px");
     menu.style.setProperty("--mark-y", active.offsetTop + active.offsetHeight / 2 + "px");
   }
-  const resize = menu && globalThis.ResizeObserver && new ResizeObserver(() => {
+  const stopSize = watchSize(menu, () => {
     placeMark();
     restoreNavigationFocus(doc.activeElement);
   });
-  resize?.observe(menu);
   function sync() {
     for (const { button, option } of options) {
       const label = button.getAttribute("aria-label") || button.textContent;
@@ -272,7 +272,7 @@ export function mountNavigation(doc, show, ctx) {
       syncPermissionTab();
     },
     stop() {
-      resize?.disconnect();
+      stopSize();
       sidebar?.removeEventListener("focusout", leavingNavigation);
       doc.removeEventListener("keydown", openMenu);
       doc.removeEventListener("keydown", takeBack, true);
@@ -292,7 +292,7 @@ export function mountNavigation(doc, show, ctx) {
     shortcutFailed(message) {
       // Global shortcut registration belongs only to the incoming session.
       if (view?.kind !== "incoming" || inWindow()) return;
-      shortcutFailure = { key: shortcutKey(current), notice: ctx.notify(message) };
+      shortcutFailure = { key: shortcutKey(current), notice: ctx.notify(message, { help: "regain" }) };
       updateSession();
     },
     shortcutRestored() { clearShortcutFailure(); updateSession(); },

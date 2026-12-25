@@ -10,7 +10,7 @@ import { preventRepeatedEnter } from "./lib/dom.js";
 import { mountFeedback } from "./lib/feedback.js";
 import { mountNotices } from "./lib/notices.js";
 import { mountSheet } from "./lib/sheet.js";
-import { mountHelp } from "./lib/help.js";
+import { mountHelp, NOTICE_HELP } from "./lib/help.js";
 import { mountMessages } from "./lib/messages.js";
 import { ongoingTransfers } from "./lib/sharing.js";
 import { guardRestarts } from "./lib/restart.js";
@@ -46,9 +46,10 @@ export async function start(doc = globalThis.document) {
 
   const settingsNav = doc.querySelector('[data-nav="settings"]');
   const pairingDialog = () => sections.devices?.querySelector('[role="dialog"]');
-  const notices = mountNotices(doc, sections, show, () => sections[currentPanel]);
+  const openHelp = name => help.open(name);
+  const notices = mountNotices(doc, sections, show, () => sections[currentPanel], openHelp);
   const sheet = mountSheet(doc, () => sections[currentPanel]);
-  const messages = mountMessages(doc, sheet, notices, show);
+  const messages = mountMessages(doc, sheet, notices, show, openHelp);
   const help = mountHelp(doc, sheet, () => ipc.waitForRead(ipc.invoke("help_text"), 5000));
   const mounted = {};
   const restarts = guardRestarts(doc, mounted, sections, notices.notify);
@@ -469,7 +470,7 @@ export async function start(doc = globalThis.document) {
         ? { panel: "onboarding", inputRoles: { source: true }, label: "System permissions" }
         : { panel: "settings", capture: true, label: "Input settings" });
       if (previous !== captureNotice) ctx.dismiss_notice(previous);
-    } else ctx.notify(msg);
+    } else ctx.notify(msg, { help: NOTICE_HELP[ev?.code] });
   });
   // Register before app_state emits startup notices, but an optional notice
   // listener must never leave the workspace waiting indefinitely.

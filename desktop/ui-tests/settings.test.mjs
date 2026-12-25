@@ -1543,6 +1543,7 @@ test("saved revision, bind failure and retry preserve unsaved edits in both noti
     const status = q(m, '[data-role="listener"]');
     const retry = q(m, '[data-action="retry-listener"]');
     assert.match(status.textContent, /24832.*25101.*Port is busy/);
+    assert.equal(q(m, '[data-get-help="listening"]').hidden, false);
 
     edit(m, "port", "25102");
     retry.click();
@@ -1555,6 +1556,7 @@ test("saved revision, bind failure and retry preserve unsaved edits in both noti
     m.panel.update({...m.raw.state, me: {...m.raw.state.me, port: 25101}, settings: {...old, port: 25101}, settings_rev: 3});
     assert.equal(retry.hidden, true);
     assert.equal(status.textContent, "Listening on port 25101.");
+    assert.equal(q(m, '[data-get-help="listening"]').hidden, true);
     assert.equal(field(m, "name").value, "Local draft");
     m.panel.unmount();
   }
@@ -2375,4 +2377,26 @@ test("Diagnostic results from a closed panel cannot change its status or start a
   copy.click();
   assert.equal(status.textContent, before);
   assert.equal(copies, 1);
+});
+
+test("Network shows this computer's addresses and Tailscale, and leads to a connection check", async () => {
+  const shown = [];
+  const raw = readRawFixtures();
+  raw.state.me.addresses = ["192.168.1.10", "10.0.0.4"];
+  raw.state.me.listening = true;
+  raw.state.me.tailscale = { state: "running", addresses: ["100.64.0.7"] };
+  const m = await open({ raw, ctx: { os: "windows", show: (...args) => shown.push(args) } });
+  m.panel.update(raw.state);
+  const page = q(m, '[data-page="network"]');
+  const listed = () => page.querySelectorAll("input").filter(i => i.hasAttribute("readonly")).map(i => i.value);
+  assert.deepEqual(listed(), [`192.168.1.10:${raw.state.me.port}`, `10.0.0.4:${raw.state.me.port}`]);
+  const tailscale = () => q(m, '[data-role="tailscale"]').textContent;
+  assert.equal(tailscale(), "Tailscale is running · 100.64.0.7");
+  q(m, '[data-action="check-address"]').click();
+  assert.deepEqual(shown, [["connect", { manual: true }]]);
+  // An address is only useful while this computer accepts connections.
+  m.panel.update({ ...raw.state, me: { ...raw.state.me, listening: false, tailscale: { state: "stopped", addresses: ["100.64.0.7"] } } });
+  assert.deepEqual(listed(), []);
+  assert.equal(tailscale(), "Tailscale is stopped or signed out");
+  m.panel.unmount();
 });

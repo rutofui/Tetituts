@@ -7,6 +7,13 @@ export function lanDiscovery(ctx) {
   return ctx.lanDiscovery ??= new EventTarget();
 }
 
+export const TS_TEXT = {
+  running: "Tailscale is running",
+  stopped: "Tailscale is stopped or signed out",
+  absent: "Tailscale was not found",
+  unknown: "Tailscale status is unknown",
+};
+
 export function localAddressList(doc, notify, toast = notify) {
   const h = element.bind(null, doc);
   const root = h("div", { class: "local-addresses" });

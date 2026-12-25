@@ -236,7 +236,7 @@ fn decode_pair_frame(frame: &[u8], review: bool) -> io::Result<(PairMsg, Option<
         Err(err) if review => {
             let (msg, request): (PairMsg, PairingRequest) =
                 proto::decode_limited(frame, MAX_PAIR_MSG_BYTES)?;
-            if msg != PairMsg::Confirm || (request.control && request.shared_pointer) {
+            if msg != PairMsg::Confirm || !request.is_consistent() {
                 return Err(err);
             }
             Ok((msg, Some(request)))
@@ -269,12 +269,33 @@ fn only_the_initiators_v2_confirm_can_carry_one_request() {
     assert!(decode_pair_frame(&frame, true).is_err());
     let wrong_msg = postcard::to_stdvec(&(PairMsg::ConfirmAck, request)).unwrap();
     assert!(decode_pair_frame(&wrong_msg, true).is_err());
-    let conflicting = PairingRequest {
-        shared_pointer: true,
+    let both_ways = PairingRequest {
+        files_return: true,
         ..request
     };
-    let wrong_modes = encode_pair_frame(&PairMsg::Confirm, Some(conflicting)).unwrap();
-    assert!(decode_pair_frame(&wrong_modes, true).is_err());
+    let frame = encode_pair_frame(&PairMsg::Confirm, Some(both_ways)).unwrap();
+    assert_eq!(
+        decode_pair_frame(&frame, true).unwrap(),
+        (PairMsg::Confirm, Some(both_ways))
+    );
+    for conflicting in [
+        PairingRequest {
+            shared_pointer: true,
+            ..request
+        },
+        // A return direction needs its own feature, not another one.
+        PairingRequest {
+            clipboard_return: true,
+            ..request
+        },
+        PairingRequest {
+            files_return: true,
+            ..PairingRequest::default()
+        },
+    ] {
+        let frame = encode_pair_frame(&PairMsg::Confirm, Some(conflicting)).unwrap();
+        assert!(decode_pair_frame(&frame, true).is_err());
+    }
 }
 
 /// Irama pengamat dialog: jeda antarpoll sekaligus kelambatan melayani `Send`/`Close`.

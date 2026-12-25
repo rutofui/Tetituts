@@ -7,11 +7,14 @@ export const HELP = Object.freeze({
   connect: "connect-two-computers",
   pairing: "pairing-codes-and-requests",
   offline: "a-computer-stays-offline-or-disconnects",
+  listening: "incoming-connections-cant-start",
   access: "access-and-saved-changes",
   control: "mouse-and-keyboard-control",
+  regain: "regain-control-of-this-computer",
   permissions: "system-permissions",
   transfers: "recover-a-file-transfer",
   conflicts: "a-name-already-exists",
+  edge: "send-at-a-screen-edge-on-windows",
   clipboard: "clipboard-sharing",
   displays: "switch-between-display-arrangements",
   experimental: "bluetooth-wayland-and-the-tray",
@@ -165,6 +168,35 @@ export function mountHelp(doc, sheet, read) {
     stop() { request++; entry?.removeEventListener("click", toggle); },
   };
 }
+
+// Engine notices that report a failure but have no screen of their own.
+export const NOTICE_HELP = Object.freeze({
+  belum_tersedia: "clipboard",
+  tidak_diizinkan: "clipboard",
+  bukan_pengendali: "clipboard",
+  peer_tidak_dikenal: "clipboard",
+  files_skipped: "transfers",
+  files_publish_unsupported: "transfers",
+  file_too_large: "transfers",
+  invalid_name: "transfers",
+  nothing_to_send: "transfers",
+  source_changed: "transfers",
+  transfer_queue_full: "transfers",
+  transfer_protocol_violation: "transfers",
+  files_no_permission: "access",
+  files_peer_offline: "offline",
+  pairing_tidak_tuntas: "pairing",
+  versi_tidak_cocok: "connect",
+  alamat_manual_penuh: "connect",
+  tautan_macet: "control",
+  lease_berakhir: "control",
+  remote_button_interrupted: "regain",
+  fokus_tidak_tersedia: "control",
+  capture_pemulihan: "control",
+  edge_failed: "control",
+  edge_send_failed: "edge",
+  gagal_simpan: "displays",
+});
 
 // The button used next to a failure. Panels can be mounted without the shell.
 export function helpButton(doc, ctx, name, about = "") {

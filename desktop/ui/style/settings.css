@@ -87,7 +87,8 @@ p.settings-error { margin: 0; }
 }
 .settings-form summary:hover { color: var(--ink); }
 .settings-learn { grid-column: 1 / -1; }
-.settings-page [data-action="open-connect"] { margin-top: 8px; }
+.settings-reach { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.settings-page [data-role="tailscale"] { margin-block: 12px 0; overflow-wrap: anywhere; }
 .settings-row [data-action="open-bluetooth"] { grid-column: 1 / -1; justify-self: start; margin-top: 4px; }
 .settings-log-actions { margin-block-start: 8px; }
 .settings-log-actions + [data-role="diagnostics-status"]:not(:empty) { margin-top: 6px; }

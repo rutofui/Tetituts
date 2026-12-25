@@ -1,5 +1,6 @@
 import { connectionIssue } from "../../lib/device-label.js";
 import { clipboardAccess, clipboardScope, routeName, sharingName } from "../../lib/sharing.js";
+import { helpButton } from "../../lib/help.js";
 import { errText, setAriaFlag, setText, shout, transferElements } from "./view.js";
 
 export function createClipboardSection(root, ctx, render) {
@@ -7,7 +8,9 @@ export function createClipboardSection(root, ctx, render) {
   let state = null;
   let dead = false;
   let peerSignature = null;
-  let clipMsg = "";
+  // `failure` is the message that reported one. The next message hides its help.
+  let clipMsg = "", failure = "";
+  const failed = message => failure = message;
   let blockedMsg = "";
   let pausing = null;
   let sendingClip = null;
@@ -22,6 +25,9 @@ export function createClipboardSection(root, ctx, render) {
     return toggleClipboard();
   }, { "data-fk": "c|pause" });
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
+  const clipFailure = helpButton(root.ownerDocument, ctx, "clipboard", "clipboard sharing");
+  clipFailure.setAttribute("data-fk", "c|help");
+  clipFailure.hidden = true;
   const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple computers, wherever your pointer is.");
   const clipHelp = h("details", { class: "clip-help" },
     text("summary", {}, "How sharing works"),
@@ -29,7 +35,7 @@ export function createClipboardSection(root, ctx, render) {
     text("p", {}, "After connecting, granting access or resuming, copy again or choose “Send clipboard” to share existing content. Files need separate file access and may follow the controlled computer."));
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
     h("div", { class: "transfer-head" }, title("tr-clip-judul", "clipboard", "Clipboard", { tabindex: "-1", "data-clipboard-title": "" }), pause),
-    h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipAuto),
+    h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipFailure, clipAuto),
     clipHelp, clipBox);
 
   function ingest(snapshot) {
@@ -66,7 +72,7 @@ export function createClipboardSection(root, ctx, render) {
         clipMsg = request.error || (request.on
           ? "Clipboard sharing is still on. Pause sharing before copying sensitive text."
           : "Clipboard sharing is still paused. Try resuming when you’re ready.");
-        if (root.hidden) ctx.notify?.(clipMsg);
+        if (root.hidden) ctx.notify?.(clipMsg, { help: "clipboard" });
       }
     } else if (wasBlocked && pausing?.finished) {
       const request = pausing;
@@ -121,7 +127,7 @@ export function createClipboardSection(root, ctx, render) {
       }
     } catch (e) {
       if (dead || pausing !== request) return;
-      request.error = `Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`;
+      request.error = failed(`Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`);
     }
     if (dead || pausing !== request) return;
     request.finished = true;
@@ -146,13 +152,13 @@ export function createClipboardSection(root, ctx, render) {
       if (message) clipMsg = message;
       render();
     };
-    request.timer = setTimeout(() => finish(`Sending the clipboard to ${name} was not confirmed. Check the destination before trying again.`), 8000);
+    request.timer = setTimeout(() => finish(failed(`Sending the clipboard to ${name} was not confirmed. Check the destination before trying again.`)), 8000);
     request.timer.unref?.();
     try {
       await ctx.ipc.invoke("clipboard_send", { peer, ...(session && { session }) });
       finish();
     } catch (e) {
-      finish(`Could not send the clipboard to ${name}. ${errText(e)}`);
+      finish(failed(`Could not send the clipboard to ${name}. ${errText(e)}`));
     }
   }
 
@@ -253,6 +259,8 @@ export function createClipboardSection(root, ctx, render) {
       rows.map(({ peer: p, name }) => [p.id, p.session, name, p.online, p.connecting, p.pending_pair, p.caps, p.my_perms, p.their_perms])]);
     if (sig !== peerSignature) blockedMsg = "";
     setText(clipLive, recovery?.message ?? (pending ? "Waiting for clipboard status…" : blockedMsg || clipMsg));
+    clipFailure.hidden = !(recovery || (!pending && !blockedMsg && clipMsg && clipMsg === failure) ||
+      (showOperation && ["unconfirmed", "timed_out", "too_large", "failed"].includes(cb.status)));
     if (sig === peerSignature) return;
     peerSignature = sig;
     clipBox.replaceChildren(...rows.map(({ peer, name }) => clipboardRow(peer, name, local, sig, pendingHint)));

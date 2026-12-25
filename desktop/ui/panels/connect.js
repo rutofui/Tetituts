@@ -6,7 +6,7 @@ import { listenerRecovery, resultListener } from "../lib/state.js";
 import { pairingProblem, pairingRequests, pairingRetryHint, pairingWindow } from "../lib/pairing.js";
 import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, bluetoothHint, localOs, matrixOs, renderSupportLabel, supportFor, supportNotice } from "../lib/support.js";
 import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
-import { candidatePages, createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
+import { candidatePages, createAddressPicker, lanDiscovery, localAddressList, TS_TEXT } from "../lib/discovery.js";
 
 export { DEFAULT_PORT, parseManual, preferredAddress, sortAddresses, validHost } from "../lib/addresses.js";
 export { lanDiscovery, localAddressList } from "../lib/discovery.js";
@@ -27,12 +27,6 @@ export function errorText(e) {
 }
 
 // ---- Tailscale ----
-const TS_TEXT = {
-  running: "Tailscale is running",
-  stopped: "Tailscale is stopped or signed out",
-  absent: "Tailscale was not found",
-  unknown: "Tailscale status is unknown",
-};
 const TS_ABSENT_ADVICE = "Install Tailscale from tailscale.com/download, then sign in to your Tailscale network.";
 const TS_EXPLAIN = "Tailscale is optional. Tetituts can connect directly over your local network. To use Tailscale, connect both computers to the same tailnet.";
 const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Computer identity" };

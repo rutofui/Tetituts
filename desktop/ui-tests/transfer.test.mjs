@@ -402,8 +402,9 @@ test("tawaran baru mengabari panel lain sekali dan mendahului konflik serta kont
   assert.match(notices[0].message, /Mac Mini.*Daftar\.pdf/);
   assert.deepEqual(notices[0].opts, { panel: "transfer", label: "View transfer", offer: newOffer.offer });
   const grid = m.root.querySelector('[class="transfer-grid"]');
-  assert.equal(grid.children[0].getAttribute("data-transfers"), "pending");
-  assert.equal(grid.children[0].querySelector('[id="tr-action-title"]').tagName, "H2");
+  const first = grid.children.find(node => !node.hidden && node.tagName === "SECTION");
+  assert.equal(first.getAttribute("data-transfers"), "pending");
+  assert.equal(first.querySelector('[id="tr-action-title"]').tagName, "H2");
   assert.equal(m.root.querySelector("[data-awaiting]").getAttribute("data-transfer"), newOffer.offer);
   m.root.hidden = false;
   s.transfers.push({ ...newOffer, offer: "dd".repeat(16) });
@@ -920,6 +921,26 @@ test("drop dari panel lain membuka tinjauan, satu tujuan pun tidak mengirim bila
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
 });
 
+test("a running transfer stays in view above decisions and leads to its row", () => withFocus(async () => {
+  const offer = n => String(n).repeat(32);
+  const running = { offer: offer(1), peer: PC, direction: "send", label: "video.mp4", done: 30, total: 120, state: { type: "running" } };
+  const waiting = { offer: offer(2), peer: PC, direction: "receive", label: "Photos", done: 0, total: 50, state: { type: "offered" }, answer_in_ms: 60000 };
+  const m = await open(s => { s.transfers = [waiting, running]; });
+  const line = m.root.querySelector('[data-action="running-summary"]');
+  assert.equal(line.hidden, false);
+  assert.match(txt(line), /Office PC.*25%/);
+  line.click();
+  assert.equal(m.doc.activeElement.getAttribute("data-transfer"), running.offer);
+  line.focus();
+  m.panel.update({ ...m.s, transfers: [waiting, { ...running, done: 60 }] });
+  assert.match(txt(line), /50%/);
+  assert.ok(m.doc.activeElement === line, "progress does not take the focus");
+  // Without a decision above it, the list itself is at the top.
+  m.panel.update({ ...m.s, transfers: [running] });
+  assert.equal(line.hidden, true);
+  assert.ok(!line.contains(m.doc.activeElement) && m.root.contains(m.doc.activeElement));
+}));
+
 test("pemilih berkas, pembatalan pemilih, dan kegagalan kirim mempertahankan draf", async () => {
   let choices = ["C:\\Dokumen\\tugas.txt"];
   let sent;
@@ -943,6 +964,10 @@ test("pemilih berkas, pembatalan pemilih, dan kegagalan kirim mempertahankan dra
   assert.deepEqual(sent, { peer: PC, relayed: false, paths: ["C:\\Dokumen\\tugas.txt"] });
   assert.match(txt(m.root), /Could not send files to Office PC.*Koneksi terputus/);
   assert.equal(review.hidden, false);
+  const help = m.root.querySelector('[data-get-help="transfers"]');
+  assert.equal(help.hidden, false);
+  one(review, /^Clear selection$/).click();
+  assert.equal(help.hidden, true, "help belongs to the failure");
 });
 
 test("Choose folder reviews the contents before sending and keeps the exact selected path", async t => {
@@ -1132,6 +1157,30 @@ test("clipboard pause, status, and labels", async () => {
 test("clipboard: asal dan penerima ditampilkan bila backend menyertakan (alur B -> C)", async () => {
   const m = await open((s) => { s.clipboard = { paused: false, status: "applied", origin: { device: X, name: "Laptop B" }, recipient: { device: PC, name: "PC C" } }; });
   assert.match(txt(m.root.querySelector("[data-clip-route]")), /From: Laptop B\. Recipient: PC C/);
+});
+
+test("a failed clipboard request offers help until the next one", async () => {
+  let fail = true;
+  const m = await open(s => { s.clipboard = { paused: false, status: "idle" }; }, {
+    clipboard_send: () => { if (fail) throw Error("Link closed"); },
+  });
+  const help = m.root.querySelector('[data-get-help="clipboard"]');
+  const send = () => m.root.querySelector(`[data-clip-peer="${PC}"]`).querySelectorAll("button").find(b => /Send clipboard/.test(b.textContent));
+  assert.equal(help.hidden, true);
+  send().click();
+  await tick();
+  assert.match(txt(m.root), /Could not send the clipboard.*Link closed/);
+  assert.equal(help.hidden, false);
+  fail = false;
+  send().click();
+  await tick();
+  assert.equal(help.hidden, true);
+  for (const status of ["timed_out", "unconfirmed", "failed", "too_large"]) {
+    m.panel.update({ ...m.s, clipboard: { paused: false, status } });
+    assert.equal(help.hidden, false, status);
+  }
+  m.panel.update({ ...m.s, clipboard: { paused: false, status: "applied" } });
+  assert.equal(help.hidden, true);
 });
 
 test("kirim clipboard saat Broadcast aktif: clipboard_send tanpa broadcast_stop", async () => {

@@ -18,7 +18,15 @@ use tetituts::engine::api::{hexid, DragNotice, EngineCommand, FileEdge, Reply};
 
 fn feedback<R: Runtime>(app: &AppHandle<R>, message: &str, offer: Option<String>) {
     if let Some(rt) = app.try_state::<Rt>() {
-        rt.notice("edge_send", message);
+        // A failure has no transfer to open in Sharing. The app offers help instead.
+        rt.notice(
+            if offer.is_some() {
+                "edge_send"
+            } else {
+                "edge_send_failed"
+            },
+            message,
+        );
     }
     // Keep file names and device names out of lock-screen notifications.
     let mut alert = app.notification().builder().title("Tetituts");
@@ -29,7 +37,7 @@ fn feedback<R: Runtime>(app: &AppHandle<R>, message: &str, offer: Option<String>
     } else if matches!(message, across::NO_MOVEMENT | across::INVALID_FOLDER) {
         alert = alert.body(message);
     } else {
-        alert = alert.body("Files were not sent. Check the destination, connection and file permissions in Devices.");
+        alert = alert.body("Files were not sent. Check the destination, the connection and the file access in Devices.");
     }
     if let Err(err) = alert.show() {
         eprintln!("Tetituts: edge notification unavailable: {err}");

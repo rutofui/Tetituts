@@ -667,6 +667,51 @@ test("setup places one computer through the editor and never touches a draft or 
   assert.equal(m.applies.length, 1);
 });
 
+test("a side can be chosen with several displays, and with other computers offline or unplaced", async t => {
+  const state = firstPair();
+  const [local, peer] = state.layout.doc.devices;
+  // A small portrait display on the left of this computer, and a second one
+  // to the right of the other computer.
+  local.monitors.push({ id: "a2", x: -135, y: 0, w: 50, h: 120 });
+  peer.monitors.push({ id: "b2", x: 67, y: -40, w: 40, h: 90 });
+  state.layout.detected = state.layout.doc.devices.map(detectedGroup);
+  const C = "c".repeat(64), D = "d".repeat(64);
+  const offline = { device: C, x: 0, y: -200, monitors: [{ id: "c", x: 0, y: 0, w: 60, h: 51 }] };
+  state.layout.doc.devices.push(offline);
+  state.layout.doc.unplaced.push(D);
+  state.peers.push({ id: C, name: "Old laptop", online: false }, { id: D, name: "Spare", online: false });
+  const m = await boot({ reply: state.layout, state });
+  t.after(() => m.panel.unmount());
+  const at = (id, name) => ["x", "y", "w", "h"].map(k => Number(card(m.root, id, name).getAttribute("data-" + k)));
+  const before = [at("self", "a"), at("self", "a2"), at(C, "c")];
+  const choices = m.panel.sideChoices(B);
+  assert.equal(choices.side, "right");
+  assert.ok(choices.sides.every(s => !s.taken));
+
+  assert.equal(await m.panel.placeDevice(B, "left"), true);
+  const [x, y, w, h] = at(B, "b2"), [px, py, , ph] = at("self", "a2");
+  assert.equal(x + w, px, "the outer displays share an edge");
+  assert.equal(y + Math.trunc((h - ph) / 2), py, "and their centres line up");
+  assert.equal(at(B, "b")[0] + at(B, "b")[2], x, "displays of one computer stay together");
+  assert.deepEqual([at("self", "a"), at("self", "a2"), at(C, "c")], before);
+  assert.equal(m.panel.sideChoices(B).side, "left");
+  assert.deepEqual(m.applies[0].doc.devices[2], offline);
+  assert.deepEqual(m.applies[0].doc.unplaced, [D]);
+});
+
+test("a side covered by an offline computer is not offered", async t => {
+  const state = firstPair();
+  const C = "c".repeat(64);
+  state.layout.doc.devices.push({ device: C, x: -60, y: 0, monitors: [{ id: "c", x: 0, y: 0, w: 60, h: 90 }] });
+  state.peers.push({ id: C, name: "Old laptop", online: false });
+  const m = await boot({ reply: state.layout, state });
+  t.after(() => m.panel.unmount());
+  const taken = Object.fromEntries(m.panel.sideChoices(B).sides.map(s => [s.side, s.taken]));
+  assert.deepEqual(taken, { left: "Old laptop", right: null, above: null, below: null });
+  assert.equal(await m.panel.placeDevice(B, "left"), false);
+  assert.equal(m.applies.length, 0);
+});
+
 test("setup reports a position that could not be saved and keeps it as a draft", async t => {
   const state = firstPair();
   const m = await boot({ reply: state.layout, state, handlers: { layout_apply: () => { throw { code: "x", message: "Disk full" }; } } });
@@ -677,7 +722,7 @@ test("setup reports a position that could not be saved and keeps it as a draft",
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "false");
 });
 
-test("quick placement requires a confirmed online pair with two unambiguous detected screens", async t => {
+test("quick placement requires a confirmed online pair whose drawn displays match the detected ones", async t => {
   const state = firstPair();
   const m = await boot({ reply: state.layout, state });
   t.after(() => m.panel.unmount());
@@ -689,7 +734,7 @@ test("quick placement requires a confirmed online pair with two unambiguous dete
     s => { s.layout.detected.pop(); },
     s => { s.layout.detected[1].monitors.push({ id: "extra", x: 60, y: 0, w: 200, h: 100, scale_milli: 1000, primary: false }); },
     s => { s.layout.detected[0].monitors[0].id = "changed"; },
-    s => { s.layout.doc.unplaced.push("d".repeat(64)); },
+    s => { s.layout.doc.unplaced.push(B); },
     s => { s.layout.doc.unplaced_monitors.push({ device: B, id: "old" }); },
     s => { s.layout.conflicts.push({ type: "device_unplaced", device: "e".repeat(64) }); },
   ]) {

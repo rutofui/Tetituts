@@ -3,6 +3,7 @@ import { isComposingKey } from "../lib/keyboard.js";
 import { resultListener } from "../lib/state.js";
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
 import { placeCaptions, widen } from "../lib/captions.js";
+import { watchSize } from "../lib/resize.js";
 import { displayIndex } from "../lib/displays.js";
 import { routeScreens, validLayout, validPreview } from "../lib/layout-validation.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
@@ -151,7 +152,7 @@ export function mount(root, ctx) {
     if (dead) return;
     const text = e?.message ?? String(e);
     say(text, true);
-    ctx.notify(text);
+    ctx.notify(text, { help: "displays" });
   };
 
   const peer = (id) => st?.peers?.find((p) => p.id === id);
@@ -167,40 +168,57 @@ export function mount(root, ctx) {
   const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
-  // With several computers, placement always acts on the selected one.
-  // Both ends need a single screen that matches the current hardware.
+  const devicesOf = groups => groups.map(d => deviceKey(d.device ?? d));
+  // A computer can be placed by choosing a side once its drawn displays match
+  // the connected ones. Several displays move and count as one group.
+  function wholeGroup(rects, device) {
+    const list = active.detected.find(d => deviceKey(d.device) === deviceKey(device))?.monitors ?? [];
+    const drawn = rects.filter(r => r.device === device);
+    return drawn.length > 0 && drawn.length === list.length && drawn.every(r => r.w > 0 && r.h > 0 &&
+      list.some(m => m.id === r.id && m.w === r.w && m.h === r.h)) ? drawn : null;
+  }
+  const SIDES = {
+    left: (l, o) => o.x + o.w === l.x, right: (l, o) => o.x === l.x + l.w,
+    above: (l, o) => o.y + o.h === l.y, below: (l, o) => o.y === l.y + l.h,
+  };
+  const beside = side => side === "left" || side === "right";
+  // The side on which two groups touch, or "" when they do not touch or touch
+  // on more than one side.
+  function touchingSide(local, other) {
+    const sides = Object.keys(SIDES).filter(side => local.some(l => other.some(o => SIDES[side](l, o) && (beside(side)
+      ? o.y < l.y + l.h && l.y < o.y + o.h : o.x < l.x + l.w && l.x < o.x + o.w))));
+    return sides.length === 1 ? sides[0] : "";
+  }
+  // With several computers, placement always acts on the selected one. Other
+  // computers may be offline or still unplaced. They only take up room.
   // This describes the draft's geometry. Crossing routes still come from the engine.
   function screenPair(rects, id = draft.devices.length === 2 ? null : selected) {
     if (!loaded || !st?.me?.id || incoming || active.conflicts.length || shown.conflicts.length ||
-        !baseDetected || active.detected.length !== draft.devices.length || draft.devices.length < 2 ||
-        draft.unplaced.length || draft.unplaced_monitors.length) return null;
-    const local = rects.find(r => deviceKey(r.device) === "self");
-    const other = rects.find(r => deviceKey(r.device) !== "self" && (id == null || r.device === id));
-    const remote = other && peer(other.device);
+        !baseDetected || draft.devices.length < 2) return null;
+    const local = rects.find(r => deviceKey(r.device) === "self")?.device;
+    const device = rects.find(r => deviceKey(r.device) !== "self" && (id == null || r.device === id))?.device;
+    const remote = device && peer(device);
     if (!local || !remote?.online || remote.pending_pair) return null;
-    for (const r of [local, other]) {
-      if (rects.filter(item => item.device === r.device).length !== 1) return null;
-      const list = active.detected.find(d => deviceKey(d.device) === deviceKey(r.device))?.monitors;
-      if (list?.length !== 1 || list[0].id !== r.id || list[0].w !== r.w || list[0].h !== r.h ||
-          r.w <= 0 || r.h <= 0) return null;
-    }
-    let side = "";
-    if (other.y < local.y + local.h && local.y < other.y + other.h) {
-      if (other.x + other.w === local.x) side = "left";
-      if (other.x === local.x + local.w) side = "right";
-    } else if (other.x < local.x + local.w && local.x < other.x + other.w) {
-      if (other.y + other.h === local.y) side = "above";
-      if (other.y === local.y + local.h) side = "below";
-    }
-    return { local, other, side, rects };
+    const waiting = devicesOf([...draft.unplaced, ...draft.unplaced_monitors]);
+    if (waiting.includes("self") || waiting.includes(deviceKey(device))) return null;
+    const here = wholeGroup(rects, local), there = wholeGroup(rects, device);
+    return here && there && { device, local: here, other: there, side: touchingSide(here, there), rects };
   }
-  function placement({ local, other, side: current, rects }, side) {
-    if (side === current) return other; // Preserve custom offsets on the current edge.
-    const x = local.x + (side === "left" ? -other.w : side === "right" ? local.w : Math.trunc((local.w - other.w) / 2));
-    const y = local.y + (side === "above" ? -other.h : side === "below" ? local.h : Math.trunc((local.h - other.h) / 2));
-    const target = { ...other, x, y };
-    const occupied = rects.find(r => r.device !== other.device && overlap(r, target));
-    return { x, y, occupied };
+  // Join the outer edges of both groups, centred on the displays that touch.
+  function placement({ device, local, other, side: current, rects }, side) {
+    if (side === current) return { dx: 0, dy: 0 }; // Preserve custom offsets on the current edge.
+    const from = bounds(local), to = bounds(other);
+    const outer = (list, box, edge) => list.find(r => SIDES[edge](r, {
+      x: edge === "right" ? box.x + box.w : box.x, y: edge === "below" ? box.y + box.h : box.y, w: 0, h: 0 }));
+    const opposite = { left: "right", right: "left", above: "below", below: "above" };
+    const a = outer(local, from, side), b = outer(other, to, opposite[side]);
+    const dx = side === "left" ? from.x - to.x - to.w : side === "right" ? from.x + from.w - to.x
+      : a.x + Math.trunc((a.w - b.w) / 2) - b.x;
+    const dy = side === "above" ? from.y - to.y - to.h : side === "below" ? from.y + from.h - to.y
+      : a.y + Math.trunc((a.h - b.h) / 2) - b.y;
+    const target = other.map(r => ({ ...r, x: r.x + dx, y: r.y + dy }));
+    const occupied = rects.find(r => r.device !== device && target.some(t => overlap(r, t)));
+    return { dx, dy, occupied };
   }
   function updatePosition(rects) {
     // Showing a new row during a drag would change the projection under the pointer.
@@ -213,7 +231,7 @@ export function mount(root, ctx) {
     position.hidden = !pair;
     if (restoreFocus) (incoming ? bCancel : bAuto).focus?.();
     if (!pair) return;
-    const label = `Where is ${nameOf(pair.other.device)} relative to this computer?`;
+    const label = `Where is ${nameOf(pair.device)} relative to this computer?`;
     if (positionLabel.textContent !== label) positionLabel.textContent = label;
     for (const { side, b } of positions) {
       const { occupied } = placement(pair, side);
@@ -246,11 +264,10 @@ export function mount(root, ctx) {
     const pair = sidePair(id);
     if (!pair) return false;
     if (pair.side === side) return true;
-    const { other } = pair;
-    const { x, y, occupied } = placement(pair, side);
+    const { dx, dy, occupied } = placement(pair, side);
     if (occupied) return false;
-    selectGroup(other.device);
-    setDraft(shift(draft, other.device, x - other.x, y - other.y));
+    selectGroup(pair.device);
+    setDraft(shift(draft, pair.device, dx, dy));
     await apply(active.doc, baseDetected);
     return !dead && !dirty() && !incoming;
   }
@@ -258,11 +275,10 @@ export function mount(root, ctx) {
     if (dead || busy || drag) return;
     const pair = screenPair(rectsNow());
     if (!pair || pair.side === side) return;
-    const { other } = pair;
-    const { x, y, occupied } = placement(pair, side);
+    const { dx, dy, occupied } = placement(pair, side);
     if (occupied) return say(`${nameOf(occupied.device)} is already there. Choose another side or drag the display to a free spot.`, true);
-    selectGroup(other.device);
-    setDraft(shift(draft, other.device, x - other.x, y - other.y));
+    selectGroup(pair.device);
+    setDraft(shift(draft, pair.device, dx, dy));
     sayDraft();
   }
   function selectGroup(id, rects = rectsNow()) {
@@ -1259,10 +1275,9 @@ export function mount(root, ctx) {
   });
 
   render();
-  const resize = globalThis.ResizeObserver && new ResizeObserver(() => {
+  const stopSize = watchSize(map, () => {
     if (!dead && map.clientWidth && !drag) render();
   });
-  resize?.observe(map);
   async function loadInitial() {
     if (dead || loaded || bLoad.hasAttribute("aria-busy")) return;
     bLoad.setAttribute("aria-busy", "true");
@@ -1343,7 +1358,7 @@ export function mount(root, ctx) {
       invalidatePreviews();
       clearHistory();
       cardNodes.clear();
-      resize?.disconnect();
+      stopSize();
       previews.stop();
       dom.removeEventListener("keydown", onKey);
       root.replaceChildren();

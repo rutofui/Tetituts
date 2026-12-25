@@ -6,6 +6,16 @@
 .transfer-grid section { overflow-wrap: anywhere; }
 .transfer-grid [data-transfers] { grid-column: 1 / -1; }
 .transfer-grid [data-transfers="pending"] { border-color: var(--fill); }
+.transfer-grid .transfer-running {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  min-width: 0;
+  color: var(--link);
+  text-align: start;
+}
+.transfer-running > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .transfer-grid .transfer-head, .transfer-grid .file-drop {
   display: flex;
   align-items: center;

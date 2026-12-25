@@ -248,7 +248,11 @@ export async function runUiSelfTest(env) {
           const payload = { paths: ["/tmp/Résumé #1.txt"], position };
           ipc.emit("tauri://drag-enter", payload);
           ipc.emit("tauri://drag-over", { position });
-          if (!target.hasAttribute("data-file-hover")) throw new Error(`Drop missed ${panel} recipient at ${factor}x`);
+          if (!target.hasAttribute("data-file-hover")) {
+            const hit = doc.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            const widths = { outer: win.outerWidth, inner: win.innerWidth, visual: win.visualViewport?.width, height: win.innerHeight };
+            throw new Error(`Drop missed ${panel} recipient at ${factor}x. Target ${JSON.stringify(box)}, window ${JSON.stringify(widths)}, found ${hit?.outerHTML.slice(0, 160)}`);
+          }
           ipc.emit("tauri://drag-drop", payload);
           await tick();
           if (review.hidden || !review.textContent.includes(peer.name) || !review.textContent.includes("Résumé #1.txt")
@@ -639,7 +643,8 @@ export async function runUiSelfTest(env) {
       }
       const dlg = doc.querySelector('[role="dialog"]');
       if (initiator) {
-        for (const key of ["control", "text", "files"]) dlg.querySelector(`[data-preset="${key}"]`).click();
+        for (const key of ["control", "text"]) dlg.querySelector(`[data-preset="${key}"]`).click();
+        dlg.querySelector('[data-both="files"]').click(); // Selects files as well.
       }
       const accept = dlg.querySelector('[data-action="pair-accept"]');
       const controls = [...dlg.querySelectorAll("[data-dperm]")];

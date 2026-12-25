@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 ## [Unreleased]
 
 ### Added
-- **Help inside the app.** **Get help** next to a problem opens the matching part of the troubleshooting guide. It works offline and matches the installed version. Browse all topics from the same panel.
+- **Help inside the app.** **Get help** next to a problem or in a message opens the matching part of the troubleshooting guide. It works offline and matches the installed version. Browse all topics from the same panel.
 - **Record shortcut.** Press the new return shortcut in **Settings → Mouse & keyboard** instead of building it from lists. Tetituts refuses combinations that type text or that apps and the system often use.
 - **Theme.** Choose System, Light or Dark in **Settings → General**. Title bars and menus follow the choice.
 - **Menu shortcuts.** Press Ctrl+1 to Ctrl+4 to open Workspace, Sharing, Broadcast and Settings, or Ctrl+comma for Settings. On a Mac, use Cmd.
@@ -15,9 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Recent messages.** Reopen a message after it has left the screen.
 
 ### Changed
-- **Connect a computer** is now one page. Open it on both computers, select **Connect** on one of them and compare the code. Opening it also accepts requests for 60 seconds. Connecting by address, over Tailscale and over Bluetooth moved there from Settings.
-- **Pairing** has two steps. First compare the code, then choose what to share. **Pair without access** saves the computer without sharing anything.
-- **After pairing,** Tetituts asks which side the other computer is on before you try the pointer.
+- **Connect a computer** is now one page. Open it on both computers, select **Connect** on one of them and compare the code. Opening it also accepts requests for 60 seconds. Connecting by address, over Tailscale and over Bluetooth moved there from Settings. **Settings → Network** still lists this computer’s addresses.
+- **Pairing** has two steps. First compare the code, then choose what to share. **Pair without access** saves the computer without sharing anything. Select **Both ways** to allow clipboard text or files in both directions at once.
+- **After pairing,** Tetituts asks which side the other computer is on before you try the pointer. This also works with several displays and while another saved computer is offline.
 - **Devices** opens one computer at a time. Its page shows access in both directions, including what the other computer still has to allow. Keyboard, connection and file options stay closed and summarize what is on.
 - **Settings** save each switch and list at once. The computer name, connection port and return shortcut have their own **Save** and **Cancel**.
 - **Consistent wording.** The app says computer, access and shared pointer throughout. Error messages name the page and the control to use.

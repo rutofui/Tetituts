@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 const REPO = path.resolve(UI_DIR, "../..");
 const read = file => fs.readFileSync(path.join(REPO, file), "utf8");
 const GUIDE = read("docs/troubleshooting.md");
-const { HELP, anchor, findHelp, parseHelp } = await lib("help");
+const { HELP, NOTICE_HELP, anchor, findHelp, parseHelp } = await lib("help");
 const topics = parseHelp(GUIDE);
 
 const files = (dir, ext) => fs.readdirSync(dir, { recursive: true }).map(String).filter(f => f.endsWith(ext)).map(f => path.join(dir, f));
@@ -21,6 +21,66 @@ test("every Get help button opens a heading that exists", () => {
     .flatMap(m => [...m[1].matchAll(/"([a-z]+)"/g)].map(x => x[1])).filter(name => name !== "failed");
   assert.ok(used.length >= 8, `found ${used.length} buttons`);
   for (const name of used) assert.ok(Object.hasOwn(HELP, name), `unknown topic ${name}`);
+});
+
+// Every code that production Rust code can put in a notice, by name or by value.
+function noticeCodes() {
+  const sources = ["src", "desktop/src"].flatMap(dir => files(path.join(REPO, dir), ".rs"))
+    .filter(file => !/[\\/](?:testkit|tests|bin)[\\/]|[\\/](?:it_\w+|\w*tests?|testkit)\.rs$/.test(file))
+    .map(file => fs.readFileSync(file, "utf8").replaceAll("\r", "").split(/#\[cfg\(test\)\]\nmod /)[0]);
+  const named = new Map(sources.flatMap(text => [...text.matchAll(/pub const (\w+): &str = "(\w+)"/g)].map(m => [m[1], m[2]])));
+  const codes = new Set();
+  for (const text of sources) {
+    const places = [
+      /\bnotice\(\s*(?:"(\w+)"|(?:\w+::)*([A-Z_]+)\b)/g, /Notice \{\s*code: (?:"(\w+)"|(?:\w+::)*([A-Z_]+)\b)/g,
+      // Codes that a table or a condition chooses, and those kept until the window opens.
+      /=>\s*(?:Some\()?\(\s*()(?:codes|notice)::([A-Z_]+),/g, /notices[^;]{0,120}?\.push\(\(\s*(?:"(\w+)"|([A-Z_]+))/g,
+      /\bnotice\(\s*if [^{]*\{\s*"(\w+)"/g, /\bnotice\(\s*if [^{]*\{[^}]*\} else \{\s*"(\w+)"/g,
+    ];
+    for (const place of places) for (const [, value, name] of text.matchAll(place)) codes.add(value || (named.get(name) ?? name));
+  }
+  return codes;
+}
+
+test("every notice leads to help or to a screen of its own, and the log knows its code", () => {
+  const codes = noticeCodes();
+  for (const code of ["lease_berakhir", "bukan_pengendali", "transfer_queue_full", "edge_send", "edge_send_failed", "profile_layout", "ble"])
+    assert.ok(codes.has(code), `${code} was not found in the source`);
+  const app = read("desktop/ui/app.js");
+  const log = read("src/engine/diagnostics.rs");
+  for (const code of codes) {
+    assert.ok(NOTICE_HELP[code] || app.includes(`"${code}"`), `${code} has no help`);
+    assert.ok(log.includes(`"${code}",`), `the local log records ${code} as unknown`);
+  }
+  for (const [code, name] of Object.entries(NOTICE_HELP)) {
+    assert.ok(Object.hasOwn(HELP, name), `${code} → ${name}`);
+    assert.ok(codes.has(code), `${code} is never sent`);
+  }
+});
+
+test("a failure notice opens its topic, also later from the list", async () => {
+  const { doc, app, ipc, stop } = await startApp();
+  try {
+    const notice = doc.querySelector("[data-notice]");
+    const help = () => notice.querySelector("[data-get-help]");
+    app.ctx.notify("Saved.");
+    assert.ok(!help(), "only failures offer help");
+    ipc.emit(ipc.EVENTS.notice, { code: "tautan_macet", message: "Control ended because the connection stalled." });
+    assert.equal(help().getAttribute("data-get-help"), "control");
+    help().click();
+    await settle(); await settle();
+    assert.equal(sheet(doc).querySelector("h2").textContent, "Help");
+    doc.querySelector("[data-messages]").click();
+    assert.equal(sheet(doc).querySelectorAll("[data-get-help]").length, 1);
+    // A screen that explains the failure itself stays the only destination.
+    ipc.emit(ipc.EVENTS.notice, { code: "profile_layout", message: "The layout could not be read." });
+    assert.ok(!help() && notice.querySelector('[data-action="notice-open"]'));
+    // A file request at the screen edge opens Sharing. Without a request there is only help.
+    ipc.emit(ipc.EVENTS.notice, { code: "edge_send", message: "Requested transfer of 1 item to Office PC." });
+    assert.ok(!help());
+    ipc.emit(ipc.EVENTS.notice, { code: "edge_send_failed", message: "Could not start this transfer." });
+    assert.equal(help().getAttribute("data-get-help"), "edge");
+  } finally { stop(); }
 });
 
 test("links to the guide and inside it have a target", () => {

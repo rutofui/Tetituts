@@ -29,8 +29,8 @@ A has the keyboard or files you want to use. B receives input, text or file offe
 1. Select **Connect a computer** on both computers. Each one can then receive a request for 60 seconds.
 2. On A, select **Connect** next to B’s name. Doing this on one side is enough.
 3. Compare the six digits on both screens. Select **Codes match** only if they are the same. If they differ, or you didn’t expect the request, select **Codes don’t match**.
-4. On A, choose what to share with B. You can combine **Mouse & keyboard**, **Clipboard** and **Files**. The arrows show that text and files go from A to B. Select **Allow and pair**.
-5. On B, review A’s request, clear anything you don’t want to allow and select **Allow and pair**.
+4. On A, choose what to share with B. You can combine **Mouse & keyboard**, **Clipboard** and **Files**. The arrows show that text and files go from A to B. Select **Both ways** next to **Clipboard** or **Files** if B may also send to A. Then select **Allow and pair**.
+5. On B, select what you want to allow from A’s request. **Requested both ways** means that A also accepts text or files from B. Select **Both ways** to share them, then select **Allow and pair**.
 6. If you chose **Mouse & keyboard**, tell A which side B is on. Then follow the highlighted edge across and back. [Mouse and keyboard](#mouse-and-keyboard)
 
 Nothing is shared until both people confirm. To pair without sharing anything, select **Pair without access**. To stop, select **Decline**. Each person has up to two minutes to decide, and the dialog shows the time left.

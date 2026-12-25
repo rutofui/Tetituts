@@ -3,6 +3,7 @@ import { isSinglePress } from "../lib/keyboard.js";
 import { captureFailed, controlReason, macInputNeeds, macInputProgress, macInputRoles, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
   sharedCrossingReason, SHARED_START, showControl, waylandCaptureReason, waylandEdgeHint } from "../lib/control.js";
 import { placeCaptions, widen } from "../lib/captions.js";
+import { watchSize } from "../lib/resize.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
@@ -218,8 +219,7 @@ export function mount(root, ctx) {
     const placed = stations.filter(x => x.placed);
     placeCaptions(captions, placed.map(x => x.key), placed.map(({ id }) => spans?.get(id)), width);
   }
-  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(size) : null;
-  observer?.observe(art);
+  const stopSize = watchSize(art, size);
 
   function buildMap(rects, peers) {
     stopDeviceKeys?.();
@@ -473,7 +473,7 @@ export function mount(root, ctx) {
       clearTimeout(pairingTimer);
       requests.stop();
       stopDeviceKeys?.();
-      observer?.disconnect();
+      stopSize();
       root.replaceChildren();
     },
   };

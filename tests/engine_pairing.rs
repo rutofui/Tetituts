@@ -486,10 +486,13 @@ fn combined_request_needs_receiver_consent_and_preserves_local_choices() {
         clipboard: true,
         files: true,
         shared_pointer: false,
+        clipboard_return: false,
+        files_return: true,
     };
     let grants = Perms {
         clip_read: true,
         files_send: true,
+        files_receive: true,
         ..Perms::default()
     };
     guest.call_ok(Cmd::ConfirmPairing {
@@ -697,6 +700,42 @@ fn inconsistent_requests_are_rejected_without_blocking_manual_pairing() {
             },
             control(),
             true,
+        ),
+        // Both directions need both grants here, and the request must say so.
+        submit(
+            PairingRequest {
+                files: true,
+                files_return: true,
+                ..none
+            },
+            Perms {
+                files_send: true,
+                ..Perms::default()
+            },
+            false,
+        ),
+        submit(
+            PairingRequest {
+                clipboard: true,
+                ..none
+            },
+            Perms {
+                clip_read: true,
+                clip_write: true,
+                ..Perms::default()
+            },
+            false,
+        ),
+        submit(
+            PairingRequest {
+                files_return: true,
+                ..none
+            },
+            Perms {
+                files_receive: true,
+                ..Perms::default()
+            },
+            false,
         ),
     ] {
         assert_eq!(

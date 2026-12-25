@@ -2,8 +2,9 @@ import { liveError, liveStatus } from "../../lib/dom.js";
 import { isComposingKey, isSinglePress } from "../../lib/keyboard.js";
 import {
   PAIR_ACCESS_CHANGED, PERMS, allPerms, editPairingPermission,
-  pairingChoices, pairingComparison, pairingDecision, pairingEventActive, pairingProblem, pairingRequest, pairingRequested, pairingSelected,
-  pairingSummary, pairingWindow, retirePairing, reviewPairingRequest, togglePairingChoice, declineUnseen, rejectArgs,
+  pairingBothWays, pairingChoices, pairingComparison, pairingDecision, pairingEventActive, pairingProblem, pairingRequest, pairingRequested,
+  pairingReturnRequested, pairingSelected, pairingSummary, pairingWindow, retirePairing, reviewPairingRequest, togglePairingBothWays,
+  togglePairingChoice, declineUnseen, rejectArgs,
 } from "../../lib/pairing.js";
 import { sessionOs } from "../../lib/support.js";
 
@@ -111,6 +112,12 @@ export function createPairingDialog(root, ctx, view, {
     for (const option of d.box.querySelectorAll("[data-preset]")) {
       option.setAttribute("aria-pressed", String(pairingSelected(d, option.getAttribute("data-preset"))));
       option.disabled = !!d.sent || d.waiting;
+    }
+    for (const { key, button, arrow } of d.both ?? []) {
+      const on = pairingBothWays(d, key);
+      button.setAttribute("aria-pressed", String(on));
+      button.disabled = !!d.sent || d.waiting;
+      arrow.textContent = on ? "↔" : "→";
     }
     for (const input of d.box.querySelectorAll("[data-dperm]")) {
       input.disabled = !!d.sent || d.waiting;
@@ -269,6 +276,7 @@ export function createPairingDialog(root, ctx, view, {
     const mine = own && own !== d.name ? own : "This computer";
     const [from, to] = d.initiator ? [mine, who] : [who, mine];
     const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-dlg-title" });
+    d.both = [];
     for (const [key, label] of pairingChoices) {
       if (key === "shared" && sessionOs(getState()?.backends, ctx.os) === "linux") continue;
       // For a new receiver show only requested features. On a repeat pairing
@@ -283,11 +291,28 @@ export function createPairingDialog(root, ctx, view, {
       const text = el("span", { class: "dev-goal" });
       text.append(el("strong", {}, label));
       choice.append(text);
-      if (requested) choice.append(el("span", { class: "ui-badge" }, "Requested"));
+      const returns = pairingReturnRequested(d, key);
+      const asked = returns ? "Requested both ways" : "Requested";
+      if (requested) choice.append(el("span", { class: "ui-badge" }, asked));
       if (key !== "shared") {
-        text.append(el("span", {}, `${from} → ${to}`));
-        choice.setAttribute("aria-label", `${label} from ${from} to ${to}${requested ? ", requested" : ""}`);
-        goals.append(choice);
+        const arrow = el("span", {}, "→");
+        const way = el("span");
+        way.append(el("span", {}, `${from} `), arrow, el("span", {}, ` ${to}`));
+        text.append(way);
+        choice.setAttribute("aria-label", `${label} from ${from} to ${to}${requested ? `, ${asked.toLowerCase()}` : ""}`);
+        if (key === "control") {
+          goals.append(choice);
+          continue;
+        }
+        const button = btn("pair-both", "Both ways", () => {
+          if (d.sent || d.waiting || d !== dlg) return;
+          togglePairingBothWays(d, key);
+          updateChoices(d);
+        }, { "data-both": key, "aria-label": `Both ways, ${label} also from ${to} to ${from}` });
+        d.both.push({ key, button, arrow });
+        const line = el("div", { class: "dev-goal-line" });
+        line.append(choice, button);
+        goals.append(line);
         continue;
       }
       // Leave requested access visible for the reviewer. Only collapse the
@@ -317,7 +342,7 @@ export function createPairingDialog(root, ctx, view, {
           ? (d.unsupportedShared ? "You can still pair without access." : `${who} asked to pair without access.`)
           : `${who} asked for this. Select only what you want to allow.`;
       } else if (d.coordinated && d.initiator) {
-        hint = `Select what to use with ${who}. The arrow shows the direction. The other person reviews it next.`;
+        hint = `Select what to use with ${who}. The arrow shows the direction. Select “Both ways” to also allow the other direction. The other person reviews it next.`;
       }
       box.append(el("p", { class: "dev-hint", "data-role": "pair-hint", id: "dev-pair-hint" }, hint), goals);
       if (d.alternate) box.append(d.alternate);
@@ -375,7 +400,7 @@ export function createPairingDialog(root, ctx, view, {
     const timer = !accept && ctx.pairRequests?.workspace && setTimeout(() => {
       if (isDead() || pendingAnswer !== args) return;
       pendingAnswer = null;
-      if (pairing.recoverDecline(d.attempt)) sayError("Couldn’t confirm the decline. Check whether pairing is still open.");
+      if (pairing.recoverDecline(d.attempt)) sayError("Couldn’t confirm the decline. Check whether pairing is still open.", { help: "pairing" });
     }, 5000);
     timer?.unref?.();
     try {
@@ -395,13 +420,13 @@ export function createPairingDialog(root, ctx, view, {
         // if the result event was lost or arrives after the command reply.
         retirePairing(ctx, d.attempt);
         if (dlg === d) closeDialog();
-        sayError("Saved access changed. Pair again to review the current access.");
+        sayError("Saved access changed. Pair again to review the current access.", { help: "pairing" });
         return;
       }
       const message = commandError(e);
       if (!accept) {
-        if (pairing.recoverDecline(d.attempt)) return sayError("Couldn’t confirm the decline. Check whether pairing is still open.");
-        return sayError(message);
+        if (pairing.recoverDecline(d.attempt)) return sayError("Couldn’t confirm the decline. Check whether pairing is still open.", { help: "pairing" });
+        return sayError(message, { help: "pairing" });
       }
       // Close can precede a failed IPC reply. Restore the original dialog,
       // including deselected suggestions, without submitting a second time.
@@ -572,7 +597,7 @@ export function createPairingDialog(root, ctx, view, {
       else if (ev.why === "access_changed") say(PAIR_ACCESS_CHANGED, endpoint);
       else {
         const address = endpoint?.type === "ip" ? endpoint.value : null;
-        sayError(pairingProblem(ev.why, address).message, { panel: "devices" }, endpoint);
+        sayError(pairingProblem(ev.why, address).message, { panel: "devices", help: "pairing" }, endpoint);
       }
     }
   }

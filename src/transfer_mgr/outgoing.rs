@@ -101,7 +101,10 @@ impl TransferMgr {
             .count();
         let slot = self.has_slot((purpose == Purpose::Clipboard).then_some(offer));
         if !slot && queued >= MAX_QUEUED {
-            out.push(notice("transfer_queue_full", "Antrean transfer penuh."));
+            out.push(notice(
+                "transfer_queue_full",
+                "Too many transfers are waiting. Wait for one to finish, then send the files again.",
+            ));
             return out;
         }
         let label = label_of(&paths, |path| {

@@ -638,7 +638,7 @@ pub fn start<R: tauri::Runtime>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((
-                    "edge_send",
+                    "edge_send_failed",
                     format!("Screen edge transfer unavailable: {err}"),
                 )),
         }

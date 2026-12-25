@@ -278,19 +278,22 @@
 }
 .dev-pair-compare p { margin: 4px 0 0; }
 .dev-goals { display: grid; gap: 6px; margin: 8px 0; }
-.dev-dialog [data-preset] {
+.dev-goal-line { display: flex; flex-wrap: wrap; gap: 6px; }
+.dev-goal-line [data-preset] { flex: 1 1 240px; }
+.dev-dialog [data-preset], .dev-dialog [data-both] {
   display: flex; align-items: center; gap: 12px; width: 100%;
   padding: 8px 12px; border-radius: var(--control-radius); box-shadow: none; text-align: start;
 }
+.dev-dialog [data-both] { width: auto; gap: 8px; font-size: var(--caption); }
 .dev-goal { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; flex: 1; min-width: 0; }
 .dev-goal strong { font-weight: 600; }
 .dev-goal span { color: var(--muted); font-weight: 400; font-size: var(--caption); }
 
-.dev-dialog [data-preset]::before {
+.dev-dialog [data-preset]::before, .dev-dialog [data-both]::before {
   content: ""; box-sizing: border-box; width: 1.1em; height: 1.1em; text-align: center;
   flex: none; border: 1px solid var(--switch-track); border-radius: calc(var(--radius-small) / 2);
 }
-.dev-dialog [data-preset][aria-pressed="true"]::before {
+.dev-dialog [data-preset][aria-pressed="true"]::before, .dev-dialog [data-both][aria-pressed="true"]::before {
   content: "✓"; line-height: 1; font-weight: 700; background: var(--fill);
   color: var(--on-accent); border-color: transparent;
 }

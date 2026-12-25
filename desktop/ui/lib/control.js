@@ -229,7 +229,8 @@ export function controlRequests(ctx, render) {
       if (req === pending) {
         clear();
         render();
-        ctx.notify(`${recovering ? "Could not return control" : "Could not switch computers"}. ${e?.message ?? e}`);
+        ctx.notify(`${recovering ? "Could not return control" : "Could not switch computers"}. ${e?.message ?? e}`,
+          { help: recovering ? "regain" : "control" });
       }
       return false;
     }
@@ -253,9 +254,10 @@ export function controlRequests(ctx, render) {
         if (req && req === pending && req.expired) {
           clear();
           render();
-          ctx.notify("No change in control was confirmed. Check the other computer before trying again.");
+          ctx.notify("No change in control was confirmed. Check the other computer before trying again.",
+            { help: req.recovering ? "regain" : "control" });
         }
-      } catch (e) { ctx.notify(`Could not check the status. ${e?.message ?? e}`); }
+      } catch (e) { ctx.notify(`Could not check the status. ${e?.message ?? e}`, { help: "regain" }); }
     },
     reconcile(s) {
       if (!pending) return;

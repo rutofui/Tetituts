@@ -107,11 +107,13 @@ impl Engine {
     ) -> Result<Reply, EngineError> {
         if let Some(r) = request {
             if !accept
-                || (r.control
-                    && (r.shared_pointer || !(make_controller || self.core.settings.controller)))
+                || !r.is_consistent()
+                || (r.control && !(make_controller || self.core.settings.controller))
                 || (r.shared_pointer && !perms.control)
                 || r.clipboard != perms.clip_read
                 || r.files != perms.files_send
+                || r.clipboard_return != (perms.clip_read && perms.clip_write)
+                || r.files_return != (perms.files_send && perms.files_receive)
             {
                 return Err(invalid(
                     "Check the pairing request and the access on this computer.",

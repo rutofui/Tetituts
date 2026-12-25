@@ -1,4 +1,6 @@
 import { element, listenerScope } from "./dom.js";
+import { helpButton } from "./help.js";
+import { watchSize } from "./resize.js";
 
 // Keep one visible message. A temporary error may interrupt an action, but
 // resolving or dismissing it must bring that action back. Transfer requests
@@ -8,7 +10,7 @@ const LIMIT = 8;
 // ones stay readable until the app closes. They are never written to disk.
 const PAST = 30;
 
-export function mountNotices(doc, sections, show, activePanel) {
+export function mountNotices(doc, sections, show, activePanel, openHelp) {
   const box = doc.querySelector("[data-notice]");
   const listeners = listenerScope();
   let items = [], serial = 0, shown, timer, next, close, hovered = false, stopped = false;
@@ -30,8 +32,7 @@ export function mountNotices(doc, sections, show, activePanel) {
     if (box.offsetHeight) body.style.setProperty("--notice-room", box.offsetHeight + 14 + "px");
     else body.style.removeProperty("--notice-room");
   }
-  const observer = box && globalThis.ResizeObserver && new ResizeObserver(reserve);
-  observer?.observe(box);
+  const stopSize = watchSize(box, reserve);
   function expire() {
     clearTimeout(timer);
     // A hint may link to details without asking for a decision.
@@ -88,6 +89,8 @@ export function mountNotices(doc, sections, show, activePanel) {
       if (panel) box.append(button("open", opts.label || "Open", () => {
         if (shown === current) show(panel, true, current.opts);
       }));
+      // A failure with a screen of its own is explained there.
+      else if (opts.help) box.append(helpButton(doc, { help: openHelp }, opts.help));
       close = button("dismiss", "×", () => dismiss(current.id));
       close.setAttribute("aria-label", "Dismiss notification");
       close.setAttribute("data-tooltip", "Dismiss notification");
@@ -147,7 +150,7 @@ export function mountNotices(doc, sections, show, activePanel) {
     },
     stop() {
       stopped = true;
-      observer?.disconnect();
+      stopSize();
       listeners.clear();
       clearTimeout(timer);
       items = past = [];

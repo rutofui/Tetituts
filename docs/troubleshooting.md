@@ -122,7 +122,7 @@ Tetituts checks the connection after five seconds without an answer. Check both 
 
 ### Incoming connections can’t start
 
-In **Settings → Network**, check the port and whether **Accept incoming connections** is on. **Retry listening** uses the saved port. For Bluetooth, **Retry incoming connections** keeps the network port as it is. Wait for the status to update before you retry.
+In **Settings → Network**, check the port and whether **Accept incoming connections** is on. The same page lists the addresses other computers can use to reach this one. **Retry listening** uses the saved port. For Bluetooth, **Retry incoming connections** keeps the network port as it is. Wait for the status to update before you retry.
 
 ## Access and saved changes
 
@@ -314,6 +314,18 @@ Keep Tetituts open on both computers and restore the connection. A direct transf
 ### There isn’t enough disk space
 
 On the receiving computer, open **Sharing** and check the saved count. The **Not saved** filter shows unfinished, skipped and failed items. **Show files** opens the copies that were saved. Free up space or choose another **Destination folder** in **Settings**. Send only the items you still need.
+
+### A file is too large for the connection
+
+Over Bluetooth, a relayed Tailscale connection or an unconfirmed route, each file can be up to 5 MiB. Connect both computers to the same local network, then send the file again.
+
+### Too many transfers are waiting
+
+Up to 16 transfers can wait for their turn. Open **Sharing**, wait for one to finish or select **Cancel transfer** for one you no longer need. Then send the files again.
+
+### Some items were skipped
+
+Tetituts doesn’t send symbolic links or special files. Select the original files instead.
 
 ### The source files changed
 

@@ -104,8 +104,9 @@ function validReview(request) {
   if (request === null) return true;
   if (!request || typeof request !== "object" || Array.isArray(request)) return false;
   return !(request.control && request.shared_pointer) &&
+    !(request.clipboard_return && !request.clipboard) && !(request.files_return && !request.files) &&
     Object.entries(request).every(([key, value]) =>
-      ["control", "clipboard", "files", "shared_pointer"].includes(key) && typeof value === "boolean");
+      ["control", "clipboard", "files", "shared_pointer", "clipboard_return", "files_return"].includes(key) && typeof value === "boolean");
 }
 
 export function pairingEventActive(ctx, event) {
@@ -833,11 +834,19 @@ export function pairingRequested(d, key) {
   return d.review?.[field] === true && !(key === "shared" && d.unsupportedShared);
 }
 
-// Each shortcut changes only its own direction. Classic and shared control
-// are alternatives. Keep any independent reverse-direction grant intact.
+/** Whether the other computer also asked for the opposite direction. */
+export const pairingReturnRequested = (d, key) => d.review?.[{ text: "clipboard_return", files: "files_return" }[key]] === true;
+
+// Classic and shared control are alternatives. Clipboard and files can go
+// both ways. A choice always changes exactly the directions it shows.
 const directional = (d, key) => key === "text"
   ? (d.initiator ? "clip_read" : "clip_write")
   : (d.initiator ? "files_send" : "files_receive");
+const returning = (d, key) => key === "text"
+  ? (d.initiator ? "clip_write" : "clip_read")
+  : (d.initiator ? "files_receive" : "files_send");
+
+export const pairingBothWays = (d, key) => d.perms[directional(d, key)] && d.perms[returning(d, key)];
 
 export function pairingSelected(d, key) {
   if (key === "none") return !d.mode && !d.make && !Object.values(d.perms).some(Boolean);
@@ -851,8 +860,9 @@ export function togglePairingChoice(d, key, controller) {
     d.mode = null;
     d.make = false;
   } else if (key === "text" || key === "files") {
-    const permission = directional(d, key);
-    d.perms[permission] = !d.perms[permission];
+    const on = !d.perms[directional(d, key)];
+    if (pairingBothWays(d, key)) d.perms[returning(d, key)] = false;
+    d.perms[directional(d, key)] = on;
   } else {
     if (d.initiator && d.mode === "shared") d.perms.control = d.reverseControl;
     d.mode = d.mode === key ? null : key;
@@ -863,6 +873,12 @@ export function togglePairingChoice(d, key, controller) {
       d.perms.control = true;
     }
   }
+}
+
+export function togglePairingBothWays(d, key) {
+  const on = !pairingBothWays(d, key);
+  d.perms[returning(d, key)] = on;
+  if (on) d.perms[directional(d, key)] = true;
 }
 
 export function editPairingPermission(d, key, value) {
@@ -879,11 +895,12 @@ export function editPairingPermission(d, key, value) {
   }
 }
 
-// Never send raw local grants, e.g. Broadcast or reverse clipboard access.
+// Never send raw local grants, e.g. Broadcast or a reverse grant on its own.
 export function pairingRequest(d) {
   return {
     control: d.mode === "control", clipboard: d.perms.clip_read,
     files: d.perms.files_send, shared_pointer: d.mode === "shared",
+    clipboard_return: pairingBothWays(d, "text"), files_return: pairingBothWays(d, "files"),
   };
 }
 
@@ -903,15 +920,16 @@ export function reviewPairingRequest(d, request, sharedSupported) {
   d.perms = allPerms({});
 }
 
-// These labels describe the receiver's perspective. Include reverse grants
-// and Broadcast even though they cannot be requested by the initiator.
+// These labels describe the receiver's perspective. Include every grant
+// and Broadcast even though it cannot be requested by the initiator.
 export function pairingComparison(d) {
   const r = d.review;
   const s = d.saved;
   const list = items => items.filter(Boolean).join(" · ");
   return {
     requested: list([r.control && "Mouse & keyboard", r.shared_pointer && "Shared pointer",
-      r.clipboard && "Receive clipboard text", r.files && "Receive files"]) || "No access",
+      r.clipboard && "Receive clipboard text", r.clipboard_return && "Share clipboard",
+      r.files && "Receive files", r.files_return && "Send files"]) || "No access",
     saved: list([s.control && "Mouse & keyboard", s.broadcast && "Receive broadcasts",
       s.clip_write && "Receive clipboard text", s.clip_read && "Share clipboard",
       s.files_receive && "Receive files", s.files_send && "Send files"]) || "No access",

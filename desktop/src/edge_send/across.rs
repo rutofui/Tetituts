@@ -190,7 +190,7 @@ pub(super) fn track(
             .try_iter()
             .any(|n| matches(&n) && n.event == G::Rejected)
         {
-            return Err("The receiver could not start the drop. Check its open folder and drop permissions, then try again.".into());
+            return Err("The receiver could not start the drop. Check its open folder and that it accepts dropped files, then try again.".into());
         }
         let (phase, dx, dy) = gesture.sample();
         let (x, y) = cursor.advance(dx, dy);

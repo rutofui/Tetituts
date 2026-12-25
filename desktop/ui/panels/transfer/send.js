@@ -1,5 +1,6 @@
 import { createSelectionList, selectionError } from "./selection.js";
 import { fileRecipients } from "../../lib/sharing.js";
+import { helpButton } from "../../lib/help.js";
 import { errText, setAriaFlag, setText, shout, transferElements } from "./view.js";
 
 // The picker and native drop share one draft. A route change invalidates the
@@ -25,7 +26,9 @@ export function createFileSender(root, ctx, render, activeHeading) {
   let dragging = false;
   let dragTarget = null;
   let dragPosition;
-  let dropMsg = "";
+  // `failure` is the message that reported one. The next message hides its help.
+  let dropMsg = "", failure = "";
+  const failed = message => failure = message;
 
   const zoneBox = h("div", { role: "group", "aria-labelledby": "tr-recipient" });
   const dropHint = text("span", { id: "tr-drop-hint" }, "");
@@ -43,11 +46,14 @@ export function createFileSender(root, ctx, render, activeHeading) {
   const pick = btn("Choose files…", () => pickFiles(), { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
   const pickFolder = btn("Choose folder…", () => pickFiles(true), { "data-action": "pick-folder", "data-fk": "send|folder", "aria-describedby": "tr-drop-hint" });
   const dropTitle = text("strong", {}, "Drop files here");
+  const dropHelp = helpButton(doc, ctx, "transfers", "sending files");
+  dropHelp.setAttribute("data-fk", "send|help");
+  dropHelp.hidden = true;
   const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick, pickFolder);
   const heading = title("tr-zona-judul", "files", "Send files", { tabindex: "-1" });
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-zona-judul", "data-zones": "" },
     heading, dropArea,
-    text("h3", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive);
+    text("h3", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive, dropHelp);
 
   function ingest(snapshot) {
     state = snapshot;
@@ -64,7 +70,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
 
   function say(msg) {
     dropMsg = msg;
-    ctx.notify?.(msg);
+    ctx.notify?.(msg, msg === failure ? { help: "transfers" } : {});
     shout(dropLive, msg);
     render();
   }
@@ -185,7 +191,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
       const paths = await ctx.ipc.invoke("pick_send_files", folder ? { folder: true } : undefined);
       if (files === previous) stage(paths, false, undefined, folder);
     } catch (e) {
-      if (!dead && files === previous) say(`Could not choose ${folder ? "a folder" : "files"}. ${errText(e)}`);
+      if (!dead && files === previous) say(failed(`Could not choose ${folder ? "a folder" : "files"}. ${errText(e)}`));
     } finally {
       picking = false;
       button.removeAttribute("aria-busy");
@@ -214,7 +220,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
       await ctx.state.refresh();
     } catch {
       if (dead || sending !== request) return;
-      dropMsg = "Could not refresh the transfers. " + pendingMessage(request);
+      dropMsg = failed("Could not refresh the transfers. " + pendingMessage(request));
     }
     if (dead || sending !== request) return;
     request.checking = false;
@@ -244,7 +250,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
     request.timer = setTimeout(() => {
       if (dead || sending !== request) return;
       request.delayed = true;
-      dropMsg = pendingMessage(request);
+      dropMsg = failed(pendingMessage(request));
       const moveFocus = !root.hidden && doc.activeElement === clear;
       render();
       if (moveFocus) check.focus?.();
@@ -266,7 +272,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
     } catch (e) {
       if (dead || sending !== request) return;
       if (e?.code === "belum_tersedia") selected = null;
-      dropMsg = `Could not send files to ${z.name}. ${errText(e)}`;
+      dropMsg = failed(`Could not send files to ${z.name}. ${errText(e)}`);
     }
     clearTimeout(request.timer);
     sending = null;
@@ -318,6 +324,7 @@ export function createFileSender(root, ctx, render, activeHeading) {
     setText(check, sending?.checking ? "Checking transfers…" : "Check transfers");
     setText(dropLive, stale ? "This selection expired after 10 minutes. Choose or drop the files again." :
       dropMsg || (files.length && !z ? recipientHint() : ""));
+    dropHelp.hidden = stale || !dropMsg || dropMsg !== failure;
     const sig = JSON.stringify([recipients, selected, !!sending]);
     if (sig === sigs.zones) return;
     sigs.zones = sig;

@@ -1,11 +1,12 @@
 import { element } from "./dom.js";
+import { helpButton } from "./help.js";
 
 const clock = when => when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // Everything the app announced since it started, newest first. A notice can
 // disappear while someone looks at the other computer. This list lives in
 // memory only: messages can name computers and files.
-export function mountMessages(doc, sheet, notices, show) {
+export function mountMessages(doc, sheet, notices, show, openHelp) {
   const entry = doc.querySelector("[data-messages]");
   const rows = new Map();
   let list = null;
@@ -23,7 +24,10 @@ export function mountMessages(doc, sheet, notices, show) {
         });
         root.append(open);
         made = { root, time, text, open };
-      } else made = { root, time, text };
+      } else {
+        if (item.opts.help) root.append(helpButton(doc, { help: openHelp }, item.opts.help));
+        made = { root, time, text };
+      }
       rows.set(item, made);
     }
     const when = clock(item.time);

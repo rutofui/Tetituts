@@ -5,12 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { UI_DIR } from "./harness.mjs";
 
-function files(dir) {
+// The self test drives the panels. It never shows its own text.
+function files(dir, wanted = name => /\.(js|html)$/.test(name) && name !== "selftest.js") {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     const file = path.join(dir, entry.name);
-    if (entry.isDirectory()) return files(file);
-    // The self test drives the panels. It never shows its own text.
-    return /\.(js|html)$/.test(entry.name) && entry.name !== "selftest.js" ? [file] : [];
+    if (entry.isDirectory()) return files(file, wanted);
+    return wanted(entry.name) ? [file] : [];
   });
 }
 
@@ -36,7 +36,10 @@ export function visibleText(source, html = false) {
 
 // "Devices" is only the name of one page.
 const PAGE_NAME = /^Devices$|\b(?:Open|Check|in|open) Devices\b|→ Devices\b/g;
+// The interface is in English. Comments and codes in the source may be Indonesian.
+const INDONESIAN = /\b(?:yang|tidak|dan|untuk|dengan|dari|pada|belum|sudah|gagal|penuh|berkas|perangkat|komputer|layar|coba|pilih)\b/i;
 const BANNED = [
+  [INDONESIAN, "English"],
   [/\bdevices?\b/i, "computer"],
   [/\bnearby devices?\b|\badd (?:a )?device\b/i, "Connect a computer"],
   [/\ballow pairing\b|\bpair a (?:device|computer)\b/i, "Connect a computer"],
@@ -63,13 +66,37 @@ test("the interface uses the glossary's words", () => {
 });
 
 // Rust joins a string over several lines. Its messages reach the same screens.
-test("connection advice from the engine uses the same words", () => {
-  const source = fs.readFileSync(path.join(UI_DIR, "../../src/netdiag.rs"), "utf8").replaceAll("\r", "");
-  const start = source.indexOf("fn advice_for");
-  const advice = [...source.slice(start, source.indexOf("\n}\n", start)).matchAll(/"((?:[^"\\]|\\[^])*)"/g)]
-    .map(([, text]) => text.replace(/\\\n\s*/g, ""));
-  assert.ok(advice.length > 10, "the advice was not found");
-  assert.deepEqual(advice.filter(text => /\bdevices?\b/i.test(text)), []);
+const ENGINE_TERMS = /^Tailscale is waiting for device approval\.$|app’s network permissions|app's network permissions|^Lifecycle permission |confirm permission to restart/;
+function engineText(source) {
+  const code = source.replaceAll("\r", "").split(/#\[cfg\(test\)\]\nmod /)[0];
+  return [...code.matchAll(/"((?:[^"\\]|\\[^])*)"/g)].flatMap(match => {
+    const text = match[1].replace(/\\\n\s*/g, "");
+    const line = code.slice(code.lastIndexOf("\n", match.index) + 1, match.index);
+    // Assertions and comments never reach a screen.
+    return /^[A-Z“]/.test(text) && text.includes(" ") && !/\/\/|assert|expect\(|panic!|unreachable!/.test(line) ? [text] : [];
+  });
+}
+
+test("messages from the engine and the app use the same words", () => {
+  const root = path.join(UI_DIR, "../..");
+  const sources = ["src", "desktop/src"].flatMap(dir =>
+    files(path.join(root, dir), name => name.endsWith(".rs") && !/^it_|tests?\.rs$|^testkit/.test(name)))
+    .filter(file => !/[\\/](testkit|tests|bin)[\\/]/.test(file));
+  const problems = [];
+  let read = 0;
+  for (const file of sources) {
+    for (const text of engineText(fs.readFileSync(file, "utf8"))) {
+      read++;
+      const rest = text.replace(PAGE_NAME, "").replace(/\bReview Devices\b/, "");
+      if (INDONESIAN.test(rest)) problems.push(`${path.relative(root, file).replaceAll("\\", "/")} “${text}” · use English`);
+      if (ENGINE_TERMS.test(rest)) continue;
+      if (/\bdevices?\b/i.test(rest) || (/\bpermissions?\b/i.test(rest) && !/\bsystem\b/i.test(rest))) {
+        problems.push(`${path.relative(root, file).replaceAll("\\", "/")} “${text}”`);
+      }
+    }
+  }
+  assert.ok(read > 200, `only ${read} messages were found`);
+  assert.deepEqual(problems, []);
 });
 
 test("the wording check reads prose and leaves code alone", () => {

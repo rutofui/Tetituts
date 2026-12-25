@@ -651,7 +651,8 @@ impl From<BroadcastModeView> for Mode {
 }
 
 /// Suggested uses sent by the initiator. These are never permission grants.
-/// Clipboard text and file offers go from initiator to receiver.
+/// Clipboard text and file offers go from initiator to receiver. A `_return`
+/// field asks for the opposite direction as well, never on its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingRequest {
@@ -659,6 +660,17 @@ pub struct PairingRequest {
     pub clipboard: bool,
     pub files: bool,
     pub shared_pointer: bool,
+    pub clipboard_return: bool,
+    pub files_return: bool,
+}
+
+impl PairingRequest {
+    /// One kind of control, and a return direction only next to its feature.
+    pub(crate) fn is_consistent(&self) -> bool {
+        !(self.control && self.shared_pointer)
+            && (self.clipboard || !self.clipboard_return)
+            && (self.files || !self.files_return)
+    }
 }
 
 /// A desktop edit replaces only the group the user reviewed. Compare

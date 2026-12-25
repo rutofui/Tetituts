@@ -4,6 +4,7 @@ import { captureFailed, captureIssue, controlReason, crossingGuide, macInputNeed
 import { sessionView, sharedPointerEnabled } from "../lib/session.js";
 import { BROADCAST_NEEDS_CONTROL, allPerms, pairingRequests, pairingWindow } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
+import { helpButton } from "../lib/help.js";
 import { sessionOs } from "../lib/support.js";
 import { createPairingDialog } from "./devices/dialog.js";
 import { HINT_CONTROLLER, HINT_CONTROLLER_SHARED } from "./devices/labels.js";
@@ -42,6 +43,14 @@ export function mount(root, ctx) {
   const view = createDeviceView(root, missingPeer);
   const { el, btn, attached, focusKey, restoreFocus, usable } = view;
   const status = el("p", { class: "dev-status", "data-device-status": "", ...liveStatus });
+  // A failure in the status line always comes with a way to look it up.
+  const statusHelp = el("div", { class: "dev-status-help" });
+  statusHelp.hidden = true;
+  function offerHelp(topic) {
+    if (!topic && !root.hidden && statusHelp.contains(doc.activeElement)) heading.focus?.();
+    statusHelp.replaceChildren(...(topic ? [helpButton(doc, ctx, topic)] : []));
+    statusHelp.hidden = !topic;
+  }
   // The shell announces where the pointer is. Add only setup guidance here.
   const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note" });
   pointerNote.hidden = true;
@@ -82,6 +91,7 @@ export function mount(root, ctx) {
     pairingMessage = endpoint;
     linkError = null;
     dropNotice();
+    offerHelp(null);
     status.setAttribute("aria-live", "polite");
     status.textContent = t;
   };
@@ -108,6 +118,7 @@ export function mount(root, ctx) {
     pairingMessage = endpoint;
     linkError = null;
     dropNotice();
+    offerHelp(opts?.help);
     status.setAttribute("aria-live", "off");
     status.textContent = t;
     if (statusVisible()) {
@@ -117,7 +128,7 @@ export function mount(root, ctx) {
     } else errNotice = ctx.notify?.(notification, opts) ?? 0;
   }
   function reportSaveError(id, message, detail, before) {
-    const opts = { panel: "devices", device: id, label: "Open Devices" };
+    const opts = { panel: "devices", device: id, label: "Open Devices", help: "access" };
     const notification = `${deviceLabel(state, id)} · ${detail}`;
     // Keep a new comparison or result in the main status. Its notification
     // and the failed save have independent lifetimes, even on another tab.
@@ -142,7 +153,7 @@ export function mount(root, ctx) {
   function linkProblem(link, message) {
     if (!finishLink(link)) return;
     if (link.before === pairingResultVersion) {
-      sayError(message);
+      sayError(message, { help: "offline" });
       linkError = link;
     } else {
       const notice = ctx.notify?.(`${deviceLabel(state, link.id)} · ${message}`,
@@ -157,8 +168,8 @@ export function mount(root, ctx) {
     } catch (e) {
       if (dead) return;
       if (link) linkProblem(link, commandError(e));
-      else if (before === pairingResultVersion) sayError(commandError(e));
-      else ctx.notify?.(commandError(e));
+      else if (before === pairingResultVersion) sayError(commandError(e), { help: "access" });
+      else ctx.notify?.(commandError(e), { help: "access" });
     }
   }
 
@@ -210,7 +221,7 @@ export function mount(root, ctx) {
     heading, pairing, getState, isDead: () => dead, permissionsPending: rows.permissionsPending,
     onResult, say, sayError, commandError,
   });
-  root.replaceChildren(head, status, earlier, next, pointerNote, peersEl, permBanner, hint, dlgSlot);
+  root.replaceChildren(head, status, statusHelp, earlier, next, pointerNote, peersEl, permBanner, hint, dlgSlot);
   subscriptions.on(doc, "keydown", onKey);
 
   const pairingActive = () => {
@@ -475,6 +486,10 @@ export function mount(root, ctx) {
       if (request.clipboard && perms.clip_read && !peer.their_perms.clip_write) missing.push("clipboard text");
       if (request.files && perms.files_send && !peer.their_perms.files_receive) missing.push("file offers");
       if (missing.length) message += ` ${name} hasn’t allowed ${missing.join(" or ")} from this computer.`;
+      const back = [];
+      if (request.clipboard_return && perms.clip_write && !peer.their_perms.clip_read) back.push("clipboard text");
+      if (request.files_return && perms.files_receive && !peer.their_perms.files_send) back.push("files");
+      if (back.length) message += ` ${name} isn’t sharing ${back.join(" or ")} with this computer.`;
     }
     finish("Finish later");
     next.hidden = false;

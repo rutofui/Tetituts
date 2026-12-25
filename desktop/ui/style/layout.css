@@ -137,8 +137,8 @@
   text-align: center;
 }
 .layout-legend strong { display: block; font-size: var(--font-body); color: var(--ink); }
-.layout-legend[data-aligned="true"] { display: flex; gap: 0; }
-.layout-legend[data-aligned="true"] li { flex: none; min-width: 0; padding-inline: 4px; }
+.layout-legend[data-aligned="true"] { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.layout-legend[data-aligned="true"] li { grid-column: 1; justify-self: start; min-width: 0; padding-inline: 4px; }
 /* Numbers link a name to its displays when names cannot sit below them. */
 .layout-legend[data-aligned="false"] { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
 .layout-legend[data-aligned="false"] li { padding: 4px 12px; border: 1px solid var(--line); border-radius: var(--control-radius); }

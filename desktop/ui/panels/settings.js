@@ -2,6 +2,7 @@ import { KEY_LABELS, isSinglePress, modifierLabels, onTextKey } from "../lib/key
 import { captureFailed, captureIssue, WAYLAND_REMOTE_UNAVAILABLE } from "../lib/control.js";
 import { helpButton } from "../lib/help.js";
 import { settingsView } from "../lib/navigation.js";
+import { localAddressList, TS_TEXT } from "../lib/discovery.js";
 import { waitForRead } from "../lib/ipc.js";
 import { listenerRecovery } from "../lib/state.js";
 import { element, listenerScope, liveError, liveStatus } from "../lib/dom.js";
@@ -143,12 +144,27 @@ export function mount(root, ctx) {
   controls.listening.setAttribute("aria-describedby", "settings-listener");
   const retry = el("button", { type: "button", "data-action": "retry-listener" }, "Retry listening");
   retry.hidden = true;
-  incoming.append(listener, retry);
-  const reach = group("route", "Other ways to connect", pages.network);
+  const listenerHelp = helpButton(doc, ctx, "listening", "incoming connections");
+  listenerHelp.hidden = true;
+  incoming.append(listener, retry, listenerHelp);
+  const reach = group("route", "Addresses and other networks", pages.network);
+  const addresses = localAddressList(doc, ctx.notify, ctx.toast);
+  const tailnet = el("p", { "data-role": "tailscale" });
   const openConnect = el("button", { type: "button", "data-action": "open-connect" }, "Connect a computer");
   on(openConnect, "click", () => ctx.show("connect"));
-  reach.append(el("p", { class: "settings-hint" },
-    "Connect a computer lists this computer’s addresses. It can also connect by address, over Tailscale or over Bluetooth."), openConnect);
+  const checkAddress = el("button", { type: "button", "data-action": "check-address" }, "Check a connection");
+  on(checkAddress, "click", () => ctx.show("connect", { manual: true }));
+  const reachActions = el("div", { class: "settings-reach" });
+  reachActions.append(openConnect, checkAddress);
+  reach.append(addresses.root, tailnet, el("p", { class: "settings-hint" },
+    "Connect a computer can also use an address, Tailscale or Bluetooth. If a computer doesn’t answer, check its address."), reachActions);
+  function showNetwork(state) {
+    addresses.update(state?.me);
+    const tailscale = state?.me?.tailscale;
+    const own = tailscale?.state === "running" ? tailscale.addresses ?? [] : [];
+    const text = [TS_TEXT[tailscale?.state] ?? TS_TEXT.unknown, ...own].join(" · ");
+    if (tailnet.textContent !== text) tailnet.textContent = text;
+  }
   const startup = line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
   startup.append(el("p", { class: "settings-hint", id: "settings-startup-note" },
     os === "linux"
@@ -221,6 +237,7 @@ export function mount(root, ctx) {
     else retryCapture.removeAttribute("aria-disabled");
     if (focused && (captureRow.hidden || retryCapture.hidden)) controls.controller.focus?.();
   }
+  showNetwork(captureState);
   on(retryCapture, "click", async () => {
     if (!alive || retryingCapture || restartPending() || !captureFailed(captureState) || captureState.session_blocked) return;
     retryingCapture = true;
@@ -517,7 +534,8 @@ export function mount(root, ctx) {
 
     if (listener.textContent !== status) listener.textContent = status;
     listener.setAttribute("data-state", mismatch ? "error" : actual.listening ? "listening" : "off");
-    retry.hidden = !mismatch;
+    if (!mismatch && doc.activeElement === listenerHelp) controls.listening.focus?.({ preventScroll: true });
+    retry.hidden = listenerHelp.hidden = !mismatch;
     retry.disabled = saving() || restartPending() || draft.edited("port");
     if (focused && retry.hidden && !root.hidden) controls.listening.focus?.({ preventScroll: true });
   }
@@ -1041,6 +1059,7 @@ export function mount(root, ctx) {
       support = state?.support;
       backends = state?.backends;
       showCapture(state);
+      showNetwork(state);
       showPointerAvailability();
       updateSessionControls();
       showLogin();

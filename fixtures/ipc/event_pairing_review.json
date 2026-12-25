@@ -5,6 +5,8 @@
     "control": true,
     "clipboard": true,
     "files": true,
-    "shared_pointer": false
+    "shared_pointer": false,
+    "clipboard_return": false,
+    "files_return": true
   }
 }

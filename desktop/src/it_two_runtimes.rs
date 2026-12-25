@@ -249,13 +249,24 @@ fn two_runtimes_pair_connect_and_survive_restart() {
         assert!(json!(node.state().pairing).get("code").is_none());
     }
     let request = json!({
-        "control": true, "clipboard": true, "files": true, "shared_pointer": false
+        "control": true, "clipboard": true, "files": true, "shared_pointer": false,
+        "clipboard_return": false, "files_return": true
     });
     let grants_a = Perms {
         clip_read: true,
         files_send: true,
+        files_receive: true,
         ..Perms::default()
     };
+    // A request must match what this computer allows, in both directions.
+    let mut unmatched = request.clone();
+    unmatched["clipboard_return"] = json!(true);
+    a.invoke(
+        "pairing_confirm",
+        json!({ "attempt": prompt_a["attempt"], "accept": true, "perms": grants_a,
+            "make_controller": true, "request": unmatched }),
+    )
+    .expect_err("a return direction without the matching access");
     a.invoke(
         "pairing_confirm",
         json!({ "attempt": prompt_a["attempt"], "accept": true, "perms": grants_a,
@@ -436,12 +447,15 @@ fn crossed_pairing_recovers_one_shared_code_and_saves_only_explicit_choices() {
         files_send: true,
         ..Perms::default()
     };
-    first.invoke(
-        "pairing_confirm",
-        json!({ "attempt": send["attempt"], "accept": true, "perms": grants,
+    first
+        .invoke(
+            "pairing_confirm",
+            json!({ "attempt": send["attempt"], "accept": true, "perms": grants,
           "make_controller": false,
-          "request": { "control": false, "clipboard": false, "files": true, "shared_pointer": false } }),
-    ).unwrap();
+          "request": { "control": false, "clipboard": false, "files": true, "shared_pointer": false,
+            "clipboard_return": false, "files_return": false } }),
+        )
+        .unwrap();
     // Accepting one comparison retires the duplicate link for that peer.
     // Its result must not be mistaken for the selected link's decision.
     wait_for("access request on the selected link", || {

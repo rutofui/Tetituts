@@ -880,11 +880,13 @@ test("M-2: hasil gagal tanpa prompt (pair_with -> attempt 7) tetap tampil; notif
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "closed" });
   assert.deepEqual(seen, [], "repeat delivery does not trigger another announcement");
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 8, ok: false, peer: null, why: "closed" });
-  assert.deepEqual(seen.at(-1), [closed, { panel: "devices" }]);
+  assert.deepEqual(seen.at(-1), [closed, { panel: "devices", help: "pairing" }]);
   m.root.hidden = false;
   assert.ok(!q(m, '[role="dialog"]'));
+  assert.ok(!q(m, '[data-get-help="pairing"]').closest("[hidden]"));
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 9, ok: true, peer: P3, why: null });
   assert.equal(q(m, '[data-device-status]').textContent, "Pairing succeeded");
+  assert.ok(!q(m, '[data-get-help="pairing"]'), "help goes away with the failure");
 });
 
 test("M-2: hasil attempt lain tidak menutup dialog yang sedang terbuka", async () => {
@@ -2342,9 +2344,58 @@ test("one request carries all three features even when this computer already con
   for (const key of ["control", "files", "text"]) q(m, `[data-preset="${key}"]`).click();
   approve(m);
   const { request, perms, make_controller } = cmds(m, "pairing_confirm")[0].args;
-  assert.deepEqual(request, { control: true, clipboard: true, files: true, shared_pointer: false });
+  assert.deepEqual(request, { control: true, clipboard: true, files: true, shared_pointer: false, clipboard_return: false, files_return: false });
   assert.equal(make_controller, false);
   assert.deepEqual(perms, { control: false, broadcast: false, clip_read: true, clip_write: false, files_send: true, files_receive: false });
+  m.panel.unmount();
+});
+
+test("clipboard and files can go both ways, and the request says so", async () => {
+  const s = localState();
+  s.peers = [];
+  const m = await open(s, { os: "windows" });
+  asked(m, prompt({ initiator: true, supports_requests: true }));
+  const text = node => node.textContent + node.children.map(text).join("");
+  const way = key => text(q(m, `[data-preset="${key}"]`));
+  const both = key => q(m, `[data-both="${key}"]`);
+  assert.ok(!both("control"), "control has one direction. Shared pointer covers the other");
+  assert.match(way("files"), new RegExp(`${s.me.name} → Office PC`));
+  assert.equal(both("files").getAttribute("aria-label"), `Both ways, Files also from Office PC to ${s.me.name}`);
+  both("files").click();
+  assert.match(way("files"), new RegExp(`${s.me.name} ↔ Office PC`));
+  assert.equal(q(m, '[data-preset="files"]').getAttribute("aria-pressed"), "true");
+  const summary = q(m, '[id="dev-pair-summary"]').textContent;
+  assert.match(summary, /send files to Office PC/);
+  assert.match(summary, /Allow Office PC to send files/);
+  both("text").click();
+  // Deselecting the feature ends both directions.
+  q(m, '[data-preset="text"]').click();
+  assert.equal(both("text").getAttribute("aria-pressed"), "false");
+  assert.ok(!Object.entries(flags(m, "data-dperm")).some(([key, on]) => key.startsWith("clip") && on));
+  approve(m);
+  const { request, perms } = cmds(m, "pairing_confirm")[0].args;
+  assert.deepEqual(request, { control: false, clipboard: false, files: true, shared_pointer: false, clipboard_return: false, files_return: true });
+  assert.deepEqual(Object.keys(perms).filter(key => perms[key]).sort(), ["files_receive", "files_send"]);
+  assert.ok(both("files").disabled);
+  m.panel.unmount();
+});
+
+test("a request for both ways is named, and nothing is allowed until selected", async () => {
+  const s = localState();
+  s.peers = [];
+  const m = await open(s, { os: "windows" });
+  asked(m, prompt({ supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { files: true, files_return: true, clipboard: true } });
+  assert.deepEqual(qa(m, "[data-preset]").map(b => b.getAttribute("aria-label")), [
+    `Clipboard from Office PC to ${s.me.name}, requested`, `Files from Office PC to ${s.me.name}, requested both ways`]);
+  assert.ok(Object.values(flags(m, "data-dperm")).every(v => !v));
+  // The person can still allow one direction only.
+  q(m, '[data-preset="files"]').click();
+  assert.deepEqual(Object.entries(flags(m, "data-dperm")).filter(([, on]) => on).map(([key]) => key), ["files_receive"]);
+  q(m, '[data-both="files"]').click();
+  approve(m);
+  const { perms } = cmds(m, "pairing_confirm")[0].args;
+  assert.deepEqual(Object.keys(perms).filter(key => perms[key]).sort(), ["files_receive", "files_send"]);
   m.panel.unmount();
 });
 
@@ -2444,17 +2495,19 @@ test("when only the receiver remembers the peer, it compares the request without
   m.panel.unmount();
 });
 
-test("a repeat initiator sends selected features without forwarding reverse grants or broadcast", async () => {
+test("a repeat initiator asks for the directions it shows, never for a reverse grant alone or broadcast", async () => {
   const s = localState();
   Object.assign(s.peers[0].my_perms, {
     control: true, broadcast: true, clip_read: false, clip_write: true, files_send: false, files_receive: true,
   });
   const m = await open(s);
   asked(m, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
+  assert.equal(q(m, '[data-both="files"]').getAttribute("aria-pressed"), "false");
   q(m, '[data-preset="files"]').click();
+  assert.equal(q(m, '[data-both="files"]').getAttribute("aria-pressed"), "true");
   approve(m);
   const { request, perms } = cmds(m, "pairing_confirm")[0].args;
-  assert.deepEqual(request, { control: false, clipboard: false, files: true, shared_pointer: false });
+  assert.deepEqual(request, { control: false, clipboard: false, files: true, shared_pointer: false, clipboard_return: false, files_return: true });
   assert.deepEqual(perms, { ...s.peers[0].my_perms, files_send: true });
   m.panel.unmount();
 });
@@ -2672,7 +2725,8 @@ test("a malformed permission review never enables consent or consumes the valid 
   const review = request => m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
   const accept = () => q(m, '[data-action="pair-accept"]');
   for (const bad of [undefined, true, 0, "", [], { files: "true" }, { control: 1 },
-    { files: true, broadcast: true }, { shared_pointer: true, control: true }]) {
+    { files: true, broadcast: true }, { shared_pointer: true, control: true },
+    { files_return: true }, { files: true, clipboard_return: true }]) {
     review(bad);
     assert.ok(accept().disabled);
     accept().click();

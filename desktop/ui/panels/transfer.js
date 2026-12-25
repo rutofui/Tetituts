@@ -1,6 +1,6 @@
 import { listenerScope } from "../lib/dom.js";
 import { helpButton } from "../lib/help.js";
-import { transferDirection } from "../lib/sharing.js";
+import { ongoingTransfers, transferDirection } from "../lib/sharing.js";
 import { transferStatus } from "../lib/transfer-status.js";
 import {
   createTransferTracker, fmtBytes, isActive, isTerminal, needsAction, needsAnswer, transferSignature,
@@ -64,8 +64,27 @@ export function mount(root, ctx) {
     h("div", { class: "transfer-head" }, historyHeading, clearDone), historyUl);
   const sender = createFileSender(root, ctx, render, activeHeading);
   const clipboard = createClipboardSection(root, ctx, render);
+  // Decisions can fill the window. This line keeps work under way in view above them.
+  let ongoing = null;
+  const runningText = text("span", {}, ""), runningNote = text("span", { "data-running-note": "" }, "");
+  const running = btn("", () => {
+    const row = ongoing && [...activeUl.children].find(li => li.getAttribute("data-transfer") === ongoing.offer);
+    (row ?? activeHeading).focus?.();
+    (row ?? activeHeading).scrollIntoView?.({ block: "nearest" });
+  }, { class: "transfer-running", "data-action": "running-summary" });
+  running.append(runningText, runningNote);
+  running.hidden = true;
+  function drawRunning(list) {
+    ongoing = actionList.children.length ? ongoingTransfers(state, list) : null;
+    if (ongoing) {
+      setText(runningText, ongoing.text);
+      setText(runningNote, ongoing.note);
+      running.setAttribute("aria-label", [ongoing.text, ongoing.note, "Show below"].filter(Boolean).join(" · "));
+    } else if (doc.activeElement === running) listHeading().focus?.();
+    running.hidden = !ongoing;
+  }
   // Decisions first, then work under way. Empty lists take no space.
-  const grid = h("div", { class: "transfer-grid" }, secActions, secActive, sender.section, clipboard.section, secHistory, announce);
+  const grid = h("div", { class: "transfer-grid" }, running, secActions, secActive, sender.section, clipboard.section, secHistory, announce);
   const listHeading = () => !secActive.hidden ? activeHeading : !secHistory.hidden ? historyHeading : sender.heading;
 
   // Only full snapshots carry recipient routes and clipboard confirmations.
@@ -580,6 +599,7 @@ export function mount(root, ctx) {
     secActive.hidden = !active.length && !sender.unconfirmed();
     if (secActive.hidden && doc.activeElement === activeHeading) sender.heading.focus?.();
     secHistory.hidden = !history.length;
+    drawRunning(list);
     for (const [list, top] of scroll) list.scrollTop = top;
     if (changes.length) setText(announce, changes.join(" "));
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.

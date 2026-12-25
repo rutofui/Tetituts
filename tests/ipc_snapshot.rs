@@ -445,6 +445,8 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
                     clipboard: true,
                     files: true,
                     shared_pointer: false,
+                    clipboard_return: false,
+                    files_return: true,
                 }),
             },
         ),
