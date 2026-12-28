@@ -112,7 +112,7 @@ test("the guide names controls as the app does", () => {
   const app = [...files(UI_DIR, ".js"), path.join(UI_DIR, "index.html"), path.join(REPO, "desktop/src/tray.rs"), path.join(REPO, "desktop/src/cmd_peers.rs")]
     .map(f => fs.readFileSync(f, "utf8")).join("\n");
   // Names that belong to an operating system, a file manager or a keyboard.
-  const elsewhere = new Set(["System Settings", "Privacy & Security", "Automation", "Finder", "Tetituts", "Extend", "Startup apps", "+",
+  const elsewhere = new Set(["System Settings", "Privacy & Security", "Link to Mac or iPad", "Automation", "Finder", "Tetituts", "Extend", "Startup apps", "+",
     "Ctrl + Alt + Shift + Esc", "Ctrl + Option + Shift + Esc", "Esc", "Help", "Recent messages", "Tetituts QA", "Quit", "Next"]);
   const missing = [...GUIDE.matchAll(/\*\*(.+?)\*\*/g)].flatMap(m => m[1].split(" → "))
     .filter(name => !elsewhere.has(name) && !app.includes(name));

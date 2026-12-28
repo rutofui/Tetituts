@@ -66,6 +66,34 @@ use std::time::{Duration, Instant};
 
 /// Selang pengecekan ulang `any_held` selagi perpindahan ditunda.
 pub const HELD_POLL: Duration = Duration::from_millis(25);
+/// How long and how far the pointer has to keep pushing against a connected
+/// edge after it got there. Without this, reaching for a sidebar or a close
+/// button at the edge already moves control to the other computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeHold {
+    pub time: Duration,
+    pub distance: i64,
+}
+
+impl EdgeHold {
+    /// Cross on the first outward movement at the edge.
+    pub const NONE: Self = Self {
+        time: Duration::ZERO,
+        distance: 0,
+    };
+}
+
+impl Default for EdgeHold {
+    fn default() -> Self {
+        Self {
+            time: Duration::from_millis(150),
+            distance: 24,
+        }
+    }
+}
+
+/// A longer pause between outward movements starts a new push.
+const EDGE_PAUSE: Duration = Duration::from_millis(250);
 /// Kapasitas antrean per anggota Broadcast.
 pub const BROADCAST_QUEUE: usize = 128;
 /// Nilai `monitor` di kawat untuk Broadcast (diganti engine tujuan).
@@ -492,6 +520,14 @@ enum Crossing {
     Peer { to: DeviceId, cursor: Pt },
 }
 
+/// Outward movement at one edge since the pointer reached it.
+struct Push {
+    edge: DirectedEdge,
+    since: Instant,
+    last: Instant,
+    distance: i64,
+}
+
 /// Result of the physical control probe at an edge, before reconciliation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -554,6 +590,8 @@ pub struct Router {
     armed: bool,
     // Raw motion since shared entry. Pointer position echoes must not count twice.
     entry_motion: Option<Pt>,
+    push: Option<Push>,
+    edge_hold: EdgeHold,
     /// Posisi OS tempat kursor berangkat (untuk `Release.at` bila tidak ada
     /// posisi lain).
     home: Option<(i32, i32)>,
@@ -633,6 +671,8 @@ impl Router {
             motion_acc: (0, 0),
             armed: true,
             entry_motion: None,
+            push: None,
+            edge_hold: EdgeHold::default(),
             home: None,
             poll_at: None,
         }
@@ -730,6 +770,10 @@ impl Router {
         self.drag_exception = on;
     }
 
+    pub fn set_edge_hold(&mut self, hold: EdgeHold) {
+        self.edge_hold = hold;
+    }
+
     /// Tenggat terdekat yang butuh `tick`: tenggat `Switching`/anggota
     /// Broadcast, dan selang pengecekan ulang `any_held` selagi menunggu.
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -809,15 +853,16 @@ impl Router {
                         self.motion_acc = (0, 0);
                         self.armed = !self.at_any_edge();
                         self.entry_motion = (!self.armed).then_some((0, 0));
+                        self.push = None;
                     } else {
-                        self.note_entry_motion((i64::from(dx), i64::from(dy)));
+                        self.note_motion((i64::from(dx), i64::from(dy)));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(i64::from(dx));
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(i64::from(dy));
                         // Dorongan pengikut hanya menyeberang ke peer BERSAMA:
                         // lintas ke peer klasik mengeluarkan semua pengikut
                         // tanpa jalan menarik pointer kembali.
                         let shared_only = std::mem::replace(&mut self.shared_only, true);
-                        self.on_pointer(x, y, now, held, &mut out);
+                        self.on_pointer(x, y, true, now, held, &mut out);
                         self.shared_only = shared_only;
                     }
                 }
@@ -987,7 +1032,7 @@ impl Router {
                     _ => false,
                 } => {}
             Captured::Input { input, .. } => self.on_input(input, now, held, out),
-            Captured::Pointer { x, y, .. } => self.on_pointer(x, y, now, held, out),
+            Captured::Pointer { x, y, .. } => self.on_pointer(x, y, false, now, held, out),
             Captured::Activated {
                 rev,
                 activation,
@@ -1022,10 +1067,13 @@ impl Router {
         }
     }
 
+    /// `fresh`: the accumulated motion belongs to this event. A captured
+    /// position follows its own `Motion`, which was already counted.
     fn on_pointer(
         &mut self,
         x: i32,
         y: i32,
+        fresh: bool,
         now: Instant,
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
@@ -1033,13 +1081,11 @@ impl Router {
         if !matches!(self.state, State::Local | State::Switching(_)) {
             return;
         }
-        let prev = self.last_pos.replace((x, y));
-        let moved = prev.map_or((0, 0), |p| {
-            (i64::from(x) - i64::from(p.0), i64::from(y) - i64::from(p.1))
-        });
-        let acc = std::mem::take(&mut self.motion_acc);
-        let pick = |a: i64, b: i64| if a.abs() >= b.abs() { a } else { b };
-        let delta = (pick(moved.0, acc.0), pick(moved.1, acc.1));
+        self.last_pos = Some((x, y));
+        // Only device motion can push. A position also jumps when the cursor is
+        // placed, for example when a shared pointer arrives while an older local
+        // sample is still queued. Such a jump must not cross an edge.
+        let delta = std::mem::take(&mut self.motion_acc);
         if self.cancel_departed_edge((x, y), out) {
             return;
         }
@@ -1049,8 +1095,9 @@ impl Router {
         if !self.at_any_edge() {
             self.armed = true;
             self.entry_motion = None;
+            self.push = None;
         }
-        self.try_cross_observe(delta, now, held, out);
+        self.try_cross_observe(delta, fresh, now, held, out);
     }
 
     /// Gerakan lokal tetap milik komputer asal jika kursor meninggalkan rute
@@ -1106,7 +1153,14 @@ impl Router {
             .any(|e| e.src_dev == self.self_hex && e.src_rect == lm.rect && on_edge(&e.edge, g))
     }
 
-    fn note_entry_motion(&mut self, delta: Pt) {
+    fn note_motion(&mut self, delta: Pt) {
+        if self
+            .push
+            .as_ref()
+            .is_some_and(|push| outward(push.edge.side(), delta) < 0)
+        {
+            self.push = None;
+        }
         if let Some(acc) = self.entry_motion.as_mut() {
             let add = |prev: i64, d: i64| {
                 if d != 0 && d.signum() != prev.signum() {
@@ -1119,9 +1173,31 @@ impl Router {
         }
     }
 
+    /// Whether the push on `edge` has been held long and far enough. The
+    /// movement that brought the pointer to the edge only starts the push.
+    fn pushed_through(&mut self, edge: &DirectedEdge, by: i64, now: Instant) -> bool {
+        let (since, distance) = match &self.push {
+            Some(push)
+                if push.edge == *edge && now.saturating_duration_since(push.last) <= EDGE_PAUSE =>
+            {
+                (push.since, push.distance.saturating_add(by))
+            }
+            _ => (now, 0),
+        };
+        self.push = Some(Push {
+            edge: edge.clone(),
+            since,
+            last: now,
+            distance,
+        });
+        distance >= self.edge_hold.distance
+            && now.saturating_duration_since(since) >= self.edge_hold.time
+    }
+
     fn try_cross_observe(
         &mut self,
         delta: Pt,
+        fresh: bool,
         now: Instant,
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
@@ -1145,7 +1221,7 @@ impl Router {
                 best = Some((o, i));
             }
         }
-        let Some((_, i)) = best else {
+        let Some((by, i)) = best else {
             if let Some(edge) = self.geometry.as_ref().and_then(|geo| {
                 geo.offline_contacts.iter().find(|e| {
                     e.source().device == self.self_hex
@@ -1195,6 +1271,9 @@ impl Router {
             return;
         };
         let edge = e.edge.clone();
+        if !self.pushed_through(&edge, if fresh { by } else { 0 }, now) {
+            return;
+        }
         if self.edge_blocked(held) {
             self.edge_push = Some((edge, EdgeStatus::Held));
             return;
@@ -1280,8 +1359,8 @@ impl Router {
                         let d = (i64::from(dx), i64::from(dy));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(d.0);
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(d.1);
-                        self.note_entry_motion(d);
-                        self.try_cross_observe(d, now, held, out);
+                        self.note_motion(d);
+                        self.try_cross_observe(d, true, now, held, out);
                     }
                 }
             }

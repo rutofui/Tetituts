@@ -156,6 +156,12 @@ For one-way control, turn on **Control other computers** in **Settings → Mouse
 
 In **Workspace → Arrange displays**, select **Show monitor numbers**. Check the monitors, their orientation and their scale on both computers. Place the screen edges together and select **Apply**. Then cross near the middle of the shared edge.
 
+### The pointer moves to another computer when I don’t want it to
+
+The pointer crosses a connected edge only when you keep pushing for a moment after it gets there. On Wayland, and when you return from one-way control, it still crosses at once. The computer that shows the pointer decides this, so use the same version of Tetituts on all your computers. If you often work along that edge, open **Workspace → Arrange displays**, move the other computer to another side or line up a shorter part of the edge, then select **Apply**.
+
+Between two Macs, macOS can also move the pointer. In **System Settings → Displays → Advanced**, turn off the options under **Link to Mac or iPad**.
+
 ### Control stopped after an access or system change
 
 Check the [system permissions](#system-permissions) on both computers. On the controlling computer, open **Settings → Mouse & keyboard** and select **Retry input capture** if it appears. On a Mac, restart Tetituts if macOS asks you to.

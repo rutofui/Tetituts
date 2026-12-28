@@ -36,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Connecting by address** works on a direct LAN without a gateway. Addresses refresh when interfaces change. **Check connection** distinguishes a paired computer from a reachable computer whose identity still needs checking.
 - **Sharing** shows a searchable selection, name conflicts, the reviewed receiving folder and preparation progress before files are offered. Cancel remains available during file checks.
 - **Receiving files** supports search across large offers, name conflicts and saved results. Rename drafts survive page changes. Use **Find unresolved** to finish a batch or **Not saved** to check skipped and failed items.
+- **Screen edges** hand over control only when you keep pushing for a moment after the pointer reaches the edge. Reaching for a sidebar, a menu or a close button at a connected edge stays on the same computer.
 - **Display placement** offers **Change position** after pairing. Select a computer to place it beside your own displays. Several displays of one computer move together. Occupied sides are marked. Choose a free side and select **Apply**. Undo and redo work before saving. If the screens change, the draft stays available for review.
 - **Windows edge transfers** now wait for release by default. You can enable immediate sending on contact for a particular recipient. Existing immediate-send choices are preserved.
 - **Manual updates** include **Open GitHub Releases** in Settings. If the browser cannot open, you can copy the address. Test packages keep their own update instructions.
@@ -43,6 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Show files** can select received items in a compatible Linux file manager. For batches with multiple saved items, **Show in folder** locates an individual result under its final name. Search, focus and paging survive the trip to the file manager.
 
 ### Fixed
+- **Shared pointer** no longer jumps back to the other computer right after it arrives while the local mouse or trackpad is moving.
 - **Wayland control.** If the desktop pauses or closes an active input session, Tetituts checks for the interruption even when no one is typing or moving the mouse. If a button was still held when access ended, the receiving computer explains how to finish releasing it locally.
 - **Control recovery.** The main window can request control back before the workspace receives device status. It shows when a retry is in progress, explains a failed retry and keeps the return shortcut visible while a request is pending.
 - **Text input.** Finishing a word with an input method keeps the file name, device name or address editable. Enter confirms a new file name on a separate press. Holding Escape no longer clears a new search or dismisses a new pairing request.

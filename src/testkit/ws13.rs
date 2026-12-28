@@ -28,7 +28,8 @@ use crate::proto::{
     DenyReason, DeviceId, EndReason, FocusTarget, FocusView, LeasePurpose, MonitorInfo,
 };
 use crate::router::{
-    HeldProbe, LeaseEvent, ManualHeld, PeerParams, Router, RouterIn, RouterOut, UnavailableReason,
+    EdgeHold, HeldProbe, LeaseEvent, ManualHeld, PeerParams, Router, RouterIn, RouterOut,
+    UnavailableReason,
 };
 use crate::testkit::{ManualClock, ScriptedSource, SourceHandle};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -757,6 +758,7 @@ impl RouterRig {
             layout,
             trail: VecDeque::new(),
         };
+        rig.router.set_edge_hold(EdgeHold::NONE);
         for (peer, connection) in peers {
             rig.send(RouterIn::PeerOnline {
                 peer: *peer,
@@ -1690,7 +1692,13 @@ mod router {
         // Tiba di tepi dari dalam dengan delta keluar: melintas pada event Pointer itu.
         let mut rig = RouterRig::observe();
         rig.pointer(OS_X + 1000, OS_Y + 500);
+        assert!(rig.motion(919, 0).requests().is_empty());
         assert_eq!(rig.pointer(OS_X + 1919, OS_Y + 500).requests().len(), 1);
+
+        // The cursor can also be placed at the edge without any movement.
+        let mut rig = RouterRig::observe();
+        rig.pointer(OS_X + 1000, OS_Y + 500);
+        assert!(rig.pointer(OS_X + 1919, OS_Y + 500).requests().is_empty());
 
         // Tepi sebagian: B hanya setinggi 540, jadi baris 800 tidak melintas.
         let mut rig =

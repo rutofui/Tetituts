@@ -70,7 +70,7 @@ If input capture stops, check the system permissions and select **Retry input ca
 
 If the layout differs from your desk, select **Change position** after pairing or open **Workspace → Arrange displays**. When this computer and the one you want to move have one display each, choose **Left**, **Right**, **Above** or **Below**. With three or more computers, select the computer you want to move first. Occupied positions are unavailable. You can also drag displays into place or use the arrow keys. Use **Undo** or **Redo** to revise moves before you save, or press Ctrl+Z and Ctrl+Shift+Z (Cmd+Z and Cmd+Shift+Z on a Mac). Select **Apply** to save the arrangement for these displays. [Switch between arrangements](troubleshooting.md#switch-between-display-arrangements)
 
-Cross a connected edge to switch computers, or select the computer on **Home** and use its **Control** button. The outlined computer receives input. Select **Return to this computer** to come back. The person at the other computer can select **Take back control**. [Regain control](troubleshooting.md#regain-control-of-this-computer)
+Move the pointer to a connected edge and keep pushing for a moment to switch computers, or select the computer on **Home** and use its **Control** button. The outlined computer receives input. Select **Return to this computer** to come back. The person at the other computer can select **Take back control**. [Regain control](troubleshooting.md#regain-control-of-this-computer)
 
 ### Keyboard shortcuts and typing
 

@@ -28,6 +28,7 @@ use crate::ports::{ClipboardBackend, PermStatus};
 use crate::proto::{
     Caps, DeviceId, EntryOutcome, LeasePurpose, Message, MonitorInfo, OfferId, Os, Perms,
 };
+use crate::router::EdgeHold;
 use crate::transport::Connection;
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
@@ -143,6 +144,7 @@ pub struct EngineConfig {
     pub lease_fast: LeaseTiming,
     pub lease_slow: LeaseTiming,
     pub chord: Chord,
+    pub edge_hold: EdgeHold,
     /// Termasuk batas file per kelas rute.
     pub limits: Limits,
     /// Dari `desktop/support-matrix.json`.
@@ -176,6 +178,7 @@ impl EngineConfig {
             lease_fast: LEASE_FAST_DEFAULT,
             lease_slow: LEASE_SLOW_DEFAULT,
             chord: Chord::default(),
+            edge_hold: EdgeHold::default(),
             limits: Limits::default(),
             support: Vec::new(),
             desktop: None,

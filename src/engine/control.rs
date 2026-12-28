@@ -112,7 +112,7 @@ use crate::proto::{
     DenyReason, DeviceId, EndReason, FocusTarget, FocusView, LeasePurpose, LeaseTiming,
     MonitorInfo, RouteClass,
 };
-use crate::router::{PeerParams, UnavailableAction, UnavailableReason};
+use crate::router::{EdgeHold, PeerParams, UnavailableAction, UnavailableReason};
 use crate::session::LeaseItem;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -549,6 +549,7 @@ pub(crate) struct ControlInit {
     pub watchdog: Option<Duration>,
     /// `DevHooks.latency_log` (hanya `dev-hooks`).
     pub latency: Option<LatencyLog>,
+    pub edge_hold: EdgeHold,
     /// Nyalakan sumber sejak awal (`settings.controller || settings.shared_pointer`).
     pub start_source: bool,
     /// `settings.shared_pointer` saat start.
@@ -581,6 +582,7 @@ impl Control {
             chord,
             watchdog,
             latency,
+            edge_hold,
             start_source,
             shared_pointer,
             shared_only,
@@ -604,7 +606,7 @@ impl Control {
             controlling: controlling.clone(),
             timings: timings.clone(),
         };
-        let ctl = Ctl::new(
+        let mut ctl = Ctl::new(
             self_id,
             ev.clone(),
             ctl_tx.clone(),
@@ -615,6 +617,7 @@ impl Control {
             chord,
             watchdog,
         );
+        ctl.router.set_edge_hold(edge_hold);
         let source_caps = ctl.source_caps;
         let tgt = Tgt::new(sink, local_monitors, ev, latency, timings, ctl_tx);
         let t_ctl = std::thread::Builder::new()

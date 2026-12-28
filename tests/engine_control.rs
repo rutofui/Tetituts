@@ -809,7 +809,8 @@ fn repeated_edge_round_trips_release_the_mouse_and_modifiers_before_reentry() {
     for round in 0..6 {
         // Move away from the seam to re-arm it, then enter again. No direct
         // focus command may hide a failure to cross on the second trip.
-        for x in [1800, 1919] {
+        for (x, dx) in [(1800, -1), (1919, 119)] {
+            type_on(&f.controller, Input::Motion { dx, dy: 0 });
             f.controller.source.emit(Captured::Pointer {
                 x,
                 y: 500,
@@ -865,7 +866,8 @@ fn repeated_edge_round_trips_release_the_mouse_and_modifiers_before_reentry() {
 fn edge_history_is_available_through_the_engine_handle() {
     use tetituts::engine::api::{EdgeOutcome, Reply};
     let f = fleet(1);
-    for x in [1800, 1919] {
+    for (x, dx) in [(1800, -1), (1919, 119)] {
+        type_on(&f.controller, Input::Motion { dx, dy: 0 });
         f.controller.source.emit(Captured::Pointer {
             x,
             y: 500,

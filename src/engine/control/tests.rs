@@ -2,6 +2,7 @@ use super::controller::bridge;
 use super::*;
 use crate::ports::ChordAction;
 use crate::proto::{Message, LEASE_FAST_DEFAULT};
+use crate::router::EdgeHold;
 use crate::shared::{Belief, Shared};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicUsize;
@@ -351,7 +352,7 @@ impl Rig {
         let (source, src) = ScriptedSource::pair(caps, Vec::new());
         let controlling = Arc::new(AtomicBool::new(false));
         let (tgt, _tgt_rx) = mpsc::channel();
-        let ctl = Ctl::new(
+        let mut ctl = Ctl::new(
             HOST,
             ev,
             me,
@@ -362,6 +363,7 @@ impl Rig {
             Chord::default(),
             None,
         );
+        ctl.router.set_edge_hold(EdgeHold::NONE);
         let mut rig = Rig {
             ctl,
             rx,
@@ -1943,6 +1945,7 @@ fn control_spawns_and_shuts_down_with_real_threads() {
         chord: Chord::default(),
         watchdog: None,
         latency: None,
+        edge_hold: EdgeHold::NONE,
         start_source: true,
         shared_pointer: false,
         shared_only: false,
@@ -1993,6 +1996,7 @@ fn delayed_portal_caps_arrive_after_start_and_disappear_on_revocation() {
         chord: Chord::default(),
         watchdog: None,
         latency: None,
+        edge_hold: EdgeHold::NONE,
         start_source: false,
         shared_pointer: false,
         shared_only: false,
@@ -2102,6 +2106,7 @@ fn pending_consent_is_cancelled_on_disable_reenable_and_shutdown() {
         chord: Chord::default(),
         watchdog: None,
         latency: None,
+        edge_hold: EdgeHold::NONE,
         start_source: true,
         shared_pointer: false,
         shared_only: false,
@@ -2144,6 +2149,7 @@ fn spawn_dying() -> (Control, mpsc::Receiver<Ev>, TxSlot) {
         chord: Chord::default(),
         watchdog: None,
         latency: None,
+        edge_hold: EdgeHold::NONE,
         start_source: true,
         shared_pointer: false,
         shared_only: false,
@@ -2360,7 +2366,7 @@ impl Mesh {
                 bad: bad.clone(),
             };
             let timings: Timings = Arc::default();
-            let ctl = Ctl::new(
+            let mut ctl = Ctl::new(
                 id,
                 ev_tx.clone(),
                 ctl_tx.clone(),
@@ -2371,6 +2377,7 @@ impl Mesh {
                 Chord::default(),
                 None,
             );
+            ctl.router.set_edge_hold(EdgeHold::NONE);
             let tgt = Arc::new(Mutex::new(Tgt::new(
                 Box::new(guard),
                 screen.clone(),
@@ -3773,6 +3780,7 @@ fn shared_return_after_lost_up(own_mouse: bool) {
     };
     mesh.motion(B, -10, 0);
     mesh.emit(B, pointer(60));
+    mesh.motion(B, -60, 0);
     mesh.emit(B, pointer(0));
     assert_eq!(mesh.focus(B), FocusView::Peer(HOST));
 
@@ -3782,6 +3790,7 @@ fn shared_return_after_lost_up(own_mouse: bool) {
     mesh.at(HOST).src.set_any_held(false);
     if own_mouse {
         mesh.emit(HOST, pointer(1800));
+        mesh.motion(HOST, 119, 0);
         mesh.emit(HOST, pointer(1919));
     } else {
         mesh.motion(B, -80, 0);
@@ -3825,6 +3834,10 @@ impl Rig {
 
     fn push_edge(&mut self) {
         self.point(1950, 450);
+        self.capture(Captured::Input {
+            input: Input::Motion { dx: 69, dy: 0 },
+            at: self.clock.now(),
+        });
         self.point(2019, 450);
     }
 
@@ -4065,7 +4078,8 @@ fn direct_reversal(mouse: DeviceId) {
     for id in [HOST, B] {
         m.cmd(id, CtlCmd::SharedOnly(false));
     }
-    for x in [60, 0] {
+    for (x, dx) in [(60, -10), (0, -60)] {
+        m.motion(B, dx, 0);
         m.emit(
             B,
             Captured::Pointer {

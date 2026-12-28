@@ -19,6 +19,7 @@ use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{CaptureMode, Captured, ChordAction, SessionEvent};
 use tetituts::proto::{Caps, DeviceId, Perms, LEASE_FAST_DEFAULT};
+use tetituts::router::EdgeHold;
 use tetituts::testkit::net::*;
 use tetituts::testkit::SinkHandle;
 
@@ -254,10 +255,19 @@ struct Mesh {
 /// `roles[i]` = setelan peer `i`; `pairs` = (host, guest), izin kendali dua
 /// arah. Berjajar kiri ke kanan a | b | c; sesi dan tata letak siap.
 fn build(roles: &[Role], pairs: &[(usize, usize)]) -> Mesh {
+    build_with(roles, pairs, EdgeHold::NONE)
+}
+
+fn build_with(roles: &[Role], pairs: &[(usize, usize)], edge_hold: EdgeHold) -> Mesh {
     let p: Vec<TestPeer> = roles
         .iter()
         .enumerate()
-        .map(|(i, &role)| TestPeer::start(opts(NAMES[i], role)))
+        .map(|(i, &role)| {
+            TestPeer::start(PeerOpts {
+                edge_hold,
+                ..opts(NAMES[i], role)
+            })
+        })
         .collect();
     let links: Vec<_> = pairs
         .iter()
@@ -553,6 +563,29 @@ fn keyboard_follows_the_pointer_in_order_with_modifier_chords() {
     );
     assert!(a.sink.inputs().is_empty());
     m.clean();
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn reaching_the_edge_hands_off_only_after_a_steady_push() {
+    // The app's own edge setting, which the other tests here turn off.
+    let m = build_with(&[SHARED; 2], &[(A, B)], EdgeHold::default());
+    let a = &m.p[A];
+    m.settle_on_a();
+    for _ in 0..3 {
+        push_own_mouse_over_edge(a, W - 1, 400);
+        motion(a, 60, 0);
+        pointer_at(a, W - 1, 500);
+        motion(a, -400, 0);
+        pointer_at(a, W - 401, 500);
+    }
+    assert!(never(QUIET, || is_remote(&a.state(), m.p[B].id)));
+    pointer_at(a, W - 1, 500);
+    assert!(poll_until(WAIT, || {
+        motion(a, 5, 0);
+        is_remote(&a.state(), m.p[B].id)
+    }));
+    m.expect_holder(B);
 }
 
 // 4. Serah-terima tepi didorong mouse PEMEGANG sendiri, bolak-balik.

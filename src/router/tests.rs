@@ -81,6 +81,7 @@ impl Rig {
             now: Instant::now(),
             held: ManualHeld::new(),
         };
+        rig.r.set_edge_hold(EdgeHold::NONE);
         rig.send(RouterIn::PeerOnline {
             peer: B,
             params: params(1),
@@ -117,7 +118,18 @@ impl Rig {
         self.r.handle(input, self.now, &self.held)
     }
 
+    /// Every adapter reports the movement before the position it led to.
     fn pointer(&mut self, x: i32, y: i32) -> Vec<RouterOut> {
+        let (dx, dy) = self.r.last_pos.map_or((0, 0), |p| (x - p.0, y - p.1));
+        let mut out = Vec::new();
+        if (dx, dy) != (0, 0) {
+            out = self.input(Input::Motion { dx, dy });
+        }
+        out.extend(self.position(x, y));
+        out
+    }
+
+    fn position(&mut self, x: i32, y: i32) -> Vec<RouterOut> {
         self.send(RouterIn::Captured(Captured::Pointer { x, y, at: self.now }))
     }
 
@@ -1406,4 +1418,123 @@ fn lost_up_reconciliation_requires_a_clean_local_probe() {
     assert_eq!(requests(&out).len(), 1);
     assert!(sends(&out).is_empty());
     assert!(rig.r.visible_held.is_empty());
+}
+
+#[test]
+fn a_late_local_position_after_a_shared_entry_never_bounces_back() {
+    // B hands the shared pointer to this computer while the local trackpad is
+    // still moving. The entry MoveTo overtakes one local sample from the middle
+    // of the screen, so the next sample at the entry edge looks like a jump.
+    let mut rig = shared_rig();
+    follow(&mut rig, B);
+    rig.send(RouterIn::Focus(FocusTarget::Local));
+    let entry = RouterIn::Injected {
+        x: 100 + 1919,
+        y: 50 + 500,
+        dx: 0,
+        dy: 0,
+    };
+    assert!(rig.send(entry).is_empty());
+    rig.input(Input::Motion { dx: -3, dy: 0 });
+    assert!(rig.position(100 + 600, 50 + 300).is_empty());
+    let mut out = rig.input(Input::Motion { dx: 0, dy: 2 });
+    out.extend(rig.position(100 + 1919, 50 + 502));
+    assert!(out.is_empty(), "{out:?}");
+    assert!(rig.r.is_local());
+}
+
+// ------------------------------------------------------------ deliberate push
+
+impl Rig {
+    /// The app's own setting, with the pointer resting `away` pixels from the right edge.
+    fn holding(away: i32) -> Rig {
+        let mut rig = shared_rig();
+        rig.r.set_edge_hold(EdgeHold::default());
+        rig.position(100 + 1919 - away, 50 + 500);
+        rig
+    }
+
+    /// One mouse report `ms` after the previous one, stopped by the screen edge.
+    fn moved(&mut self, ms: u64, dx: i32) -> usize {
+        self.now += Duration::from_millis(ms);
+        let x = (self.r.last_pos.unwrap().0 + dx).min(100 + 1919);
+        let mut out = self.input(Input::Motion { dx, dy: 0 });
+        out.extend(self.position(x, 50 + 500));
+        requests(&out).len()
+    }
+}
+
+#[test]
+fn reaching_for_something_at_the_edge_stays_on_this_computer() {
+    // A fast flick overshoots by far more than the required distance.
+    let mut rig = Rig::holding(400);
+    for dx in [300, 300, 200, 80, 20, 4] {
+        assert_eq!(rig.moved(16, dx), 0);
+    }
+    // Resting against the edge and nudging it now and then is not a push.
+    for _ in 0..20 {
+        assert_eq!(rig.moved(400, 10), 0);
+    }
+    assert!(rig.r.is_local());
+}
+
+#[test]
+fn a_steady_push_crosses_after_the_hold_and_only_once_it_went_far_enough() {
+    let mut rig = Rig::holding(5);
+    assert_eq!(rig.moved(0, 10), 0);
+    // 144 ms at the edge.
+    for _ in 0..9 {
+        assert_eq!(rig.moved(16, 10), 0);
+    }
+    assert_eq!(rig.moved(16, 10), 1);
+
+    // Long enough, but only one pixel at a time.
+    let mut rig = Rig::holding(5);
+    assert_eq!(rig.moved(0, 10), 0);
+    for _ in 0..23 {
+        assert_eq!(rig.moved(16, 1), 0);
+    }
+    assert_eq!(rig.moved(16, 1), 1);
+}
+
+#[test]
+fn a_push_starts_over_after_a_pause_a_reversal_or_leaving_the_edge() {
+    for interrupt in [
+        (|rig: &mut Rig| assert_eq!(rig.moved(300, 10), 0)) as fn(&mut Rig),
+        |rig| {
+            // The movement reverses while the reported pixel stays the same.
+            rig.input(Input::Motion { dx: -1, dy: 0 });
+        },
+        |rig| assert_eq!(rig.moved(16, -50), 0),
+    ] {
+        let mut rig = Rig::holding(5);
+        for _ in 0..9 {
+            assert_eq!(rig.moved(16, 60), 0);
+        }
+        interrupt(&mut rig);
+        for _ in 0..9 {
+            assert_eq!(rig.moved(16, 60), 0);
+        }
+        assert!((0..3).any(|_| rig.moved(16, 60) == 1));
+    }
+}
+
+#[test]
+fn a_followers_mouse_needs_the_same_deliberate_push() {
+    let mut rig = Rig::holding(5);
+    let mut push = |ms| {
+        rig.now += Duration::from_millis(ms);
+        requests(&rig.send(RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx: 10,
+            dy: 0,
+        }))
+        .len()
+    };
+    assert_eq!(push(0), 0);
+    for _ in 0..9 {
+        assert_eq!(push(16), 0);
+    }
+    assert_eq!(push(16), 1);
 }

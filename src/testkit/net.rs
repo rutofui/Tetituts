@@ -1125,6 +1125,8 @@ impl PowerHint for CountingPower {
 pub struct PeerOpts {
     pub name: String,
     pub controller: bool,
+    /// Most tests cross on contact. `EdgeHold::default()` is the app's value.
+    pub edge_hold: crate::router::EdgeHold,
     pub manual_clock: bool,
     pub port: u16,
     pub identity: Option<Identity>,
@@ -1151,6 +1153,7 @@ impl PeerOpts {
         PeerOpts {
             name: name.to_string(),
             controller: false,
+            edge_hold: crate::router::EdgeHold::NONE,
             manual_clock: false,
             port: 0,
             identity: None,
@@ -1359,6 +1362,7 @@ impl TestPeer {
         let profile = format!("rig-{}", RIG_SEQ.fetch_add(1, Ordering::Relaxed));
         let mut cfg = EngineConfig::new(opts.name.clone(), opts.port, profile, receive, cache);
         cfg.controller = opts.controller;
+        cfg.edge_hold = opts.edge_hold;
         cfg.desktop = opts.desktop;
         cfg.ble_factory = opts.ble_factory;
         cfg.folder_drag = opts.folder_drag;

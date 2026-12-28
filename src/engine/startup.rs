@@ -126,6 +126,7 @@ pub(super) fn build(
         chord: settings.chord.clone(),
         watchdog,
         latency,
+        edge_hold: cfg.edge_hold,
         start_source: source_runs(&settings),
         shared_pointer: shared_mode(&settings),
         shared_only: shared_only(&settings),
