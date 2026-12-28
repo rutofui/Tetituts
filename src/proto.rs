@@ -102,6 +102,8 @@ bitflags::bitflags! {
         const TRANSFER_CHECKPOINTS = 1 << 18;
         /// Receiver can acknowledge an offer before preparing destination files.
         const TRANSFER_PREPARATION = 1 << 19;
+        /// BLE peers return stream credits early to bound radio queueing.
+        const BLE_CREDIT_PACING = 1 << 20;
     }
 }
 

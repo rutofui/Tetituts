@@ -565,6 +565,70 @@ fn live_availability_pauses_only_the_destination_edges_until_it_can_receive_inpu
 }
 
 #[test]
+fn broadcast_rechecks_access_and_display_identity_before_and_after_grants() {
+    for granted in [false, true] {
+        for replace_display in [false, true] {
+            let mut rig = Rig::observe();
+            let pending = requests(&rig.send(RouterIn::BroadcastStart {
+                members: vec![(B, 0), (C, 0)],
+                mode: Mode::Both,
+            }));
+            let id = pending[0].1;
+            if granted {
+                rig.lease(B, id, LeaseEvent::Granted);
+            }
+            rig.lease(C, pending[1].1, LeaseEvent::Granted);
+            let mut layout = three_in_a_row();
+            if let RouterIn::LayoutApplied { peer_monitors, .. } = &mut layout {
+                peer_monitors.get_mut(&C).unwrap()[0].scale_milli = 1500;
+                if replace_display {
+                    peer_monitors.get_mut(&B).unwrap()[0].id = "other".into();
+                }
+            }
+            let mut out = rig.send(layout);
+            if !replace_display {
+                assert!(ends(&out).is_empty());
+                out = rig.send(RouterIn::PeerOnline {
+                    peer: B,
+                    params: PeerParams {
+                        broadcast_approved: false,
+                        ..params(1)
+                    },
+                });
+            }
+            assert_eq!(ends(&out), [(B, id)]);
+            rig.send(three_in_a_row());
+            rig.send(RouterIn::PeerOnline {
+                peer: B,
+                params: params(1),
+            });
+            rig.lease(B, id, LeaseEvent::Granted);
+            assert_eq!(rig.r.focus(), FocusView::Broadcast { members: vec![C] });
+            assert_eq!(rig.r.capture_mode(), CaptureMode::Suppress);
+        }
+    }
+}
+
+#[test]
+fn changed_display_during_switch_cannot_inherit_a_pending_broadcast() {
+    let mut rig = Rig::observe();
+    let old = rig.enter_b(200);
+    rig.send(RouterIn::BroadcastStart {
+        members: vec![(B, 0), (C, 0)],
+        mode: Mode::Both,
+    });
+    let mut layout = three_in_a_row();
+    if let RouterIn::LayoutApplied { peer_monitors, .. } = &mut layout {
+        peer_monitors.get_mut(&B).unwrap().clear();
+    }
+    rig.send(layout);
+    let out = rig.lease(B, old, LeaseEvent::Expired);
+    let pending = requests(&out);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, C);
+}
+
+#[test]
 fn live_availability_loss_only_removes_the_affected_broadcast_member() {
     let mut rig = Rig::observe();
     let pending = requests(&rig.send(RouterIn::BroadcastStart {
@@ -1446,7 +1510,7 @@ fn a_late_local_position_after_a_shared_entry_never_bounces_back() {
 // ------------------------------------------------------------ deliberate push
 
 impl Rig {
-    /// The app's own setting, with the pointer resting `away` pixels from the right edge.
+    /// The library default, with the pointer resting `away` pixels from the right edge.
     fn holding(away: i32) -> Rig {
         let mut rig = shared_rig();
         rig.r.set_edge_hold(EdgeHold::default());
@@ -1498,6 +1562,88 @@ fn a_steady_push_crosses_after_the_hold_and_only_once_it_went_far_enough() {
 }
 
 #[test]
+fn responsive_crossing_waits_for_real_motion_then_requests_once() {
+    for (sample_ms, reports) in [(1, 16), (4, 4), (8, 2), (16, 2)] {
+        let mut rig = Rig::holding(5);
+        rig.r.set_edge_hold(EdgeHold::RESPONSIVE);
+        assert_eq!(rig.moved(0, 50), 0);
+        for _ in 1..reports {
+            assert_eq!(rig.moved(sample_ms, 6), 0);
+        }
+        assert_eq!(rig.moved(sample_ms, 6), 1);
+        assert_eq!(rig.moved(sample_ms, 6), 0);
+        assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
+        assert_eq!(rig.r.focus(), FocusView::Local);
+    }
+}
+
+#[test]
+fn responsive_edge_keeps_flicks_clicks_and_drift_local() {
+    let mut rig = Rig::holding(400);
+    rig.r.set_edge_hold(EdgeHold::RESPONSIVE);
+    for step in [300, 300, 200, 80, 20, 4] {
+        assert_eq!(rig.moved(16, step), 0);
+    }
+    for _ in 0..3 {
+        rig.now += Duration::from_millis(16);
+        assert!(rig.position(2019, 550).is_empty());
+    }
+    for _ in 0..3 {
+        assert_eq!(rig.moved(400, 60), 0);
+    }
+    assert_eq!(rig.moved(16, 60), 0);
+    rig.input(Input::Down(Control::Button(1)));
+    rig.input(Input::Up(Control::Button(1)));
+    assert_eq!(rig.moved(16, 6), 0);
+    assert_eq!(rig.moved(16, 6), 0);
+    assert!(rig.r.is_local());
+}
+
+#[test]
+fn responsive_follower_must_keep_pushing_on_its_own() {
+    let mut rig = Rig::holding(5);
+    rig.r.set_edge_hold(EdgeHold::RESPONSIVE);
+    assert_eq!(rig.moved(0, 6), 0);
+    assert_eq!(rig.moved(8, 6), 0);
+    for expected in [0, 0, 1] {
+        rig.now += Duration::from_millis(8);
+        let out = rig.send(RouterIn::Injected {
+            x: 2019,
+            y: 550,
+            dx: 6,
+            dy: 0,
+        });
+        assert_eq!(requests(&out).len(), expected);
+        assert!(captures(&out).is_empty() && sends(&out).is_empty());
+    }
+}
+
+#[test]
+fn sliding_during_the_grant_uses_the_latest_edge_point_without_replaying_input() {
+    let mut rig = Rig::observe();
+    let req = requests(&rig.push_right(200))[0].1;
+    for y in [260, 290, 310] {
+        rig.now += Duration::from_millis(8);
+        assert!(rig.pointer(2019, y).is_empty());
+    }
+    let out = rig.lease(B, req, LeaseEvent::Granted);
+    assert!(out
+        .iter()
+        .any(|o| matches!(o, RouterOut::WarpLocal { x: 2019, y: 310 })));
+    assert_eq!(
+        sends(&out),
+        [(
+            B,
+            Input::MoveTo {
+                monitor: 0,
+                x: 0,
+                y: normalize(260, 1080)
+            }
+        )]
+    );
+}
+
+#[test]
 fn a_push_starts_over_after_a_pause_a_reversal_or_leaving_the_edge() {
     for interrupt in [
         (|rig: &mut Rig| assert_eq!(rig.moved(300, 10), 0)) as fn(&mut Rig),
@@ -1537,4 +1683,65 @@ fn a_followers_mouse_needs_the_same_deliberate_push() {
         assert_eq!(push(16), 0);
     }
     assert_eq!(push(16), 1);
+}
+
+#[test]
+fn a_click_or_a_different_mouse_cannot_complete_a_previous_push() {
+    for click in [false, true] {
+        let mut rig = Rig::holding(5);
+        for _ in 0..10 {
+            assert_eq!(rig.moved(16, 10), 0);
+        }
+        if click {
+            rig.input(Input::Down(Control::Button(1)));
+            rig.input(Input::Up(Control::Button(1)));
+            assert_eq!(rig.moved(16, 10), 0);
+        } else {
+            rig.now += Duration::from_millis(16);
+            let out = rig.send(RouterIn::Injected {
+                x: 2019,
+                y: 550,
+                dx: 10,
+                dy: 0,
+            });
+            assert!(requests(&out).is_empty());
+            assert_eq!(rig.moved(16, 10), 0);
+        }
+        assert!((0..11).any(|_| rig.moved(16, 10) == 1));
+    }
+}
+
+#[test]
+fn reconnect_or_return_local_requires_a_new_edge_push() {
+    for reconnect in [true, false] {
+        let mut rig = Rig::holding(5);
+        for _ in 0..10 {
+            assert_eq!(rig.moved(16, 10), 0);
+        }
+        if reconnect {
+            rig.send(RouterIn::PeerOffline { peer: B });
+            rig.send(RouterIn::PeerOnline {
+                peer: B,
+                params: shared_params(3),
+            });
+        } else {
+            rig.send(RouterIn::Focus(FocusTarget::Local));
+        }
+        assert_eq!(rig.moved(16, 10), 0);
+        assert!((0..11).any(|_| rig.moved(16, 10) == 1));
+    }
+}
+
+#[test]
+fn a_follower_cannot_reuse_local_motion_waiting_for_a_position_sample() {
+    let mut rig = shared_rig();
+    rig.input(Input::Motion { dx: 40, dy: 0 });
+    let out = rig.send(RouterIn::Injected {
+        x: 2019,
+        y: 550,
+        dx: -1,
+        dy: 0,
+    });
+    assert!(requests(&out).is_empty());
+    assert!(rig.r.is_local());
 }

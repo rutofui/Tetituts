@@ -20,7 +20,7 @@ use tetituts::engine::api::{
 use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{Captured, ClipContent};
-use tetituts::proto::{DeviceId, OfferId, Perms, RouteKind};
+use tetituts::proto::{Caps, DeviceId, OfferId, Perms, RouteKind};
 use tetituts::testkit::net::*;
 use tetituts::testkit::{FakeBle, PipeOpts, SinkHandle};
 
@@ -455,6 +455,20 @@ fn a_pairing_sas_and_tls_run_on_channel_zero_without_any_ip_address() {
 // ================================================================== b. lease dan input urut
 
 #[test]
+fn attaching_a_radio_does_not_advertise_ble_pacing_on_tcp() {
+    let fake = FakeBle::new();
+    let host = peer("host", &fake);
+    let guest = peer("guest", &fake);
+    pair(&host, &guest, all_perms(), true);
+    wait_session(&guest, &host);
+    for (local, remote) in [(&host, &guest), (&guest, &host)] {
+        let view = local.peer_view(remote.id).unwrap();
+        assert_ne!(view.route.unwrap().kind, RouteKind::Ble);
+        assert!(!view.caps.contains(Caps::BLE_CREDIT_PACING));
+    }
+}
+
+#[test]
 fn b_lease_and_input_arrive_in_order_over_ble() {
     // MTU minimum GATT (20): tiap pesan membawa 11 byte muatan.
     let d = Duo::new(PipeOpts {
@@ -589,6 +603,56 @@ fn transfer_running(p: &TestPeer, offer: OfferId) -> bool {
 /// berumur 1500 ms (heartbeat 400 ms); input yang tertunda > setengah masa lease berisiko
 /// kedaluwarsa. Batas ini = `LEASE_SLOW_DEFAULT.0 / 2` (750 ms, sama dengan GF-BLE.9 p95 RTT).
 const INPUT_P95_BOUND: Duration = Duration::from_millis(750);
+
+#[test]
+fn slow_radio_with_a_deep_queue_keeps_control_and_accepts_a_file_during_text() {
+    let d = Duo::new(PipeOpts {
+        mtu: 512,
+        rate_bytes_per_sec: Some(20 * 1024),
+        jitter: Some(Duration::from_millis(4)),
+        seed: 74,
+        depth: 64,
+        ..PipeOpts::default()
+    });
+    update_settings(&d.tgt, |s| s.auto_accept_files = true);
+    d.focus_tgt();
+    let session = |a: &TestPeer, b: &TestPeer| {
+        let v = a.peer_view(b.id).unwrap();
+        assert!(v.online && v.caps.contains(Caps::BLE_CREDIT_PACING));
+        assert_eq!(v.route.unwrap().kind, RouteKind::Ble);
+        v.session.unwrap()
+    };
+    let before = (session(&d.ctrl, &d.tgt), session(&d.tgt, &d.ctrl));
+    let text = "qaBt".repeat(24 * 1024);
+    let src = write_file(d.scratch.path(), "mixed.bin", 64 * 1024, 9);
+    d.ctrl.clipboard.external_set_text(&text);
+    let offer = send(&d.ctrl, d.tgt.id, &src);
+    wait_transfer(&d.ctrl, offer, "file running", |t| {
+        matches!(t.state, TransferState::Running)
+    });
+    let expected = ClipContent::Text(text);
+    assert_ne!(d.tgt.clipboard.content(), expected);
+
+    let events: Vec<_> = (0..200)
+        .flat_map(|i| [key(4 + i % 26), key_up(4 + i % 26)])
+        .collect();
+    for &event in &events {
+        type_on(&d.ctrl, event);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(poll_until(SLOW_WAIT, || got(&d.tgt.sink).len() >= events.len()));
+    wait_transfer(&d.ctrl, offer, "file done", is_done);
+    assert_same_file(&src, &recv_dir(&d.tgt).join("mixed.bin"));
+    assert!(poll_until(SLOW_WAIT, || d.tgt.clipboard.content() == expected));
+    assert_eq!(got(&d.tgt.sink), events);
+    assert_eq!(before, (session(&d.ctrl, &d.tgt), session(&d.tgt, &d.ctrl)));
+    assert_eq!(d.ctrl.state().focus.mode, FocusMode::Remote);
+    assert!(d.tgt.state().controlled_by.is_some());
+    assert_eq!(
+        lease_ended_notices(&d.ctrl) + lease_ended_notices(&d.tgt),
+        0
+    );
+}
 
 #[test]
 fn d_e_f_input_latency_lease_and_keepalive_hold_while_a_file_and_one_mib_of_text_stream() {

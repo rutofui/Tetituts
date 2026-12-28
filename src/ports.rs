@@ -718,6 +718,11 @@ pub struct Adapters {
 
 /// Aliran byte non-blocking, bebas mio/rustls.
 pub trait DuplexIo: Send {
+    /// May the mux seal a new TLS record? A transport returning false must
+    /// wake the writer when ready. Already sealed records always drain.
+    fn can_start_record(&mut self) -> bool {
+        true
+    }
     /// `WouldBlock` bila kosong; `Ok(0)` = tutup.
     fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     /// `WouldBlock` bila penuh.

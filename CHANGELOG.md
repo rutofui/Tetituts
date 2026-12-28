@@ -6,7 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ## [Unreleased]
 
+## [0.1.34-alpha] — 2026-12-29
+
 ### Added
+- **Bluetooth-only control.** Launch Tetituts with `--bluetooth-control` to keep control on Bluetooth for that session. Your saved network addresses remain available for the next ordinary launch.
 - **Help inside the app.** **Get help** next to a problem or in a message opens the matching part of the troubleshooting guide. It works offline and matches the installed version. Browse all topics from the same panel.
 - **Record shortcut.** Press the new return shortcut in **Settings → Mouse & keyboard** instead of building it from lists. Tetituts refuses combinations that type text or that apps and the system often use.
 - **Theme.** Choose System, Light or Dark in **Settings → General**. Title bars and menus follow the choice.
@@ -36,7 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Connecting by address** works on a direct LAN without a gateway. Addresses refresh when interfaces change. **Check connection** distinguishes a paired computer from a reachable computer whose identity still needs checking.
 - **Sharing** shows a searchable selection, name conflicts, the reviewed receiving folder and preparation progress before files are offered. Cancel remains available during file checks.
 - **Receiving files** supports search across large offers, name conflicts and saved results. Rename drafts survive page changes. Use **Find unresolved** to finish a batch or **Not saved** to check skipped and failed items.
-- **Screen edges** hand over control only when you keep pushing for a moment after the pointer reaches the edge. Reaching for a sidebar, a menu or a close button at a connected edge stays on the same computer.
+- **Screen edges** respond to a short, steady push. The desktop can request control after 16 ms of continued movement and uses the latest position along the edge when the other computer responds. Touching the boundary or making a single flick keeps control local.
 - **Display placement** offers **Change position** after pairing. Select a computer to place it beside your own displays. Several displays of one computer move together. Occupied sides are marked. Choose a free side and select **Apply**. Undo and redo work before saving. If the screens change, the draft stays available for review.
 - **Windows edge transfers** now wait for release by default. You can enable immediate sending on contact for a particular recipient. Existing immediate-send choices are preserved.
 - **Manual updates** include **Open GitHub Releases** in Settings. If the browser cannot open, you can copy the address. Test packages keep their own update instructions.
@@ -44,6 +47,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 - **Show files** can select received items in a compatible Linux file manager. For batches with multiple saved items, **Show in folder** locates an individual result under its final name. Search, focus and paging survive the trip to the file manager.
 
 ### Fixed
+- **Bluetooth input on Windows.** When Windows initiates a Bluetooth connection, Tetituts requests shorter radio intervals for more responsive pointing and typing. It releases the request on disconnect and uses the system defaults if the request is unavailable.
+- **Bluetooth transfers.** When both computers support the new flow control, Tetituts limits how much data can wait on the radio and batches typing while it drains. A file offer can now reach the other computer while a large clipboard text is still arriving. Simultaneous connections keep the Bluetooth link selected for control and file transfers.
+- **Bluetooth on macOS.** After pairing, Tetituts gives macOS time to close the previous connection before opening control on the same device. A repeated notification from macOS can no longer replace an active data stream.
+- **Screen edges.** Clicks, switching between a local and remote mouse, and reconnecting to the destination reset an unfinished push. Returning from sleep or unlocking discards queued mouse and keyboard input from before the desktop resumed.
+- **Dragging between Explorer and Finder.** Starting a new drag clears the previous preview and any unused folder selection. The file pointer enters within the shared part of the screen edge, including at its last pixel.
+- **Broadcast.** A computer leaves the selection if its access changes or a different display takes the selected monitor’s place, even while the session is starting. Other selected computers can continue.
+- **Bluetooth on Windows.** Queued writes stay with their original connection when a computer reconnects. A failed write closes that connection so a later session can start cleanly.
+- **Wayland.** Repeated activation signals preserve held keys. A new activation returns control from the old session first. An expired input stream start can no longer confirm a later crossing.
 - **Shared pointer** no longer jumps back to the other computer right after it arrives while the local mouse or trackpad is moving.
 - **Wayland control.** If the desktop pauses or closes an active input session, Tetituts checks for the interruption even when no one is typing or moving the mouse. If a button was still held when access ended, the receiving computer explains how to finish releasing it locally.
 - **Control recovery.** The main window can request control back before the workspace receives device status. It shows when a retry is in progress, explains a failed retry and keeps the return shortcut visible while a request is pending.

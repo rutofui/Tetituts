@@ -61,6 +61,69 @@ impl BroadcastSession {
     }
 }
 impl Router {
+    #[cfg(feature = "net")]
+    pub(crate) fn broadcast_selected(&self, peer: DeviceId) -> bool {
+        match &self.state {
+            State::Broadcast(b) => b.members.contains_key(&peer),
+            State::Switching(Switching {
+                phase:
+                    Phase::Free(Action::Broadcast { members, .. })
+                    | Phase::Ending {
+                        action: Action::Broadcast { members, .. },
+                        ..
+                    },
+                ..
+            }) => members.iter().any(|(id, _)| *id == peer),
+            _ => false,
+        }
+    }
+
+    /// A lease names a display by index. Do not let a replacement display
+    /// inherit the original selection, even while waiting for the first grant.
+    pub(super) fn check_broadcast_displays(
+        &mut self,
+        next: &BTreeMap<DeviceId, Vec<MonitorInfo>>,
+        out: &mut Vec<RouterOut>,
+    ) {
+        let state = self.take();
+        let unchanged = |peer: &DeviceId, index: u16| {
+            let index = usize::from(index);
+            let old = self.peer_monitors.get(peer).and_then(|ms| ms.get(index));
+            let new = next.get(peer).and_then(|ms| ms.get(index));
+            old.map(|m| &m.id) == new.map(|m| &m.id)
+        };
+        self.state = match state {
+            State::Broadcast(mut b) => {
+                let lost: Vec<_> = b
+                    .members
+                    .iter()
+                    .filter(|(peer, m)| !unchanged(peer, m.monitor))
+                    .map(|(peer, _)| *peer)
+                    .collect();
+                for peer in lost {
+                    self.bcast_remove(&mut b, peer, true, out);
+                }
+                self.bcast_settle(b, out)
+            }
+            State::Switching(mut sw) => match &mut sw.phase {
+                Phase::Free(Action::Broadcast { members, .. })
+                | Phase::Ending {
+                    action: Action::Broadcast { members, .. },
+                    ..
+                } => {
+                    members.retain(|(peer, index)| unchanged(peer, *index));
+                    if members.is_empty() {
+                        self.fail_switch(out)
+                    } else {
+                        State::Switching(sw)
+                    }
+                }
+                _ => State::Switching(sw),
+            },
+            other => other,
+        };
+    }
+
     pub(super) fn on_broadcast_start(
         &mut self,
         members: Vec<(DeviceId, u16)>,

@@ -113,7 +113,9 @@ impl Engine {
             input_ready: h.caps.contains(Caps::CONTROL_TARGET),
             pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
             swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
-            broadcast_approved: h.perms.broadcast && h.perms.control,
+            broadcast_approved: h.perms.broadcast
+                && h.perms.control
+                && h.caps.contains(Caps::BROADCAST_TARGET),
             monitors: h.monitors.clone(),
             shared: self.is_shared_peer(peer),
         };

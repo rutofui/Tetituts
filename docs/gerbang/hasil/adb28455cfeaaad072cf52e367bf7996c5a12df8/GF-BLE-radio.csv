@@ -1,0 +1,4 @@
+round,peripheral_accept_utc,scan_ms,connect_ms,rssi_dbm,write_limit_bytes,notify_limit_bytes,echoes_64_bytes,rtt_min_ms,rtt_median_ms,rtt_p95_ms,rtt_max_ms,data_bytes_per_direction,data_echo_seconds,done_okay
+1,2026-12-28T06:37:24.584Z,363.166,1693.720,-60,512,512,32,57.927,59.916,90.343,90.427,65536,11.278681,true
+2,2026-12-28T06:37:44.354Z,338.951,1605.546,-44,512,512,32,58.215,60.223,89.555,90.679,65536,10.801260,true
+3,2026-12-28T06:38:03.644Z,344.624,1541.749,-44,512,512,32,58.921,60.066,89.620,89.650,65536,11.281935,true

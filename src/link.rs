@@ -26,7 +26,9 @@
 //! tinggi. NORMAL: pesan lain dan `Part`. Urutan pilih tiap kali buffer keluar
 //! TLS kosong: (1) keluaran internal (Pong/Ping keepalive), (2) antrean tinggi
 //! (digabung per batch kecil), (3) potongan `Part` aktif berikutnya, (4) pesan
-//! normal berikutnya. Isi plaintext ke `rustls` HANYA bila `!wants_write()`,
+//! normal berikutnya. Pada BLE, pesan transfer di depan antrean boleh menyela teks
+//! clipboard yang sedang dipotong agar tawaran tidak kedaluwarsa saat mengantre.
+//! Isi plaintext ke `rustls` HANYA bila `!wants_write()`,
 //! artinya penulisan sebelumnya sudah tuntas ke lapisan bawah (soket atau
 //! `DuplexIo`). Jadi di depan sebuah frame tinggi paling banyak ada: satu frame
 //! (satu `Part` + kepala, paling banyak dua record TLS) yang sudah di buffer TLS,
@@ -362,6 +364,32 @@ enum Normal {
     Parts(PartWriter),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormalKind {
+    Text,
+    Transfer,
+    Other,
+}
+
+impl NormalKind {
+    fn of(m: &Message) -> Self {
+        match m {
+            Message::ClipData { .. }
+            | Message::ClipOffer {
+                payload: crate::proto::ClipPayload::Text(_),
+                ..
+            } => Self::Text,
+            Message::TransferOffer { .. }
+            | Message::TransferAnswer { .. }
+            | Message::TransferPreparing { .. }
+            | Message::TransferCancel { .. }
+            | Message::TransferVerified { .. }
+            | Message::TransferDone { .. } => Self::Transfer,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl Normal {
     fn size(&self) -> usize {
         match self {
@@ -374,7 +402,7 @@ impl Normal {
 #[derive(Default)]
 struct Queues {
     high: VecDeque<High>,
-    normal: VecDeque<Normal>,
+    normal: VecDeque<(NormalKind, Normal)>,
     normal_bytes: usize,
     closing: bool,
     closed: bool,
@@ -478,7 +506,7 @@ impl Shared {
         Ok(())
     }
 
-    fn push_normal(&self, item: Normal) -> Result<(), SendError> {
+    fn push_normal(&self, kind: NormalKind, item: Normal) -> Result<(), SendError> {
         let size = item.size();
         let mut q = lock(&self.q);
         if q.closing || q.closed {
@@ -490,7 +518,7 @@ impl Shared {
             return Err(SendError::Backpressure);
         }
         q.normal_bytes += size;
-        q.normal.push_back(item);
+        q.normal.push_back((kind, item));
         drop(q);
         self.wake();
         Ok(())
@@ -546,6 +574,14 @@ pub struct Mux;
 impl Mux {
     /// Mulai thread I/O untuk `conn`. Lihat kepala berkas untuk semantik.
     pub fn spawn(conn: NbConnection, cfg: MuxConfig) -> io::Result<(MuxHandle, Receiver<Inbound>)> {
+        Self::spawn_for_link(conn, cfg, false)
+    }
+
+    pub(crate) fn spawn_for_link(
+        conn: NbConnection,
+        cfg: MuxConfig,
+        is_ble: bool,
+    ) -> io::Result<(MuxHandle, Receiver<Inbound>)> {
         let cfg = cfg.resolved()?;
         let NbConnection {
             tls,
@@ -593,6 +629,9 @@ impl Mux {
             lifetime: Some(lifetime),
             internal: VecDeque::new(),
             active: None,
+            is_ble,
+            clipboard: None,
+            clipboard_turn: false,
             scratch: Vec::new(),
             next_seq: 0,
             inbuf: Vec::new(),
@@ -703,7 +742,7 @@ impl MuxHandle {
         if priority == Priority::Normal && data.len() > part_limit && m.allowed_in_part() {
             let stream = sh.next_stream.fetch_add(1, Ordering::Relaxed);
             return match PartWriter::from_validated(stream, data, sh.cfg.part_bytes) {
-                Ok(writer) => sh.push_normal(Normal::Parts(writer)),
+                Ok(writer) => sh.push_normal(NormalKind::of(&m), Normal::Parts(writer)),
                 Err(_) => self.reject(),
             };
         }
@@ -713,7 +752,7 @@ impl MuxHandle {
         let wire = wire_tagged(FrameTag::Msg.as_u8(), &data);
         match priority {
             Priority::High => sh.push_high_wire(wire),
-            Priority::Normal => sh.push_normal(Normal::Inline(wire)),
+            Priority::Normal => sh.push_normal(NormalKind::of(&m), Normal::Inline(wire)),
         }
     }
 
@@ -808,6 +847,9 @@ struct Engine {
     /// Pong/Ping keepalive (tidak terkena batas antrean, dibatasi `MAX_INTERNAL`).
     internal: VecDeque<Vec<u8>>,
     active: Option<PartWriter>,
+    is_ble: bool,
+    clipboard: Option<PartWriter>,
+    clipboard_turn: bool,
     scratch: Vec<u8>,
     next_seq: u64,
     inbuf: Vec<u8>,
@@ -1161,6 +1203,11 @@ impl Engine {
         if self.tls.wants_write() || self.notified {
             return Ok(false);
         }
+        if let Io::Generic(io) = &mut self.io {
+            if !io.can_start_record() {
+                return Ok(false);
+            }
+        }
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
         while let Some(w) = self.internal.pop_front() {
@@ -1186,7 +1233,10 @@ impl Engine {
     /// Ambil frame tinggi berurutan (digabung sampai `BATCH_BYTES`) ke `buf`.
     fn take_high(&mut self, buf: &mut Vec<u8>) {
         let mut q = lock(&self.shared.q);
-        while buf.len() < BATCH_BYTES {
+        // Leave space for the final input frame and TLS overhead inside
+        // the BLE control window, even with a partial grant outstanding.
+        let limit = if self.is_ble { 896 } else { BATCH_BYTES };
+        while buf.len() < limit {
             match q.high.pop_front() {
                 Some(High::Wire(w)) => {
                     #[cfg(test)]
@@ -1227,26 +1277,58 @@ impl Engine {
         }
     }
 
+    fn take_part(writer: &mut Option<PartWriter>) -> Option<Vec<u8>> {
+        match writer.as_mut()?.next() {
+            Some(p) => Some(wire_tagged(FrameTag::Part.as_u8(), &p)),
+            None => {
+                *writer = None;
+                None
+            }
+        }
+    }
+
     /// Potongan `Part` aktif berikutnya, atau awal pesan normal berikutnya.
     fn next_normal(&mut self) -> Option<Vec<u8>> {
         loop {
-            if let Some(w) = self.active.as_mut() {
-                match w.next() {
-                    Some(p) => return Some(wire_tagged(FrameTag::Part.as_u8(), &p)),
-                    None => self.active = None,
+            // Alternate long manifests with text so the clipboard fetch
+            // continues to see progress even on a slow radio.
+            if std::mem::take(&mut self.clipboard_turn) {
+                if let Some(part) = Self::take_part(&mut self.clipboard) {
+                    return Some(part);
                 }
             }
+            if let Some(part) = Self::take_part(&mut self.active) {
+                self.clipboard_turn = self.clipboard.is_some();
+                return Some(part);
+            }
+            // Only a transfer at the head of the FIFO may interrupt BLE
+            // clipboard text. Keep each transfer in order, including a
+            // multipart manifest. PartReader supports four stream IDs and
+            // we use at most two. High priority still runs before each Part.
             let item = {
                 let mut q = lock(&self.shared.q);
+                if self.clipboard.is_some()
+                    && !matches!(q.normal.front(), Some((NormalKind::Transfer, _)))
+                {
+                    drop(q);
+                    if let Some(part) = Self::take_part(&mut self.clipboard) {
+                        return Some(part);
+                    }
+                    continue;
+                }
                 let item = q.normal.pop_front();
-                if let Some(i) = &item {
+                if let Some((_, i)) = &item {
                     q.normal_bytes = q.normal_bytes.saturating_sub(i.size());
                 }
                 item
             };
             match item? {
-                Normal::Inline(w) => return Some(w),
-                Normal::Parts(w) => self.active = Some(w),
+                (_, Normal::Inline(w)) => {
+                    self.clipboard_turn = self.clipboard.is_some();
+                    return Some(w);
+                }
+                (NormalKind::Text, Normal::Parts(w)) if self.is_ble => self.clipboard = Some(w),
+                (_, Normal::Parts(w)) => self.active = Some(w),
             }
         }
     }
@@ -1262,6 +1344,7 @@ impl Engine {
             || self.notified
             || !self.internal.is_empty()
             || self.active.is_some()
+            || self.clipboard.is_some()
             || self.tls.wants_write()
             || !self.queues_empty()
         {

@@ -592,7 +592,23 @@ fn broadcast_tracks_only_requested_members_until_they_rejoin() {
         mode: Mode::Both,
     });
     let focus = |members| CtlEvent::Focus(FocusView::Broadcast { members });
+    eng.handle_ctl(CtlEvent::BroadcastRemoved {
+        attempt: 1,
+        peer: second,
+    });
+    eng.handle_ctl(CtlEvent::BroadcastRemoved {
+        attempt: 2,
+        peer: other,
+    });
+    assert!(eng.build_state().focus.evicted.is_empty());
+    eng.handle_ctl(CtlEvent::BroadcastRemoved {
+        attempt: 2,
+        peer: first,
+    });
+    assert_eq!(eng.build_state().focus.evicted, [first]);
+    eng.handle_ctl(focus(vec![second]));
     eng.handle_ctl(focus(vec![first, second, other]));
+    assert!(eng.build_state().focus.evicted.is_empty());
     eng.handle_ctl(focus(vec![second]));
     eng.handle_ctl(CtlEvent::BroadcastEnded(1));
     assert_eq!(eng.core.broadcast.as_ref().unwrap().evicted, [first]);

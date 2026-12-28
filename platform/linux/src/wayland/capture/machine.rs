@@ -284,6 +284,8 @@ pub(crate) struct ReleaseOp {
     pub(crate) at: Option<(f64, f64)>,
 }
 
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct Installed {
     rev: u32,
     barriers: Vec<Barrier>,
@@ -293,7 +295,7 @@ pub(crate) struct Core {
     ctl: CaptureSettings,
     out: Emitter,
     active: Option<Active>,
-    early_sequence: Option<u32>,
+    early_sequence: Option<(u32, Instant)>,
     installed: Option<Installed>,
     held: BTreeSet<Control>,
     motion_rem: (f64, f64),
@@ -391,6 +393,7 @@ impl Core {
     /// Himpunan tidak berlaku lagi (gagal/dibatalkan zona): tanpa aktivasi sampai `set_barriers`.
     pub(crate) fn clear_barriers(&mut self) {
         self.installed = None;
+        self.early_sequence = None;
     }
 
     #[cfg(target_os = "linux")]
@@ -435,10 +438,12 @@ impl Core {
     /// The portal and EIS use independent sockets. Either one can arrive
     /// first, and a keyboard and a pointer can each announce the same start.
     pub(crate) fn emulating(&mut self, now: Instant, sequence: u32) {
-        if self.active.is_some_and(|a| a.id == sequence) {
-            self.confirm_activation(now);
+        if let Some(a) = self.active.filter(|a| a.id == sequence) {
+            if now.saturating_duration_since(a.since) < ACTIVATION_TIMEOUT {
+                self.confirm_activation(now);
+            }
         } else {
-            self.early_sequence = Some(sequence);
+            self.early_sequence = Some((sequence, now));
         }
     }
 
@@ -472,6 +477,15 @@ impl Core {
             return None;
         }
         let activation = id.filter(|&i| i != 0);
+        // A repeated signal is still the same grab. Reinitializing it
+        // would forget held keys and wait for an EIS start already consumed.
+        if self.active.is_some_and(|a| Some(a.id) == activation) {
+            return None;
+        }
+        let early = self
+            .early_sequence
+            .take()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < ACTIVATION_TIMEOUT);
         let reject_at = pos.map(|(x, y)| (f64::from(x), f64::from(y)));
         let Some(inst) = &self.installed else {
             return Some(ReleaseOp {
@@ -495,15 +509,20 @@ impl Core {
                 ((i64::from(seg.y1) + i64::from(seg.y2)) / 2) as i32,
             ),
         };
-        self.end_active();
+        if self.live() {
+            // A newer grab supersedes the previous one even when its
+            // Deactivated signal is still queued on the portal socket.
+            self.compositor_released(now);
+        } else {
+            self.end_active();
+        }
         self.active = Some(Active {
             id: id.unwrap_or(0),
             barrier: seg.id,
             since: now,
             pending: Some((rev, x, y)),
         });
-        let early = self.early_sequence.take();
-        if activation.is_none() || activation == early {
+        if activation.is_none() || activation == early.map(|(sequence, _)| sequence) {
             self.confirm_activation(now);
         }
         None
@@ -511,6 +530,9 @@ impl Core {
 
     /// `Deactivated`: hanya aktivasi yang sama (atau tanpa id) yang berarti compositor melepas.
     pub(crate) fn deactivated(&mut self, now: Instant, id: Option<u32>) {
+        if id.is_none() || self.early_sequence.is_some_and(|(seq, _)| Some(seq) == id) {
+            self.early_sequence = None;
+        }
         let Some(a) = self.active else { return };
         if id.is_some_and(|i| i != a.id) {
             return; // pemberitahuan terlambat untuk aktivasi lama
@@ -521,6 +543,7 @@ impl Core {
     /// `Disabled` oleh compositor: bila sedang aktif -> `ForceLocal(CompositorReleased)`.
     /// Pemanggil lalu `Enable` ulang.
     pub(crate) fn disabled(&mut self, now: Instant) {
+        self.early_sequence = None;
         if self.active.is_some() {
             self.compositor_released(now);
         }
@@ -741,9 +764,7 @@ impl Core {
         if let Some(a) = self.active {
             // An activation without EIS would swallow even the emergency
             // chord. Release without taking a remote lease and expose retry.
-            if a.pending.is_some()
-                && now.saturating_duration_since(a.since) >= Duration::from_secs(1)
-            {
+            if a.pending.is_some() && now.saturating_duration_since(a.since) >= ACTIVATION_TIMEOUT {
                 self.fatal(now);
                 return Some(release_op(a, None));
             }
@@ -982,6 +1003,53 @@ mod tests {
     }
 
     #[test]
+    fn repeated_activation_preserves_keys_and_replacement_releases_before_handoff() {
+        let (mut c, rx, now) = active_core(12);
+        drain(&rx);
+        c.key(now, KEY_A, true);
+        c.activated(now, Some(42), None, Some(7));
+        assert!(c.any_held());
+        assert!(c.live());
+        drain(&rx);
+        c.emulating(now, 43);
+        c.activated(now, Some(43), None, Some(7));
+        c.deactivated(now, Some(42));
+        assert!(c.live());
+        assert!(!c.any_held());
+        assert!(matches!(
+            drain(&rx).as_slice(),
+            [
+                Captured::ForceLocal(ForceReason::CompositorReleased),
+                Captured::Activated { activation: 43, .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn stale_eis_start_cannot_confirm_a_new_portal_activation() {
+        for reason in ["disabled", "deactivated", "expired", "barriers"] {
+            let (mut c, rx) = core(8);
+            let mut now = Instant::now();
+            c.commit_barriers(1, &[bar(7, 100, 0, 199)]);
+            c.emulating(now, 42);
+            match reason {
+                "disabled" => c.disabled(now),
+                "deactivated" => c.deactivated(now, Some(42)),
+                "barriers" => {
+                    c.clear_barriers();
+                    c.commit_barriers(2, &[bar(7, 100, 0, 199)]);
+                }
+                _ => now += ACTIVATION_TIMEOUT,
+            }
+            c.activated(now, Some(42), None, Some(7));
+            assert!(!c.live(), "{reason}");
+            assert!(drain(&rx).is_empty());
+            c.emulating(now, 42);
+            assert!(c.live());
+        }
+    }
+
+    #[test]
     fn portal_hit_without_an_eis_stream_cannot_trap_the_pointer_or_request_control() {
         let (mut c, rx) = core(8);
         let now = Instant::now();
@@ -989,6 +1057,8 @@ mod tests {
         c.emulating(now, 93);
         c.activated(now, Some(94), None, Some(7));
         assert!(c.tick(now + Duration::from_millis(999)).is_none());
+        c.emulating(now + ACTIVATION_TIMEOUT, 94);
+        assert!(!c.live());
         let op = c.tick(now + Duration::from_secs(1)).unwrap();
         assert_eq!(op.activation, Some(94));
         assert_eq!(op.at, None);

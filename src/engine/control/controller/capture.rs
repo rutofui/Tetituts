@@ -346,6 +346,11 @@ impl Ctl {
         if gen != self.source_gen || self.capture.is_none() {
             return;
         }
+        if let Captured::Input { at, .. } | Captured::Pointer { at, .. } = c {
+            if self.resumed_at.is_some_and(|start| at < start) {
+                return;
+            }
+        }
         if self.control_blocked() {
             match c {
                 // Keep the router's pre-lock held-key bookkeeping current.

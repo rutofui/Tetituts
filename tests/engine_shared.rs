@@ -569,7 +569,7 @@ fn keyboard_follows_the_pointer_in_order_with_modifier_chords() {
 #[cfg(not(target_os = "linux"))]
 fn reaching_the_edge_hands_off_only_after_a_steady_push() {
     // The app's own edge setting, which the other tests here turn off.
-    let m = build_with(&[SHARED; 2], &[(A, B)], EdgeHold::default());
+    let m = build_with(&[SHARED; 2], &[(A, B)], EdgeHold::RESPONSIVE);
     let a = &m.p[A];
     m.settle_on_a();
     for _ in 0..3 {
@@ -586,6 +586,90 @@ fn reaching_the_edge_hands_off_only_after_a_steady_push() {
         is_remote(&a.state(), m.p[B].id)
     }));
     m.expect_holder(B);
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn responsive_edges_round_trip_with_one_mouse_over_ble() {
+    use tetituts::proto::RouteKind;
+    use tetituts::testkit::{FakeBle, PipeOpts};
+
+    let radio = FakeBle::new();
+    radio.set_pipe_opts(PipeOpts {
+        mtu: 185,
+        jitter: Some(Duration::from_millis(2)),
+        seed: 74,
+        ..PipeOpts::default()
+    });
+    let start = |name| {
+        TestPeer::start(PeerOpts {
+            edge_hold: EdgeHold::RESPONSIVE,
+            ..opts(name, SHARED).ble(radio.transport(name))
+        })
+    };
+    let m = Mesh {
+        p: vec![start("a"), start("b")],
+        links: vec![],
+    };
+    let (a, b) = (&m.p[A], &m.p[B]);
+    let id = ble_candidate_id(a, "b");
+    pair_ble(b, a, &id, control(), control(), false, false);
+    wait_session(a, b);
+    apply_row(a, &[(a.id, 0), (b.id, W)], &[a, b]);
+    m.settle_on_a();
+
+    // A single overshoot must not change screens. Continue with A's mouse.
+    push_own_mouse_over_edge(a, W - 1, 120);
+    assert!(never(QUIET, || suppressed(a)));
+    assert!(poll_until(WAIT, || {
+        if suppressed(a) {
+            return true;
+        }
+        motion(a, 8, 0);
+        false
+    }));
+    m.expect_holder(B);
+    // MoveTo encodes the entire monitor in 0..=u16::MAX.
+    let landed = |p: &TestPeer, edge: u16| {
+        p.sink
+            .inputs()
+            .iter()
+            .any(|i| matches!(i, Input::MoveTo { x, .. } if *x == edge))
+    };
+    assert!(poll_until(WAIT, || landed(b, 0)));
+
+    // A is now the follower. Bring the same mouse inside B before reversing.
+    motion(a, 80, 0);
+    assert!(poll_until(WAIT, || b
+        .sink
+        .pointer()
+        .is_some_and(|(x, _)| x >= 80)));
+    motion(a, -4000, 0);
+    assert!(poll_until(WAIT, || {
+        if visible(a) {
+            return true;
+        }
+        motion(a, -8, 0);
+        false
+    }));
+    m.expect_holder(A);
+    assert!(poll_until(WAIT, || landed(a, u16::MAX)));
+    assert_eq!(a.sink.pointer().map(|p| p.0), Some(W - 1));
+    for (p, q) in [(a, b), (b, a)] {
+        assert_eq!(
+            p.peer_view(q.id).unwrap().route.unwrap().kind,
+            RouteKind::Ble
+        );
+        assert_eq!(
+            p.sink
+                .inputs()
+                .iter()
+                .filter(|i| matches!(i, Input::MoveTo { .. }))
+                .count(),
+            1
+        );
+    }
+    m.clean();
 }
 
 // 4. Serah-terima tepi didorong mouse PEMEGANG sendiri, bolak-balik.

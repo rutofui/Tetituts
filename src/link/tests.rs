@@ -190,6 +190,75 @@ fn prioritas_tinggi_mendahului_normal_dan_fifo_normal() {
 }
 
 #[test]
+fn ble_transfer_frames_can_interrupt_text_without_reordering_other_messages() {
+    use crate::proto::EntryOutcome;
+
+    for ble in [true, false] {
+        let p = nb_connection_pair(DuplexOpts {
+            capacity: 4096,
+            ..DuplexOpts::default()
+        })
+        .unwrap();
+        let cfg = MuxConfig {
+            part_bytes: 384,
+            ..MuxConfig::default()
+        };
+        let (h, _rx) = Mux::spawn_for_link(p.client, cfg, ble).unwrap();
+        let mut raw = RawPeer::new(p.server);
+        let text = clip(1, 32 * 1024);
+        h.send_msg(text.clone()).unwrap();
+        assert!(wait_stalled(&p.handle, Duration::from_millis(60), T));
+        let answer = Message::TransferAnswer {
+            offer: [1; 16],
+            accept: true,
+            resume: Some((0, 0)),
+            why: None,
+        };
+        let done = Message::TransferDone {
+            offer: [1; 16],
+            entries: (0..512).map(|i| (i, EntryOutcome::Skipped)).collect(),
+        };
+        let barrier = result_msg(1);
+        let next = Message::TransferVerified { offer: [2; 16] };
+        for msg in [&answer, &done, &barrier, &next] {
+            h.send_msg(msg.clone()).unwrap();
+        }
+        h.send_frame(Frame::Grant { id: lease_id() }).unwrap();
+        assert!(raw.pump_while(T, |r| r
+            .seen
+            .iter()
+            .any(|s| matches!(s, Seen::Msg(m) if m == &next))));
+        let messages: Vec<_> = raw
+            .seen
+            .iter()
+            .filter_map(|s| match s {
+                Seen::Msg(m) | Seen::Assembled(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        if ble {
+            assert_eq!(messages, [&answer, &done, &text, &barrier, &next]);
+            let manifest = raw
+                .seen
+                .iter()
+                .position(|s| matches!(s, Seen::Part { stream: 1, .. }))
+                .unwrap();
+            assert!(matches!(
+                raw.seen[manifest + 1],
+                Seen::Part { stream: 0, .. }
+            ));
+        } else {
+            assert_eq!(messages, [&text, &answer, &done, &barrier, &next]);
+        }
+        assert!(matches!(
+            raw.seen.iter().find(|s| !matches!(s, Seen::Part { .. })),
+            Some(Seen::Frame(Frame::Grant { .. }))
+        ));
+        assert_eq!(lock(&h.shared().q).normal_bytes, 0);
+    }
+}
+
+#[test]
 fn penggabungan_input_tidak_melintasi_frame_lain() {
     let (h, _rx, mut raw, _d) = stalled_setup(MuxConfig::default());
     let l = lease_id();

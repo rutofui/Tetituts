@@ -22,7 +22,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::Message;
@@ -46,6 +46,10 @@ use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
 const STATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Batas `connect` (hubung + discover + subscribe).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Kanal pairing boleh menguras pesan selama 3 s. Sisakan waktu untuk
+/// didDisconnect tanpa memperpanjang tenggat connect atau memutus sesi hidup.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(4);
+const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_millis(750);
 /// Batas menunggu `addService` / `startAdvertising`.
 const ADV_TIMEOUT: Duration = Duration::from_secs(5);
 /// mtu cadangan bila OS melaporkan 0.
@@ -208,6 +212,7 @@ struct Conn {
     /// `Some` sampai handshake selesai; menerima pipa atau galat.
     ready: Option<Sender<io::Result<Box<dyn MessagePipe>>>>,
     driver: Option<PipeDriver>,
+    unsubscribing: bool,
 }
 
 #[derive(Default)]
@@ -216,6 +221,9 @@ struct CState {
     /// Cache hasil scan agar `connect` memegang peripheral yang sama.
     seen: HashMap<String, Retained<CBPeripheral>>,
     conns: HashMap<String, Conn>,
+    /// cancelPeripheralConnection asinkron. Jangan pakai ulang ID selagi
+    /// didDisconnect untuk koneksi lama masih bisa menutup koneksi baru.
+    retiring: HashMap<String, Instant>,
     manager: Option<Retained<CBCentralManager>>,
 }
 // SAFETY: lihat `Sendable`; objek hanya dipakai di queue manager.
@@ -225,6 +233,7 @@ struct CShared {
     gate: Gate,
     queue: DispatchRetained<DispatchQueue>,
     st: Mutex<CState>,
+    released: Condvar,
 }
 
 fn pkey(p: &CBPeripheral) -> String {
@@ -234,13 +243,56 @@ fn pkey(p: &CBPeripheral) -> String {
 }
 
 impl CShared {
+    /// Hanya thread pemanggil connect yang menunggu. Queue CoreBluetooth
+    /// harus tetap bebas memompa pipa lama dan menerima didDisconnect.
+    fn wait_previous(&self, id: &str, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.st);
+        loop {
+            let now = Instant::now();
+            // Keep a missing callback from permanently reserving the ID.
+            st.retiring.retain(|_, until| *until > now);
+            let until = match st.retiring.get(id) {
+                Some(until) => deadline.min(*until),
+                None if st.conns.contains_key(id) => deadline,
+                None => return Ok(()),
+            };
+            if now >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "BLE: this device is already connected",
+                ));
+            }
+            st = self
+                .released
+                .wait_timeout(st, until - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     /// Akhiri sambungan `id` dengan galat: bangunkan `connect` yang menunggu, tutup pipa, putus radio.
     fn fail(&self, id: &str, err: io::Error) {
-        let (conn, mgr) = {
+        self.finish(id, err, true);
+    }
+
+    fn finish(&self, id: &str, err: io::Error, cancel: bool) {
+        let (c, mgr) = {
             let mut st = lock(&self.st);
-            (st.conns.remove(id), st.manager.clone())
+            if !cancel {
+                st.retiring.remove(id);
+                self.released.notify_all();
+            }
+            let Some(c) = st.conns.remove(id) else { return };
+            let mgr = if cancel {
+                st.retiring
+                    .insert(id.to_owned(), Instant::now() + HANDOFF_TIMEOUT);
+                st.manager.clone()
+            } else {
+                None
+            };
+            (c, mgr)
         };
-        let Some(c) = conn else { return };
         if let Some(r) = c.ready {
             let _ = r.send(Err(err));
         }
@@ -259,15 +311,57 @@ impl CShared {
             // Close the engine subscription even when no peers were seen.
             st.scan = None;
             st.seen.clear();
+            st.retiring.clear();
+            self.released.notify_all();
             st.conns.keys().cloned().collect()
         };
         for id in ids {
-            self.fail(&id, reset(why));
+            self.finish(&id, reset(why), false);
+        }
+    }
+
+    // A local disconnect can complete while the peripheral still has our
+    // subscription. A fast reconnect would then reuse it without a new
+    // didSubscribe on the receiver. End notifications before cancelling.
+    fn unsubscribe(self: &Arc<Self>, id: &str, p: &CBPeripheral, driver: PipeDriver) {
+        let tx = {
+            let mut st = lock(&self.st);
+            let Some(c) = st.conns.get_mut(id) else {
+                return;
+            };
+            if c.unsubscribing {
+                return;
+            }
+            c.unsubscribing = true;
+            c.tx.clone()
+        };
+        let Some(tx) = tx.filter(|tx| unsafe { tx.isNotifying() }) else {
+            return self.fail(id, reset("The connection was closed"));
+        };
+        unsafe { p.setNotifyValue_forCharacteristic(false, &tx) };
+        // A missing callback cannot leave a closed pipe connected forever.
+        // The timer belongs to this pipe, even if its device ID is reused.
+        let sh = self.clone();
+        let key = id.to_owned();
+        let when = DispatchTime::try_from(UNSUBSCRIBE_TIMEOUT).unwrap_or(DispatchTime::NOW);
+        if self
+            .queue
+            .after(when, move || {
+                let pending = lock(&sh.st).conns.get(&key).is_some_and(|c| {
+                    c.unsubscribing && c.driver.as_ref().is_some_and(|d| d.same_pipe(&driver))
+                });
+                if pending {
+                    sh.fail(&key, reset("Unsubscribe timed out"));
+                }
+            })
+            .is_err()
+        {
+            self.fail(id, reset("The connection was closed"));
         }
     }
 
     /// Tulis pesan keluar selama radio menerima (`canSendWriteWithoutResponse`).
-    fn pump(&self, id: &str) {
+    fn pump(self: &Arc<Self>, id: &str) {
         let (p, rx, drv) = {
             let st = lock(&self.st);
             let Some(c) = st.conns.get(id) else { return };
@@ -275,7 +369,7 @@ impl CShared {
             (c.peripheral.clone(), c.rx.clone(), d)
         };
         if drv.is_closed() {
-            self.fail(id, reset("The connection was closed"));
+            self.unsubscribe(id, &p, drv);
             return;
         }
         let Some(rx) = rx else { return };
@@ -382,10 +476,23 @@ impl CShared {
         err: Option<&NSError>,
     ) {
         let id = pkey(p);
+        if !uuid_is(&unsafe { ch.UUID() }, CHAR_TX_UUID) {
+            return;
+        }
+        let stopping = lock(&self.st)
+            .conns
+            .get(&id)
+            .is_some_and(|c| c.unsubscribing);
+        if stopping {
+            if err.is_some() || !unsafe { ch.isNotifying() } {
+                self.fail(&id, reset("The connection was closed"));
+            }
+            return;
+        }
         if err.is_some() {
             return self.fail(&id, other(format!("subscribe TX: {}", err_text(err))));
         }
-        if !uuid_is(&unsafe { ch.UUID() }, CHAR_TX_UUID) || !unsafe { ch.isNotifying() } {
+        if !unsafe { ch.isNotifying() } {
             return;
         }
         let mtu = match unsafe {
@@ -400,8 +507,10 @@ impl CShared {
             let Some(c) = st.conns.get_mut(&id) else {
                 return;
             };
+            // A second notification callback must not replace the live pipe.
+            let Some(ready) = c.ready.take() else { return };
             c.driver = Some(drv.clone());
-            c.ready.take()
+            ready
         };
         let me = self.clone();
         let key = id.clone();
@@ -411,10 +520,8 @@ impl CShared {
             let q = me.queue.clone();
             q.exec_async(move || me.pump(&key));
         }));
-        if let Some(r) = ready {
-            if r.send(Ok(Box::new(end))).is_err() {
-                self.fail(&id, reset("The connection attempt was abandoned"));
-            }
+        if ready.send(Ok(Box::new(end))).is_err() {
+            self.fail(&id, reset("The connection attempt was abandoned"));
         }
     }
 
@@ -483,7 +590,7 @@ define_class!(
             error: Option<&NSError>,
         ) {
             self.ivars()
-                .fail(&pkey(peripheral), other(format!("Connection failed: {}", err_text(error))));
+                .finish(&pkey(peripheral), other(format!("Connection failed: {}", err_text(error))), false);
         }
 
         #[unsafe(method(centralManager:didDisconnectPeripheral:error:))]
@@ -493,7 +600,7 @@ define_class!(
             peripheral: &CBPeripheral,
             _error: Option<&NSError>,
         ) {
-            self.ivars().fail(&pkey(peripheral), reset("The device disconnected"));
+            self.ivars().finish(&pkey(peripheral), reset("The device disconnected"), false);
         }
     }
 
@@ -556,6 +663,26 @@ pub(crate) struct Central {
 // SAFETY: lihat `Sendable`; pemakaian CoreBluetooth lewat queue.
 unsafe impl Send for Central {}
 
+// CoreBluetooth can disconnect during service discovery. Only a reset
+// before the first pipe is returned is safe to retry here. Once a peer
+// sees application data, pairing and reconnect policy belong to the engine.
+fn open_pipe<T>(
+    gate: &Gate,
+    deadline: Instant,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    match attempt() {
+        Err(e)
+            if e.kind() == io::ErrorKind::ConnectionReset
+                && gate.current() == Some(ST_POWERED_ON)
+                && Instant::now() < deadline =>
+        {
+            attempt()
+        }
+        result => result,
+    }
+}
+
 impl Central {
     /// Membuat `CBCentralManager` (memicu dialog izin Bluetooth bila belum ditentukan).
     pub(crate) fn new() -> io::Result<Central> {
@@ -563,6 +690,7 @@ impl Central {
             gate: Gate::new(),
             queue: queue("tetituts.ble.central"),
             st: Mutex::new(CState::default()),
+            released: Condvar::new(),
         });
         let delegate = CDelegate::new(shared.clone());
         let manager = unsafe {
@@ -622,8 +750,25 @@ impl Central {
             })?;
         self.shared.gate.wait_ready(STATE_TIMEOUT)?;
 
-        let (rtx, rrx) = channel();
         let key = id.to_ascii_uppercase();
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        self.shared.wait_previous(&key, HANDOFF_TIMEOUT)?;
+        if self.shared.gate.current() != Some(ST_POWERED_ON) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        open_pipe(&self.shared.gate, deadline, || {
+            self.connect_once(&key, nsid.clone(), deadline)
+        })
+    }
+
+    fn connect_once(
+        &self,
+        id: &str,
+        nsid: Retained<NSUUID>,
+        deadline: Instant,
+    ) -> io::Result<Box<dyn MessagePipe>> {
+        let (rtx, rrx) = channel();
+        let key = id.to_owned();
         let sh = self.shared.clone();
         let mgr = Sendable(self.manager.clone());
         let del = Sendable(self.delegate.clone());
@@ -652,7 +797,7 @@ impl Central {
                     if st.conns.len() >= 16 {
                         return Err(io::Error::from(io::ErrorKind::WouldBlock));
                     }
-                    if st.conns.contains_key(&key) {
+                    if st.conns.contains_key(&key) || st.retiring.contains_key(&key) {
                         return Err(io::Error::new(
                             io::ErrorKind::AddrInUse,
                             "BLE: this device is already connected",
@@ -666,6 +811,7 @@ impl Central {
                             rx: None,
                             ready: Some(rtx.clone()),
                             driver: None,
+                            unsubscribing: false,
                         },
                     );
                 }
@@ -680,11 +826,11 @@ impl Central {
             }
         });
 
-        match rrx.recv_timeout(CONNECT_TIMEOUT) {
+        match rrx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(r) => r,
             Err(_) => {
                 let sh = self.shared.clone();
-                let key = id.to_ascii_uppercase();
+                let key = id.to_owned();
                 self.shared.queue.exec_async(move || {
                     sh.fail(&key, io::Error::from(io::ErrorKind::TimedOut));
                 });
@@ -1232,17 +1378,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_only_one_early_disconnect_within_the_original_budget() {
+        let gate = Gate::new();
+        gate.set(ST_POWERED_ON);
+        let until = Instant::now() + CONNECT_TIMEOUT;
+        let mut calls = 0;
+        open_pipe(&gate, until, || {
+            calls += 1;
+            if calls == 1 {
+                Err(reset("disconnected before subscribe"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        for (state, deadline, kind, limit) in [
+            (ST_POWERED_ON, until, io::ErrorKind::ConnectionReset, 2),
+            (ST_POWERED_OFF, until, io::ErrorKind::ConnectionReset, 1),
+            (
+                ST_POWERED_ON,
+                Instant::now(),
+                io::ErrorKind::ConnectionReset,
+                1,
+            ),
+            (ST_POWERED_ON, until, io::ErrorKind::PermissionDenied, 1),
+            (ST_POWERED_ON, until, io::ErrorKind::Other, 1),
+        ] {
+            gate.set(state);
+            let mut calls = 0;
+            let result: io::Result<()> = open_pipe(&gate, deadline, || {
+                calls += 1;
+                Err(kind.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, limit);
+        }
+    }
+
+    #[test]
+    fn reconnect_waits_only_for_the_previous_device_and_recovers_without_callback() {
+        let shared = Arc::new(CShared {
+            gate: Gate::new(),
+            queue: queue("tetituts.ble.test-reconnect"),
+            st: Mutex::default(),
+            released: Condvar::new(),
+        });
+        let mut st = lock(&shared.st);
+        st.retiring
+            .insert("old".into(), Instant::now() + HANDOFF_TIMEOUT);
+        st.retiring.insert("stale".into(), Instant::now());
+        drop(st);
+        shared.wait_previous("other", Duration::ZERO).unwrap();
+        shared.wait_previous("stale", Duration::ZERO).unwrap();
+        assert_eq!(
+            shared
+                .wait_previous("old", Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let callback = shared.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            callback.finish("old", reset("disconnected"), false);
+        });
+        shared.wait_previous("old", Duration::from_secs(2)).unwrap();
+        t.join().unwrap();
+    }
+
+    #[test]
     fn power_loss_stops_scanning_even_without_a_peripheral() {
         let (tx, rx) = channel();
         let shared = CShared {
             gate: Gate::new(),
             queue: queue("tetituts.ble.test-central"),
+            released: Condvar::new(),
             st: Mutex::new(CState {
                 scan: Some(tx),
                 ..Default::default()
             }),
         };
+        lock(&shared.st)
+            .retiring
+            .insert("old".into(), Instant::now() + HANDOFF_TIMEOUT);
         shared.fail_all("off");
+        shared.wait_previous("old", Duration::ZERO).unwrap();
         assert!(matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)

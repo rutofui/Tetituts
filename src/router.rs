@@ -76,6 +76,13 @@ pub struct EdgeHold {
 }
 
 impl EdgeHold {
+    /// The desktop can recognize a continued push in about one display frame.
+    /// The movement that reaches the edge does not count toward this distance.
+    pub const RESPONSIVE: Self = Self {
+        time: Duration::from_millis(16),
+        distance: 12,
+    };
+
     /// Cross on the first outward movement at the edge.
     pub const NONE: Self = Self {
         time: Duration::ZERO,
@@ -526,6 +533,7 @@ struct Push {
     since: Instant,
     last: Instant,
     distance: i64,
+    last_step: i64,
 }
 
 /// Result of the physical control probe at an edge, before reconciliation.
@@ -585,6 +593,7 @@ pub struct Router {
     stale: BTreeSet<Control>,
     last_pos: Option<(i32, i32)>,
     motion_acc: (i64, i64),
+    injected_motion: bool,
     /// Penyangga histeresis: lintas baru hanya setelah kursor pernah menjauh
     /// dari tepi sejak kembali lokal atau gagal pindah.
     armed: bool,
@@ -669,6 +678,7 @@ impl Router {
             stale: BTreeSet::new(),
             last_pos: None,
             motion_acc: (0, 0),
+            injected_motion: false,
             armed: true,
             entry_motion: None,
             push: None,
@@ -812,7 +822,12 @@ impl Router {
             RouterIn::PeerOnline { peer, params } => {
                 if peer != self.self_id {
                     let previous = self.peers.insert(peer, params);
-                    if !params.input_ready && previous.is_some_and(|p| p.input_ready) {
+                    let lost_broadcast = self.broadcasting()
+                        && !params.broadcast_approved
+                        && previous.is_some_and(|p| p.broadcast_approved);
+                    if lost_broadcast
+                        || (!params.input_ready && previous.is_some_and(|p| p.input_ready))
+                    {
                         self.on_target_unavailable(peer, now, held, &mut out);
                     } else {
                         self.apply_barriers(false, &mut out);
@@ -855,9 +870,7 @@ impl Router {
                         self.entry_motion = (!self.armed).then_some((0, 0));
                         self.push = None;
                     } else {
-                        self.note_motion((i64::from(dx), i64::from(dy)));
-                        self.motion_acc.0 = self.motion_acc.0.saturating_add(i64::from(dx));
-                        self.motion_acc.1 = self.motion_acc.1.saturating_add(i64::from(dy));
+                        self.note_motion((i64::from(dx), i64::from(dy)), true);
                         // Dorongan pengikut hanya menyeberang ke peer BERSAMA:
                         // lintas ke peer klasik mengeluarkan semua pengikut
                         // tanpa jalan menarik pointer kembali.
@@ -978,6 +991,9 @@ impl Router {
     ) {
         self.geometry = Some(geometry);
         self.local_monitors = local_monitors;
+        if self.broadcasting() {
+            self.check_broadcast_displays(&peer_monitors, out);
+        }
         self.peer_monitors = peer_monitors;
         self.rebuild_edges();
         self.apply_barriers(true, out);
@@ -1117,16 +1133,32 @@ impl Router {
             return false;
         };
         let (x, y) = at;
-        let still_at_edge = self.local_monitor_at(x, y).is_some_and(|lm| {
+        let entry = self.local_monitor_at(x, y).and_then(|lm| {
             let g = lm.layout_point(x, y);
-            on_edge(edge, g)
-                && self.edges.iter().any(|e| {
-                    &e.edge == edge
-                        && e.src_rect == lm.rect
-                        && self.edge_target(e, along(edge.side(), g)).is_some()
-                })
+            if !on_edge(edge, g) {
+                return None;
+            }
+            let route = self
+                .edges
+                .iter()
+                .find(|e| &e.edge == edge && e.src_rect == lm.rect)?;
+            match self.edge_target(route, along(edge.side(), g))? {
+                Target::Peer { to: peer, cursor } if peer == *to => Some(cursor),
+                _ => None,
+            }
         });
-        if still_at_edge {
+        if let Some(cursor) = entry {
+            // A diagonal movement can slide along the boundary during the
+            // grant round trip. Place the cursor once, at its latest position.
+            // Never forward queued local input or change the requested peer.
+            if let State::Switching(Switching {
+                phase: Phase::Granting(pending),
+                ..
+            }) = &mut self.state
+            {
+                pending.cursor = cursor;
+                self.home = Some(at);
+            }
             return false;
         }
         out.push(RouterOut::EndLease {
@@ -1153,7 +1185,33 @@ impl Router {
             .any(|e| e.src_dev == self.self_hex && e.src_rect == lm.rect && on_edge(&e.edge, g))
     }
 
-    fn note_motion(&mut self, delta: Pt) {
+    /// The desktop may have consumed releases and repositioned the cursor
+    /// while locked. New handoffs still check the physical held-key probe.
+    #[cfg(feature = "net")]
+    pub(crate) fn resume_observation(&mut self) {
+        self.visible_held.clear();
+        self.last_pos = None;
+        self.reset_push();
+    }
+
+    fn reset_push(&mut self) {
+        self.push = None;
+        self.motion_acc = (0, 0);
+        if let Some(entry) = &mut self.entry_motion {
+            *entry = (0, 0);
+        }
+    }
+
+    fn note_motion(&mut self, delta: Pt, injected: bool) {
+        // A follower reports its position with its motion. A local mouse
+        // reports them separately. Never add a pending local delta to a
+        // follower's sample or let one source finish the other's push.
+        if self.injected_motion != injected {
+            self.reset_push();
+            self.injected_motion = injected;
+        }
+        self.motion_acc.0 = self.motion_acc.0.saturating_add(delta.0);
+        self.motion_acc.1 = self.motion_acc.1.saturating_add(delta.1);
         if self
             .push
             .as_ref()
@@ -1176,22 +1234,38 @@ impl Router {
     /// Whether the push on `edge` has been held long and far enough. The
     /// movement that brought the pointer to the edge only starts the push.
     fn pushed_through(&mut self, edge: &DirectedEdge, by: i64, now: Instant) -> bool {
-        let (since, distance) = match &self.push {
-            Some(push)
-                if push.edge == *edge && now.saturating_duration_since(push.last) <= EDGE_PAUSE =>
-            {
-                (push.since, push.distance.saturating_add(by))
-            }
-            _ => (now, 0),
+        if self.edge_hold == EdgeHold::NONE {
+            return true;
+        }
+        let Some(push) = self.push.as_mut().filter(|push| {
+            push.edge == *edge && now.saturating_duration_since(push.last) <= EDGE_PAUSE
+        }) else {
+            self.push = Some(Push {
+                edge: edge.clone(),
+                since: now,
+                last: now,
+                distance: 0,
+                last_step: 0,
+            });
+            return false;
         };
-        self.push = Some(Push {
-            edge: edge.clone(),
-            since,
-            last: now,
-            distance,
-        });
-        distance >= self.edge_hold.distance
-            && now.saturating_duration_since(since) >= self.edge_hold.time
+        // The position report paired with a Motion is not a second push.
+        if by == 0 {
+            return false;
+        }
+        // Require two continuing samples after contact. A rapidly decaying
+        // flick towards a scrollbar must not lend its overshoot to a nudge.
+        let steady = push.last_step > 0 && by.saturating_mul(2) >= push.last_step;
+        push.distance = if steady {
+            push.distance.saturating_add(by)
+        } else {
+            by
+        };
+        push.last = now;
+        push.last_step = by;
+        steady
+            && push.distance >= self.edge_hold.distance
+            && now.saturating_duration_since(push.since) >= self.edge_hold.time
     }
 
     fn try_cross_observe(
@@ -1275,6 +1349,7 @@ impl Router {
             return;
         }
         if self.edge_blocked(held) {
+            self.reset_push();
             self.edge_push = Some((edge, EdgeStatus::Held));
             return;
         }
@@ -1357,9 +1432,7 @@ impl Router {
                 if let Input::Motion { dx, dy } = input {
                     if matches!(self.state, State::Local) && self.method == Method::Observe {
                         let d = (i64::from(dx), i64::from(dy));
-                        self.motion_acc.0 = self.motion_acc.0.saturating_add(d.0);
-                        self.motion_acc.1 = self.motion_acc.1.saturating_add(d.1);
-                        self.note_motion(d);
+                        self.note_motion(d, false);
                         self.try_cross_observe(d, true, now, held, out);
                     }
                 }
@@ -1368,6 +1441,9 @@ impl Router {
     }
 
     fn track_visible(&mut self, input: Input) {
+        if matches!(input, Input::Down(_) | Input::Up(_)) {
+            self.reset_push();
+        }
         match input {
             Input::Down(c) => {
                 self.visible_held.insert(c);

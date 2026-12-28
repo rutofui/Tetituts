@@ -379,6 +379,13 @@ impl Router {
         out: &mut Vec<RouterOut>,
     ) {
         let connected = self.peers.contains_key(&peer);
+        if self
+            .push
+            .as_ref()
+            .is_some_and(|p| p.edge.destination().device == hexid::encode(&peer))
+        {
+            self.reset_push();
+        }
         match self.take() {
             State::Switching(mut sw) => {
                 self.state = if !sw.phase.retain_destinations(peer) {
@@ -438,7 +445,7 @@ impl Router {
     /// apa pun bila sudah `Local`.
     pub(super) fn go_local(&mut self, how: Leave, out: &mut Vec<RouterOut>) {
         match self.take() {
-            State::Local => {}
+            State::Local => self.reset_push(),
             State::Switching(sw) => {
                 if let Phase::Granting(PendingFocus { to, req, .. }) = sw.phase {
                     if !matches!(how, Leave::LeaseEnded) {

@@ -282,10 +282,12 @@ test("macOS suggests a restart only after a visit to System Settings or when cap
       os_permissions_status: () => current,
       os_permissions_request: () => undefined,
       app_relaunch: () => undefined,
-      app_reveal_location: () => "/Applications/Tetituts.app",
+      app_reveal_location: () => "/Users/test/Applications/Test Build/Tetituts.app",
     } });
     const restart = m.root.querySelector('[data-role="restart"]');
     const help = m.root.querySelector('[data-role="macos-help"]');
+    const reveal = m.root.querySelector('[data-action="reveal-app"]');
+    assert.ok(help.contains(reveal));
     const relaunch = m.root.querySelector('[data-action="relaunch-app"]');
     assert.ok(restart.hidden && help.contains(relaunch));
     listeners.focus();
@@ -298,6 +300,10 @@ test("macOS suggests a restart only after a visit to System Settings or when cap
     await tick();
     assert.ok(!restart.hidden && restart.contains(relaunch));
     assert.match(restart.querySelector("p").textContent, /Already turned it on\?/);
+    assert.ok(restart.contains(reveal));
+    reveal.click();
+    await tick();
+    assert.match(message(m), /Test Build\/Tetituts\.app/);
     relaunch.click();
     await tick();
     assert.equal(m.ipc.calls().at(-1).cmd, "app_relaunch");
@@ -306,9 +312,7 @@ test("macOS suggests a restart only after a visit to System Settings or when cap
     await tick();
     assert.equal(summary(m), "2 of 2 done");
     assert.ok(restart.hidden && help.contains(relaunch));
-    m.root.querySelector('[data-action="reveal-app"]').click();
-    await tick();
-    assert.match(message(m), /\/Applications\/Tetituts\.app/);
+    assert.ok(help.contains(reveal));
     m.panel.update({ ...m.raw.state, os_permissions: current, capture: "failed" });
     assert.ok(!restart.hidden);
     assert.match(restart.querySelector("p").textContent, /capture isn’t running/);

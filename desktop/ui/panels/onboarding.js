@@ -120,7 +120,7 @@ export function mount(root, ctx) {
   // macOS applies some changes only to a new process. Say so when it matters:
   // after a visit to System Settings, or when capture failed with everything on.
   function restartReason() {
-    if (inputMissing()) return returned ? "Already turned it on? Restart Tetituts so macOS applies the change." : "";
+    if (inputMissing()) return returned ? "Already turned it on? Restart Tetituts once. If access is still missing, use Show app in Finder to check which copy needs permission." : "";
     return captureStopped && inputRoles().source ? "The permissions are on, but mouse and keyboard capture isn’t running. Restart Tetituts to apply them." : "";
   }
 

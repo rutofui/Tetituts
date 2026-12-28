@@ -47,6 +47,10 @@ impl LinkChan {
 }
 
 impl DuplexIo for LinkChan {
+    fn can_start_record(&mut self) -> bool {
+        self.io.as_mut().is_none_or(|io| io.can_start_record())
+    }
+
     fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.io()?.try_read(buf)
     }

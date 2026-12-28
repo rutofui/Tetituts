@@ -435,6 +435,7 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
         dirs.receive.clone(),
         dirs.cache.clone(),
     );
+    cfg.edge_hold = tetituts::router::EdgeHold::RESPONSIVE;
     cfg.support = crate::support::support_matrix().unwrap_or_default();
     cfg
 }
@@ -590,7 +591,11 @@ pub fn start<R: tauri::Runtime>(
     // settings efektif engine; desktop TIDAK memasang kait kedua. Penanda `Rt::sharing` di
     // `build` mengikuti itu (tes penjaga: it_two_runtimes, caps FILE_* == `Rt::sharing`).
     let mut env = EngineEnv::default();
-    env.net.background_lan = !crate::cmd_net::discovery_env_disabled();
+    env.net.bluetooth_control_only = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--bluetooth-control");
+    env.net.background_lan =
+        !env.net.bluetooth_control_only && !crate::cmd_net::discovery_env_disabled();
     let (rt, bridge) = build(Parts {
         cfg,
         identity,
@@ -794,6 +799,7 @@ mod tests {
         ])
         .unwrap();
         let cfg = engine_config(&p, "Mac", &dirs());
+        assert_eq!(cfg.edge_hold, tetituts::router::EdgeHold::RESPONSIVE);
         assert_eq!(cfg.name, "Mac (uji)");
         assert_eq!((cfg.port, cfg.profile.as_str()), (24900, "uji"));
         assert_eq!(cfg.receive_dir, std::path::PathBuf::from("/r"));

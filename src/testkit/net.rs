@@ -1125,7 +1125,7 @@ impl PowerHint for CountingPower {
 pub struct PeerOpts {
     pub name: String,
     pub controller: bool,
-    /// Most tests cross on contact. `EdgeHold::default()` is the app's value.
+    /// Most tests cross on contact. The desktop uses `EdgeHold::RESPONSIVE`.
     pub edge_hold: crate::router::EdgeHold,
     pub manual_clock: bool,
     pub port: u16,

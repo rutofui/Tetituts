@@ -361,6 +361,10 @@ pub(crate) enum CtlEvent {
         members: Vec<(DeviceId, u16)>,
         mode: Mode,
     },
+    BroadcastRemoved {
+        attempt: u64,
+        peer: DeviceId,
+    },
     BroadcastEnded(u64),
     /// Fokus router berubah (`RouterOut::FocusChanged`). Aktor memanggil
     /// `SharingHooks::on_focus_changed(old, new)` dan menyegarkan `AppState.focus`.

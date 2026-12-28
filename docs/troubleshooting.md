@@ -158,7 +158,9 @@ In **Workspace → Arrange displays**, select **Show monitor numbers**. Check th
 
 ### The pointer moves to another computer when I don’t want it to
 
-The pointer crosses a connected edge only when you keep pushing for a moment after it gets there. On Wayland, and when you return from one-way control, it still crosses at once. The computer that shows the pointer decides this, so use the same version of Tetituts on all your computers. If you often work along that edge, open **Workspace → Arrange displays**, move the other computer to another side or line up a shorter part of the edge, then select **Apply**.
+Move through the connected edge in one continuous motion. Tetituts checks for a short, steady push beyond the edge so you can still click a scrollbar or a close button. If the pointer slides along the edge while the other computer responds, it enters at the latest position. Pull back to cancel a pending crossing. Clicking or switching between the local mouse and a remote mouse restarts the push. After a connection returns or you unlock the computer, make a fresh push. On Wayland, and when you return from one-way control, the pointer still crosses at once.
+
+The computer that shows the pointer decides when to cross, so use the same version of Tetituts on all your computers. If you often work along that edge, open **Workspace → Arrange displays**, move the other computer to another side or line up a shorter part of the edge, then select **Apply**.
 
 Between two Macs, macOS can also move the pointer. In **System Settings → Displays → Advanced**, turn off the options under **Link to Mac or iPad**.
 
@@ -179,6 +181,8 @@ Release the mouse buttons. On the computer that was controlled, move the pointer
 Each receiving computer must allow mouse and keyboard control and **Broadcast** for this computer. Review both in **Devices** on the receiving computer. Allow control only for a computer that should operate it. Broadcast also needs **Control other computers** to be on here.
 
 ### Broadcast keeps starting or stopping
+
+If a computer loses access or its selected display disappears or is replaced, that computer leaves Broadcast. The others can keep receiving input. Check **Receiving input** before you continue. To include the computer again, stop Broadcast, check its access and select its display again.
 
 Select **Cancel Broadcast** while Tetituts waits for a start confirmation. Wait until one broadcast ends before you start another. If **Stop not confirmed** appears, check the other computers and try to stop again. Don’t type anything sensitive until Broadcast ends.
 
@@ -225,7 +229,7 @@ Allow **Accessibility** to let other computers control this Mac. Allow **Input M
 
 ### The permission is on but control still doesn’t work
 
-macOS ties a permission to one copy of the app. Turn Tetituts off and on again in the list, then restart Tetituts. If Tetituts is missing from the list, select **+** under the list and choose it in the Applications folder. **Show app in Finder** shows the copy that is running.
+After enabling the permission, restart Tetituts once and select **Check again**. If access is still missing, select **Show app in Finder** to locate the running copy. In **System Settings → Privacy & Security**, open the permission that still needs attention. If an older Tetituts entry is in the way, select only that entry and use **−**. Use **+** to add the copy shown in Finder, turn it on and reopen Tetituts when macOS prompts you. Leave permissions marked **Granted** alone.
 
 ### No computers appear on a Mac
 
@@ -387,6 +391,8 @@ On the receiving Mac, check **Accessibility** and **Automation → Tetituts → 
 
 ### The pointer disappears without a transfer
 
+Starting another drag cancels any previous drag that is still waiting for a folder. If you already released the button, check **Sharing** for an existing transfer before dragging the same file again.
+
 Bring the destination folder to the front before you drag. Release with the tip of the arrow over empty space inside the folder, away from the toolbar, the sidebar and other files. The copy is cancelled if another window covers the folder. Virtual views, network folders and shortcuts aren’t supported. Press **Esc** before you release to cancel.
 
 ### A request is waiting on B
@@ -452,6 +458,16 @@ Turn on Bluetooth in the system and in **Settings → Advanced** on both compute
 ### Bluetooth stopped working
 
 Turn the adapter back on or plug it in. Select **Retry incoming connections** on the computer you want to find and **Find computers** on the other one. Pairings are kept. Turning off Bluetooth in Tetituts closes Bluetooth connections and keeps the pairings.
+
+### The pointer lags over Bluetooth
+
+Check the route and round-trip time in **Devices**. When Windows 11 initiates a Bluetooth connection, Tetituts asks for a shorter interval between radio transmissions. Windows may keep the default interval. A shorter interval can use more power and leave room for fewer simultaneous Bluetooth connections. The request ends when the link closes.
+
+To keep a Windows session on Bluetooth, first enable Bluetooth in Tetituts on both computers. Return control to Windows and quit Tetituts from the tray. Press **Win + R** and run `"%LOCALAPPDATA%\Tetituts\tetituts-desktop.exe" --bluetooth-control`. Check the route in **Devices**. This option applies to all connections on this computer for that launch. Start Tetituts normally to use the saved network routes again.
+
+### Control returns to this computer during a Bluetooth transfer
+
+Check **Sharing** before sending the file again. A transfer can continue after keyboard and mouse control returns to this computer. Update Tetituts on both computers so they can limit how much data waits on the radio. If control still drops, move the computers closer together or use the same local network for the transfer.
 
 ### Wayland
 

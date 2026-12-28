@@ -359,7 +359,7 @@ fn main() {
     // Argumen yang ditambahkan macOS/Tauri (mis. `-psn_...`) diabaikan oleh parse_args.
     let allow_raise = !args
         .iter()
-        .any(|arg| arg == "--port" || arg.starts_with("--port="));
+        .any(|arg| arg == "--port" || arg.starts_with("--port=") || arg == "--bluetooth-control");
     #[cfg(target_os = "windows")]
     let allow_raise = allow_raise && !update_successor && qa_version.is_none();
     let profile = match profile::parse_args(args) {

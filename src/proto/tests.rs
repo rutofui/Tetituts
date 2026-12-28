@@ -595,23 +595,25 @@ fn caps_unknown_bits_behavior() {
     let mut b = encode(&m);
     assert_eq!(&b[..5], &[0, 2, 0, 0, 0]);
     let mut caps = Vec::new();
-    varint(1 << 20, &mut caps); // Unknown bit
+    varint(1 << 31, &mut caps); // Unknown bit
     b.splice(4..5, caps);
     // bitflags 2 preserves unknown bits for forward compatibility.
     match decode(&b).unwrap() {
-        Message::Hello { caps, .. } => assert_eq!(caps.bits(), 1 << 20),
+        Message::Hello { caps, .. } => assert_eq!(caps.bits(), 1 << 31),
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn live_availability_is_opt_in_and_never_changes_protocol_features() {
+    assert_eq!(Caps::BLE_CREDIT_PACING.bits(), 1 << 20);
     let live = Caps::LIVE_AVAILABILITY;
     let fixed = Caps::PEER_METADATA
         | Caps::FILE_RECEIVE
         | Caps::TRANSFER_ERRORS
         | Caps::TRANSFER_CHECKPOINTS
         | Caps::TRANSFER_PREPARATION
+        | Caps::BLE_CREDIT_PACING
         | Caps::from_bits_retain(1 << 31);
     let original = fixed | live | Caps::CONTROL_TARGET | Caps::POINTER_ABSOLUTE;
     let update = Caps::CLIP_TEXT | Caps::CONTROL_SOURCE | Caps::LAYOUT_SYNC;
@@ -634,6 +636,7 @@ fn live_availability_is_opt_in_and_never_changes_protocol_features() {
         Caps::TRANSFER_ERRORS,
         Caps::TRANSFER_CHECKPOINTS,
         Caps::TRANSFER_PREPARATION,
+        Caps::BLE_CREDIT_PACING,
         Caps::SHARED_POINTER,
         live,
         Caps::FOLDER_DRAG,

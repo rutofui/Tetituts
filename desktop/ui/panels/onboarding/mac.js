@@ -56,7 +56,7 @@ export function macChecklist({ doc, el, summary, request, reveal, relaunch, conn
 
   const restart = el("div", { class: "onb-restart", "data-role": "restart", hidden: true });
   const restartText = el("p");
-  let relaunchHome;
+  let actionHome;
   const relaunchButton = el("button", { type: "button", "data-action": "relaunch-app" }, "Restart app");
   relaunchButton.addEventListener("click", () => relaunch(relaunchButton));
   restart.append(restartText);
@@ -66,11 +66,10 @@ export function macChecklist({ doc, el, summary, request, reveal, relaunch, conn
   const revealButton = el("button", { type: "button", "data-action": "reveal-app" }, "Show app in Finder");
   revealButton.addEventListener("click", () => reveal(revealButton));
   const helpActions = el("div", { class: "onb-help-actions" });
-  helpActions.append(revealButton);
   help.append(
     el("summary", {}, "Tetituts missing from a list, or control still not working?"),
-    el("p", {}, "To add Tetituts, choose + under the list in System Settings and select it in the Applications folder."),
-    el("p", {}, "If it’s already on, turn it off and on again, then restart Tetituts."),
+    el("p", {}, "Choose Show app in Finder to locate the copy of Tetituts that’s running. In System Settings, use + under the permission list to add that copy."),
+    el("p", {}, "If an older copy is listed, remove its entry with − before adding the current copy. Turn the permission on, then restart Tetituts."),
     helpActions,
   );
   node.append(required.section, other.section, help);
@@ -129,7 +128,7 @@ export function macChecklist({ doc, el, summary, request, reveal, relaunch, conn
 
     set(restartText, restartReason);
     const home = restartReason ? restart : helpActions;
-    if (relaunchHome !== home) (relaunchHome = home).append(relaunchButton);
+    if (actionHome !== home) (actionHome = home).append(revealButton, relaunchButton);
     restart.hidden = !restartReason;
     node.hidden = false;
 

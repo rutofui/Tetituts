@@ -891,8 +891,33 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
         G::Rejected
     );
     assert!(rb.try_iter().all(|n| n == queued));
+    // Supersede a preview before its native worker has sent Cancel. A
+    // repeated Enter for the same gesture must leave the preview intact.
+    let old = edge.new_gesture().unwrap();
+    send(old, enter.clone());
+    let original = rb.recv_timeout(wait).unwrap();
+    assert_eq!(original.event, enter);
+    assert!(a
+        .call(Cmd::SendGesture {
+            edge: edge.clone(),
+            offer: old,
+            event: enter.clone(),
+        })
+        .is_err());
     send([6; 16], enter.clone());
+    let cancelled = rb.recv_timeout(wait).unwrap();
+    assert_eq!((cancelled.offer, cancelled.event), (old, G::Cancel));
+    let retired = ra.recv_timeout(wait).unwrap();
+    assert_eq!((retired.offer, retired.event), (old, G::Rejected));
     let n = rb.recv_timeout(wait).unwrap();
+    assert_eq!(n.offer, [6; 16]);
+    assert_eq!(n.event, enter);
+    assert!(b
+        .call(Cmd::AnswerGesture {
+            notice: Box::new(original),
+            folder: None,
+        })
+        .is_err());
     assert!(a.call(Cmd::AcquireLifecycle).is_err());
     assert!(b.call(Cmd::AcquireLifecycle).is_err());
     assert!(b

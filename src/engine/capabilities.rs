@@ -285,6 +285,9 @@ impl Engine {
                     if live.sent_controller != self.core.settings.controller {
                         return Some(id);
                     }
+                    // BLE pacing belongs to this connection's Hello, independent
+                    // of the local OS permissions sampled by local_caps().
+                    let caps = caps | (live.sent_caps & Caps::BLE_CREDIT_PACING);
                     if live.sent_caps == caps {
                         return None;
                     }

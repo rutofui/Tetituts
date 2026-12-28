@@ -878,6 +878,32 @@ fn portal_fresh_grant_never_replays_the_drag_or_its_recovery_notice() {
 }
 
 #[test]
+fn unlock_discards_queued_motion_and_forgotten_local_keys() {
+    let mut rig = Rig::new(&[B]);
+    let before = rig.clock.now();
+    rig.capture(Captured::Input {
+        input: KEY,
+        at: before,
+    });
+    rig.cmd(CtlCmd::SetLocked(true));
+    // The OS consumed the release while locked.
+    rig.advance(ms(500));
+    rig.cmd(CtlCmd::SetLocked(false));
+    rig.capture(Captured::Input {
+        input: Input::Motion { dx: 69, dy: 0 },
+        at: before,
+    });
+    rig.capture(Captured::Pointer {
+        x: 2019,
+        y: 450,
+        at: before,
+    });
+    assert!(rig.node(B).events.is_empty());
+    rig.focus(B);
+    assert_eq!(rig.focus_now(), FocusView::Peer(B));
+}
+
+#[test]
 fn locked_desktop_removes_screen_edges_and_restores_only_the_latest_layout() {
     let mut rig = Rig::with_caps(
         &[B],
@@ -1121,6 +1147,38 @@ fn unconfirmed_replacement_capture_stays_blocked_without_a_restart_loop() {
     assert_eq!(rig.src.start_count(), 3);
     assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
     assert!(rig.controller_idle());
+}
+
+#[test]
+fn a_replaced_display_leaves_the_waiting_list_even_before_a_grant() {
+    let mut rig = Rig::new(&[B, C]);
+    rig.node(B).hold = true;
+    rig.cmd(CtlCmd::BroadcastStart {
+        members: vec![(B, 0), (C, 0)],
+        mode: Mode::Both,
+    });
+    rig.pump();
+    let attempt = rig.ctl.broadcast_attempt.unwrap();
+    let mut layout = layout_cmd();
+    if let CtlCmd::LayoutApplied { peer_monitors, .. } = &mut layout {
+        peer_monitors.get_mut(&B).unwrap()[0].id = "other".into();
+    }
+    rig.cmd(layout);
+    rig.pump();
+    rig.release_held(B);
+    rig.emit(KEY);
+    assert!(got(&rig.node(B).sink).is_empty());
+    assert_eq!(got(&rig.node(C).sink), [KEY]);
+    assert_eq!(
+        rig.events
+            .iter()
+            .filter_map(|event| match event {
+                CtlEvent::BroadcastRemoved { attempt, peer } => Some((*attempt, *peer)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [(attempt, B)]
+    );
 }
 
 #[test]

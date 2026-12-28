@@ -115,7 +115,10 @@ struct Pointer {
 }
 impl Pointer {
     fn new(side: SideName, size: (u32, u32), offset: i64, span: u32, along: u16) -> Self {
-        let pos = offset + i64::from(span) * i64::from(along) / 65535;
+        // The shared segment is half-open. Round the source's normalized
+        // offset back to a pixel, keeping the last pixel inside the segment.
+        let pixel = (i64::from(span) * i64::from(along) + 32767) / 65535;
+        let pos = offset + pixel.min(i64::from(span.saturating_sub(1)));
         let (max_x, max_y) = (
             i64::from(size.0.saturating_sub(1)),
             i64::from(size.1.saturating_sub(1)),
@@ -233,6 +236,19 @@ pub(super) fn track(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn entry_stays_inside_a_partial_edge_and_round_trips_windows_pixels() {
+        for span in [1, 400, 1080, 2160] {
+            for pixel in 0..span {
+                let along = (pixel * 65535 / span) as u16;
+                let p = Pointer::new(SideName::Right, (3840, 3000), 111, span, along);
+                assert_eq!(p.y, 111 + i64::from(pixel));
+            }
+            let p = Pointer::new(SideName::Top, (3840, 3000), 111, span, u16::MAX);
+            assert_eq!(p.x, 111 + i64::from(span) - 1);
+        }
+    }
+
     #[test]
     fn entry_side_offset_and_clamping() {
         for (side, x, y) in [

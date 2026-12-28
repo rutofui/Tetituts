@@ -172,6 +172,10 @@ Run the QA login check on an isolated Xvfb display without a tray host. It needs
 
 ### Desktop pre-release mirror
 
+To build an alpha that updates a regular installation, run **Desktop test packages** manually on `main` with a numeric `alpha_version` such as `0.1.34`. Leave `linux_smoke_only` off. The three `Tetituts-alpha` artifacts use the usual app ID, executable and installation paths. Push builds and runs with an empty version keep the separate QA identity. Neither mode signs for production or publishes a release.
+
+Before publishing a pre-release, check all three `test-package.json` files against the same commit, numeric version, `alpha` mode and installer digests. Include the four installers and their `SHA256SUMS.txt` in a GitHub pre-release tagged `vX.Y.Z-alpha`. State the signing and device testing limits in its release notes.
+
 [GitHub Releases](https://github.com/rutofui/Tetituts/releases) hosts individual public downloads. The [GitHub Packages mirror](https://github.com/users/rutofui/packages/container/package/tetituts) distributes the four installers and `SHA256SUMS.txt` together as a versioned OCI artifact. Use [ORAS](https://oras.land/docs/commands/oras_pull/) to extract the files.
 
 The package is public. No GitHub account, registry login or Docker daemon is required. Run the following in an empty directory. Replace the example tag with a version listed on the package page.
@@ -290,7 +294,7 @@ Tetituts checks for a tray host and AppIndicator before creating the tray icon. 
 
 Upgrading from version N to N+1 preserves pairing when the data location and keyring account stay the same. Keep the regular bundle identifier `local.tetituts.desktop` stable in `desktop/tauri.conf.json` and `build-macos-app.sh`. The app uses the running bundle identifier as the credential service and derives each account from the profile name.
 
-The test workflow uses `local.tetituts.desktop.qa`, product name `Tetituts-QA`, and executable `tetituts-qa` (`tetituts-qa.exe` on Windows). The separate product name keeps the Windows installation directory, Debian package and macOS app bundle distinct. The Linux smoke test also checks the QA login item, retry button and error description in an isolated AT-SPI session. The main app keeps its original product and executable names. Avoid installing earlier test packages over a regular copy.
+By default the test workflow uses `local.tetituts.desktop.qa`, product name `Tetituts-QA`, and executable `tetituts-qa` (`tetituts-qa.exe` on Windows). The separate product name keeps the Windows installation directory, Debian package and macOS app bundle distinct. The Linux smoke test also checks the QA login item, retry button and error description in an isolated AT-SPI session. [Manual alpha installers](#desktop-pre-release-mirror) use the regular product and executable names and update the existing installation.
 
 Release builds embed the native IPC module directly. The test transport, fixture module and UI self-test are excluded. The desktop asset test checks the embedded module bytes before packaging.
 

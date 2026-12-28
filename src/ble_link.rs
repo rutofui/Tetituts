@@ -33,6 +33,12 @@
 //! yang tidak dibaca tidak pernah menahan kanal 0. Antrean keluar kanal 0 dibatasi
 //! `CONTROL_OUT_LIMIT` (satu record TLS).
 //!
+//! After both control Hellos advertise BLE_CREDIT_PACING, each sender
+//! also bounds outstanding stream bytes per channel. The original windows
+//! still validate incoming frames and account for bytes sent before Hello.
+//! The peer returns credit more frequently so even a deep OS queue cannot
+//! absorb the whole window ahead of a lease response.
+//!
 //! # Pemompaan
 //!
 //! Tanpa thread: antrean keluar baru dikirim ke pipa dan pesan masuk baru dibaca
@@ -83,6 +89,13 @@ pub const DEFAULT_DATA_WINDOW: usize = 32 * 1024;
 const MAX_DATA_WINDOW: usize = 1024 * 1024;
 /// Potongan terbesar per `try_write` kanal data.
 const DATA_CHUNK: usize = 4096;
+// Allow a burst of batched input or one sealed 384-byte clipboard Part.
+// A file can keep two 480-byte payloads in flight on a 512-byte GATT link.
+// A stalled file reader must never consume the control channel's budget.
+const PACED_CONTROL: usize = 1024;
+const PACED_DATA: usize = 960;
+const CONTROL_GRANT: usize = 64;
+const DATA_GRANT: usize = PACED_DATA / 2;
 /// Kepala per pesan pipa: 1 byte jenis/kanal + 8 byte kepala `ble_fragments`.
 const WIRE_OVERHEAD: usize = 9;
 /// Jatah pesan kendali tak berkredit (CREDIT/OPEN/CLOSE) dalam `max_inbound_wire_bytes`.
@@ -101,17 +114,21 @@ const CTL_MSG_BYTES: usize = 5;
 ///   aplikasi berkepala `WIRE_OVERHEAD` per fragmen; kasus terburuk tulis 1 byte = 1 + 9 byte
 ///   kawat, jadi pengali terburuk `WIRE_OVERHEAD + 1` per byte aliran, TIDAK bergantung pada MTU
 ///   (pesan yang lebih besar memakai kepala lebih sedikit per byte).
-/// - CREDIT: dikirim hanya saat `try_read` lawan sudah menguras >= `window/4` byte; pembaca hanya
-///   bisa menguras isi `rx` (<= jendela per kanal, dijaga kredit), jadi <= 5 CREDIT per kanal
-///   selama penerima tidak memompa (4 + sisa `grant_pending` < `window/4`), masing-masing 5 byte.
+/// - CREDIT: allow a quarter-window grant or a paced grant, whichever is
+///   smaller. Account for a full legacy window crossing the Hello boundary.
+///   Each channel may also have one partial grant from an earlier read.
 /// - OPEN: <= 2 (hanya kanal data bebas). CLOSE: sekali per inkarnasi kanal; inkarnasi baru
 ///   butuh CLOSE lawan yang sudah diproses. Seluruh pesan kendali ini dijatah
-///   `CTL_ALLOWANCE_MSGS` x `CTL_MSG_BYTES` (jauh di atas 15 CREDIT + 2 OPEN + 3 CLOSE).
+///   `CTL_ALLOWANCE_MSGS` x `CTL_MSG_BYTES` in addition to the paced grants.
 ///
 /// `_mtu` hanya menjaga bentuk antarmuka: batas terburuk sama untuk semua MTU >= `MIN_MTU`.
 pub fn max_inbound_wire_bytes_with(_mtu: usize, data_window: usize) -> usize {
     let stream = CONTROL_WINDOW + 2 * data_window.min(MAX_DATA_WINDOW);
-    stream * (WIRE_OVERHEAD + 1) + CTL_ALLOWANCE_MSGS * CTL_MSG_BYTES
+    stream * (WIRE_OVERHEAD + 1)
+        + (CTL_ALLOWANCE_MSGS
+            + CONTROL_WINDOW.div_ceil(CONTROL_GRANT)
+            + 2 * data_window.min(MAX_DATA_WINDOW).div_ceil(DATA_GRANT))
+            * CTL_MSG_BYTES
 }
 
 /// `max_inbound_wire_bytes_with` untuk jendela data bawaan (`LinkOpts::default()`).
@@ -187,12 +204,23 @@ struct Chan {
     out_pending: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreditPacing {
+    Legacy,
+    // A dialer may have read our Hello before its own Hello is sent.
+    // Be ready to return credit before advertising the capability.
+    #[cfg(any(feature = "net", test))]
+    AwaitingHello,
+    Negotiated,
+}
+
 struct Inner {
     pipe: Option<Box<dyn MessagePipe>>,
     /// Pipa yang dijatuhkan `fail`; dibuang `op` SETELAH mutex dilepas.
     graveyard: Option<Box<dyn MessagePipe>>,
     role: LinkRole,
     data_window: usize,
+    pacing: CreditPacing,
     chans: [Chan; 3],
     ctl: VecDeque<Vec<u8>>,
     rr: usize,
@@ -230,6 +258,43 @@ impl Inner {
             CONTROL_WINDOW
         } else {
             self.data_window
+        }
+    }
+
+    fn send_room(&self, ch: usize, requested: usize) -> usize {
+        let credit = self.chans[ch].send_credit;
+        if self.pacing != CreditPacing::Negotiated {
+            return credit;
+        }
+        let window = self.window(ch);
+        let outstanding = window - credit;
+        let limit = window.min(if ch == 0 { PACED_CONTROL } else { PACED_DATA });
+        // Handshake bytes already in flight can exceed the new limit.
+        let room = limit.saturating_sub(outstanding);
+        // Avoid splitting every TLS record into tiny GATT writes. Wait only
+        // if the outstanding bytes alone suffice to trigger another grant.
+        if room < requested && outstanding >= self.grant_threshold(ch) {
+            return 0;
+        }
+        room
+    }
+
+    fn grant_threshold(&self, ch: usize) -> usize {
+        let mut threshold = (self.window(ch) / 4).max(1);
+        if self.pacing != CreditPacing::Legacy {
+            threshold = threshold.min(if ch == 0 { CONTROL_GRANT } else { DATA_GRANT });
+        }
+        threshold
+    }
+
+    fn grant_read_credit(&mut self, ch: usize) {
+        let threshold = self.grant_threshold(ch);
+        let c = &mut self.chans[ch];
+        if c.open && !c.remote_closed && !c.local_shut && c.grant_pending >= threshold {
+            let mut msg = vec![Self::header(K_CREDIT, ch)];
+            msg.extend_from_slice(&(c.grant_pending as u32).to_be_bytes());
+            c.grant_pending = 0;
+            self.ctl.push_back(msg);
         }
     }
 
@@ -578,6 +643,7 @@ impl BleLink {
             graveyard: None,
             role,
             data_window: opts.data_window,
+            pacing: CreditPacing::Legacy,
             chans: [mk(), mk(), mk()],
             ctl: VecDeque::new(),
             rr: 0,
@@ -603,6 +669,18 @@ impl BleLink {
         }));
         lock(&shared.inner).pipe = Some(pipe);
         Ok(BleLink { shared })
+    }
+
+    /// Recheck bytes already read, including the TLS handshake. Otherwise
+    /// a paced writer can wait for credit below the old grant threshold.
+    #[cfg(any(feature = "net", test))]
+    pub(crate) fn set_credit_pacing(&self, pacing: CreditPacing) {
+        self.shared.op(|i| {
+            i.pacing = pacing;
+            for ch in 0..i.chans.len() {
+                i.grant_read_credit(ch);
+            }
+        });
     }
 
     /// Kanal 0 sebagai DuplexIo; hanya sekali (kedua kali -> AlreadyExists).
@@ -712,13 +790,32 @@ impl ChanIo {
 }
 
 impl DuplexIo for ChanIo {
+    fn can_start_record(&mut self) -> bool {
+        self.shared.op(|i| {
+            if self.ch != 0 || i.pacing != CreditPacing::Negotiated {
+                return true;
+            }
+            let c = &mut i.chans[0];
+            // Keep unsent input in the mux so it batches while the radio
+            // drains. Below one grant, a credit might never arrive.
+            if !i.dead
+                && !c.remote_closed
+                && !c.local_shut
+                && CONTROL_WINDOW - c.send_credit >= CONTROL_GRANT
+            {
+                c.write_blocked = true;
+                return false;
+            }
+            true
+        })
+    }
+
     fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let ch = self.ch;
         self.shared.op(|i| {
             if !self.live(i)? {
                 return Ok(0);
             }
-            let window = i.window(ch);
             let c = &mut i.chans[ch];
             if c.local_shut {
                 return Ok(0);
@@ -737,15 +834,8 @@ impl DuplexIo for ChanIo {
             for (d, s) in buf.iter_mut().zip(c.rx.drain(..n)) {
                 *d = s;
             }
-            if !c.remote_closed {
-                c.grant_pending += n;
-                if c.grant_pending >= (window / 4).max(1) {
-                    let mut m = vec![Inner::header(K_CREDIT, ch)];
-                    m.extend_from_slice(&(c.grant_pending as u32).to_be_bytes());
-                    c.grant_pending = 0;
-                    i.ctl.push_back(m);
-                }
-            }
+            c.grant_pending += n;
+            i.grant_read_credit(ch);
             Ok(n)
         })
     }
@@ -772,7 +862,8 @@ impl DuplexIo for ChanIo {
             } else {
                 DATA_CHUNK
             };
-            let n = buf.len().min(room).min(c.send_credit);
+            let requested = buf.len().min(room);
+            let n = requested.min(i.send_room(ch, requested));
             if n == 0 {
                 i.chans[ch].write_blocked = true;
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "channel full"));
@@ -876,6 +967,107 @@ mod tests {
             }
         }
         got
+    }
+
+    #[test]
+    fn paced_channels_have_independent_limits_and_return_credit_on_read() {
+        let (c, s, _h) = links(opts(512), LinkOpts::default());
+        c.set_credit_pacing(CreditPacing::Negotiated);
+        s.set_credit_pacing(CreditPacing::Negotiated);
+        let mut tx = c.control().unwrap();
+        let mut rx = s.control().unwrap();
+        let mut files = [c.open_data().unwrap(), c.open_data().unwrap()];
+        let bytes = data(4096);
+        for file in &mut files {
+            assert_eq!(file.try_write(&bytes).unwrap(), PACED_DATA);
+        }
+        assert_eq!(tx.try_write(&bytes).unwrap(), PACED_CONTROL);
+        assert_eq!(
+            tx.try_write(&bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut buf = [0; PACED_CONTROL];
+        let split = CONTROL_GRANT - 1;
+        assert_eq!(rx.try_read(&mut buf[..split]).unwrap(), split);
+        assert_eq!(
+            tx.try_write(&bytes[..1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(rx.try_read(&mut buf[split..CONTROL_GRANT]).unwrap(), 1);
+        assert_eq!(
+            tx.try_write(&bytes[..CONTROL_GRANT]).unwrap(),
+            CONTROL_GRANT
+        );
+        assert_eq!(
+            rx.try_read(&mut buf[CONTROL_GRANT..]).unwrap(),
+            PACED_CONTROL - CONTROL_GRANT
+        );
+        assert_eq!(buf, bytes[..PACED_CONTROL]);
+        for file in &mut files {
+            assert_eq!(
+                file.try_write(&bytes[..1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn paced_mux_waits_before_sealing_but_never_strands_a_partial_grant() {
+        let (c, s, _h) = links(opts(512), LinkOpts::default());
+        c.set_credit_pacing(CreditPacing::Negotiated);
+        s.set_credit_pacing(CreditPacing::Negotiated);
+        let mut tx = c.control().unwrap();
+        let mut rx = s.control().unwrap();
+        let woke = Arc::new(AtomicUsize::new(0));
+        let counter = woke.clone();
+        tx.set_waker(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let small = [1; CONTROL_GRANT - 1];
+        assert_eq!(tx.try_write(&small).unwrap(), small.len());
+        assert!(tx.can_start_record());
+        assert_eq!(tx.try_write(&[2]).unwrap(), 1);
+        assert!(!tx.can_start_record());
+        let mut buf = [0; CONTROL_GRANT];
+        let before = woke.load(Ordering::SeqCst);
+        assert_eq!(rx.try_read(&mut buf).unwrap(), CONTROL_GRANT);
+        assert!(woke.load(Ordering::SeqCst) > before);
+        assert!(tx.can_start_record());
+        assert_eq!(&buf[..small.len()], &small);
+        assert_eq!(buf[small.len()], 2);
+    }
+
+    #[test]
+    fn paced_dialer_can_finish_a_large_hello_while_the_server_waits_for_it() {
+        let (c, s, _h) = links(opts(512), LinkOpts::default());
+        let mut tx = c.control().unwrap();
+        let mut rx = s.control().unwrap();
+        // Previously consumed TLS bytes are still charged to the legacy window.
+        let handshake = data(3 * 1024);
+        assert_eq!(tx.try_write(&handshake).unwrap(), handshake.len());
+        assert_eq!(rx.try_read(&mut [0; 3072]).unwrap(), handshake.len());
+        s.set_credit_pacing(CreditPacing::AwaitingHello);
+        c.set_credit_pacing(CreditPacing::AwaitingHello);
+        c.set_credit_pacing(CreditPacing::Negotiated);
+        let hello = data(4096);
+        assert_eq!(transfer(&mut *tx, &mut *rx, &hello), hello);
+        s.set_credit_pacing(CreditPacing::Negotiated);
+        assert_eq!(transfer(&mut *rx, &mut *tx, &hello), hello);
+    }
+
+    #[test]
+    fn paced_fallback_keeps_the_original_window_for_a_legacy_peer() {
+        let (c, s, _h) = links(opts(512), LinkOpts::default());
+        let mut tx = c.control().unwrap();
+        let mut rx = s.control().unwrap();
+        c.set_credit_pacing(CreditPacing::AwaitingHello);
+        c.set_credit_pacing(CreditPacing::Legacy);
+        let bytes = data(4096);
+        assert_eq!(tx.try_write(&bytes).unwrap(), bytes.len());
+        assert_eq!(rx.try_read(&mut [0; 4096]).unwrap(), bytes.len());
+        let large = data(2 * CONTROL_WINDOW);
+        assert_eq!(transfer(&mut *tx, &mut *rx, &large), large);
+        assert_eq!(transfer(&mut *rx, &mut *tx, &large), large);
     }
 
     #[test]

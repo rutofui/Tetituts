@@ -1,6 +1,7 @@
 //! Siklus sesi dari pemilihan koneksi sampai Hello, pesan, penutupan dan dial ulang.
 
 use super::*;
+use crate::ble_link::CreditPacing;
 
 impl Core {
     /// A live session can still be waiting for Hello.
@@ -191,18 +192,19 @@ impl Engine {
         self.core.net.note_connected(peer, dialed.as_ref(), remote);
         let route = self.core.net.socket_route(peer, remote);
         let class = route.map_or(RouteClass::Fast, |r| r.class);
+        let is_ble = route.is_some_and(|r| r.kind == RouteKind::Ble);
         // Generasi `ControlBinding` berasal dari penghitung global monoton di
         // `into_nonblocking`, jadi tiap sesi baru per peer otomatis lebih tinggi (K30-06).
         let spawned = conn.into_nonblocking().and_then(|nb| {
             let gen = nb.binding.generation();
             let mut config = MuxConfig::for_route(class);
-            if route.is_some_and(|r| r.kind == RouteKind::Ble) {
+            if is_ble {
                 // A sealed TLS record cannot be preempted. Leave room for
                 // Part framing and TLS within two typical GATT payloads
                 // (244 B each), or about 40 writes at the minimum MTU.
                 config.part_bytes = 384;
             }
-            Mux::spawn(nb, config).map(|(mux, inbound)| (gen, mux, inbound))
+            Mux::spawn_for_link(nb, config, is_ble).map(|(mux, inbound)| (gen, mux, inbound))
         });
         let (gen, mux, inbound) = match spawned {
             Ok(t) => t,
@@ -211,7 +213,15 @@ impl Engine {
                 return;
             }
         };
-        let hello = self.hello_info(peer);
+        let mut hello = self.hello_info(peer);
+        if is_ble
+            && self
+                .core
+                .net
+                .set_ble_credit_pacing(peer, CreditPacing::AwaitingHello)
+        {
+            hello.caps |= Caps::BLE_CREDIT_PACING;
+        }
         let sent_metadata = (hello.name.clone(), hello.receive_label.clone());
         let sent_caps = hello.caps;
         let sent_monitors = hello.monitors.clone();
@@ -410,6 +420,14 @@ impl Engine {
             if live.exposed {
                 return;
             }
+            if live.sent_caps.contains(Caps::BLE_CREDIT_PACING) {
+                let pacing = if info.caps.contains(Caps::BLE_CREDIT_PACING) {
+                    CreditPacing::Negotiated
+                } else {
+                    CreditPacing::Legacy
+                };
+                self.core.net.set_ble_credit_pacing(peer, pacing);
+            }
             live.exposed = true;
             // An older outbound search must not open a second connection
             // on its next address after this session is already in use.
@@ -475,7 +493,9 @@ impl Engine {
                 input_ready: h.caps.contains(Caps::CONTROL_TARGET),
                 pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
                 swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
-                broadcast_approved: h.perms.broadcast && h.perms.control,
+                broadcast_approved: h.perms.broadcast
+                    && h.perms.control
+                    && h.caps.contains(Caps::BROADCAST_TARGET),
                 monitors: h.monitors.clone(),
                 shared: self.is_shared_peer(peer),
             })

@@ -17,12 +17,16 @@ on:
         description: Test the Linux packages on this ref without uploading them
         type: boolean
         default: false
+      alpha_version:
+        description: Optional X.Y.Z for manual alpha installers that replace the regular app on main
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-release
+  group: desktop-release${{ inputs.alpha_version && '-alpha' || '' }}
   queue: max
 
 defaults:
@@ -35,6 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      mode: ${{ steps.version.outputs.mode }}
       targets: ${{ steps.version.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +48,7 @@ jobs:
       - id: version
         env:
           LINUX_ONLY: ${{ inputs.linux_smoke_only }}
+          ALPHA_VERSION: ${{ inputs.alpha_version }}
           TARGETS: |
             [
               {"os":"macos-latest", "target":"universal-apple-darwin", "rust_targets":"aarch64-apple-darwin,x86_64-apple-darwin", "bundles":"app,dmg"},
@@ -51,13 +57,24 @@ jobs:
             ]
         run: |
           python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
-          import json, os, tomllib
-          with open("desktop/Cargo.toml", "rb") as manifest:
-              major, minor, patch = map(int, tomllib.load(manifest)["package"]["version"].split("."))
-          patch += int(os.environ["GITHUB_RUN_NUMBER"])
+          import json, os, re, tomllib
+          alpha = os.environ.get("ALPHA_VERSION", "")
+          if alpha:
+              if (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+                      or os.environ["GITHUB_REF"] != "refs/heads/main"
+                      or os.environ["LINUX_ONLY"] == "true"):
+                  raise SystemExit("Alpha builds require a full manual run on main")
+              if not re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}", alpha):
+                  raise SystemExit("Expected a numeric X.Y.Z version")
+              major, minor, patch = map(int, alpha.split("."))
+          else:
+              with open("desktop/Cargo.toml", "rb") as manifest:
+                  major, minor, patch = map(int, tomllib.load(manifest)["package"]["version"].split("."))
+              patch += int(os.environ["GITHUB_RUN_NUMBER"])
           if not all(0 <= n <= 65535 for n in (major, minor, patch)):
               raise SystemExit("Version exceeds Windows range")
           print(f"version={major}.{minor}.{patch}")
+          print("mode=alpha" if alpha else "mode=test")
           targets = json.loads(os.environ["TARGETS"])
           if os.environ["LINUX_ONLY"] == "true":
               targets = [t for t in targets if t["target"] == "x86_64-unknown-linux-gnu"]
@@ -69,7 +86,10 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      PACKAGE_MODE: ${{ needs.prepare.outputs.mode }}
     strategy:
+      fail-fast: ${{ needs.prepare.outputs.mode != 'alpha' }}
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
@@ -108,21 +128,20 @@ jobs:
               '/usr/share/doc/libayatana-appindicator3-1/copyright': '/usr/share/doc/libayatana-appindicator3-1/copyright',
             } } };
           }
-          if (process.platform === 'win32') {
+          const alpha = process.env.PACKAGE_MODE === 'alpha';
+          if (process.platform === 'win32' && !alpha) {
             bundle.windows = { nsis: { installerHooks: null } };
           }
           if (process.platform === 'darwin') {
             bundle.macOS = { signingIdentity: '-' };
           }
-          const config = {
-            version: process.env.VERSION,
-            // NSIS install paths and Debian application files also depend on
-            // the product and executable names. Leave the regular app intact.
-            productName: "Tetituts-QA",
-            mainBinaryName: "tetituts-qa",
-            identifier: "local.tetituts.desktop.qa",
-            bundle,
-          };
+          const config = { version: process.env.VERSION, bundle };
+          // Only explicitly requested alpha builds inherit the regular app identity.
+          if (!alpha) {
+            config.productName = "Tetituts-QA";
+            config.mainBinaryName = "tetituts-qa";
+            config.identifier = "local.tetituts.desktop.qa";
+          }
           writeFileSync('desktop/tauri.release.json', JSON.stringify(config));
           JS
 
@@ -144,10 +163,11 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           exe=tetituts-qa
+          if [[ "$PACKAGE_MODE" == alpha ]]; then exe=tetituts-desktop; fi
           flags=()
           case "$TARGET" in
             universal-apple-darwin) flags+=(--universal) ;;
-            x86_64-pc-windows-msvc) exe=tetituts-qa.exe ;;
+            x86_64-pc-windows-msvc) exe="$exe.exe" ;;
           esac
           python3 -B packaging/verify_ui_assets.py "${flags[@]}" "target/$TARGET/release/$exe"
 
@@ -155,7 +175,10 @@ jobs:
         if: runner.os == 'Linux'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION" local.tetituts.desktop.qa
+        run: |
+          app_id=local.tetituts.desktop.qa
+          if [[ "$PACKAGE_MODE" == alpha ]]; then app_id=local.tetituts.desktop; fi
+          dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION" "$app_id"
 
       - name: Record test package SHA-256 hashes
         env:
@@ -181,7 +204,7 @@ jobs:
                   if e.get("LINUX_ONLY") == "true":
                       print(f"{files[path.name]}  {path.name}")
           (root / "test-package.json").write_text(json.dumps({
-              "sha":e["GITHUB_SHA"], "target":e["TARGET"], "version":e["VERSION"], "mode":"test",
+              "sha":e["GITHUB_SHA"], "target":e["TARGET"], "version":e["VERSION"], "mode":e["PACKAGE_MODE"],
               "updater_enabled":False, "files":files}, indent=2))
           PYTHON
 
@@ -189,7 +212,7 @@ jobs:
         if: ${{ !inputs.linux_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Tetituts-QA-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          name: ${{ needs.prepare.outputs.mode == 'alpha' && 'Tetituts-alpha' || 'Tetituts-QA' }}-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
           path: |
             desktop/target/${{ matrix.target }}/release/bundle/test-package.json
             desktop/target/${{ matrix.target }}/release/bundle/dmg/*.dmg

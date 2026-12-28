@@ -94,6 +94,7 @@ pub(super) struct Ctl {
     /// Chord darurat/pengguna meminta kembali: klaim setelah router `Local`.
     claim_after: bool,
     locked: bool,
+    resumed_at: Option<Instant>,
     recovery: Option<CaptureRecovery>,
     watchdog: Option<Duration>,
     pub(super) peers: BTreeMap<DeviceId, PeerCtl>,
@@ -101,6 +102,7 @@ pub(super) struct Ctl {
     pub(super) members: BTreeMap<DeviceId, (u64, TargetInput)>,
     last_broadcast: u64,
     pub(super) broadcast_attempt: Option<u64>,
+    waiting_members: Vec<DeviceId>,
     pending_focus: Option<(DeviceId, u64)>,
     #[cfg(feature = "dev-hooks")]
     routing_capture: u64,
@@ -145,12 +147,14 @@ impl Ctl {
             belief: Shared::new(self_id),
             claim_after: false,
             locked: false,
+            resumed_at: None,
             recovery: None,
             watchdog,
             peers: BTreeMap::new(),
             members: BTreeMap::new(),
             last_broadcast: 0,
             broadcast_attempt: None,
+            waiting_members: Vec::new(),
             pending_focus: None,
             #[cfg(feature = "dev-hooks")]
             routing_capture: 0,
@@ -405,6 +409,12 @@ impl Ctl {
                 }));
             }
             CtlCmd::SetLocked(locked) => {
+                if self.locked && !locked {
+                    // Capture runs on a separate thread. Its backlog can
+                    // arrive after the desktop has already resumed.
+                    self.resumed_at = Some(now);
+                    self.router.resume_observation();
+                }
                 self.locked = locked;
                 if locked {
                     self.claim_after = false;
@@ -662,6 +672,7 @@ impl Ctl {
                         self.ev.ctl(CtlEvent::BroadcastEnded(attempt));
                     } else {
                         let replaced = self.broadcast_attempt.replace(attempt);
+                        self.waiting_members = members.iter().map(|(peer, _)| *peer).collect();
                         self.ev.ctl(CtlEvent::BroadcastStarted {
                             attempt,
                             members,
@@ -701,9 +712,23 @@ impl Ctl {
             }
         }
         if !self.router.broadcasting() {
+            self.waiting_members.clear();
             if let Some(attempt) = self.broadcast_attempt.take() {
                 self.ev.ctl(CtlEvent::BroadcastEnded(attempt));
             }
+        } else if let Some(attempt) = self.broadcast_attempt {
+            // Joined members are reported by FocusChanged. A pending peer
+            // can disappear without a grant or a focus change.
+            self.waiting_members.retain(|&peer| {
+                if self.members.contains_key(&peer) {
+                    return false;
+                }
+                if self.router.broadcast_selected(peer) {
+                    return true;
+                }
+                self.ev.ctl(CtlEvent::BroadcastRemoved { attempt, peer });
+                false
+            });
         }
         self.refresh_controlling();
     }

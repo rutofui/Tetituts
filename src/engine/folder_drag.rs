@@ -151,7 +151,21 @@ impl Engine {
                 count: 1..=10000,
                 ..
             } if *monitor == edge.target_monitor => {
-                self.core.drags.placed = None;
+                // A second gesture can start before the first native worker
+                // finishes. Retire its preview or one-use folder *before*
+                // sending Enter so the receiver can accept the replacement.
+                let drags = &mut self.core.drags;
+                if drags.outgoing.is_some_and(|(k, ..)| k == key)
+                    || drags.placed.is_some_and(|(k, _)| k == key)
+                {
+                    return Err(invalid("This file drag has already started."));
+                }
+                if let Some((old, ..)) = drags.outgoing.take() {
+                    self.core.end_drag(old, false);
+                }
+                if let Some((old, _)) = self.core.drags.placed.take() {
+                    self.core.end_drag(old, false);
+                }
                 self.core.drags.outgoing = Some((key, now + Duration::from_secs(45), false));
             }
             G::Move { .. } if active => {}

@@ -273,18 +273,27 @@ impl Net {
 
     // ---- dial kendali ----
 
+    pub(super) fn control_targets(&self, peer: DeviceId) -> Vec<(RouteTarget, RouteSource)> {
+        let mut targets = self.routes.attempt_order(peer);
+        if self.init_tuning.bluetooth_control_only {
+            targets.retain(|(target, _)| matches!(target, RouteTarget::Ble(_)));
+        }
+        targets
+    }
+
     pub fn has_control_route(&self, peer: DeviceId) -> bool {
+        if self.init_tuning.bluetooth_control_only {
+            return self.ble.is_some()
+                && (!self.ble_cands.is_empty() || !self.control_targets(peer).is_empty());
+        }
         self.routes.has_targets(peer, self.ble.is_some())
             || (self.ble.is_some() && !self.ble_cands.is_empty())
     }
 
     pub(in crate::engine) fn has_lan_route(&self, peer: DeviceId) -> bool {
-        self.routes
-            .attempt_order(peer)
-            .iter()
-            .any(|(target, source)| {
-                routes::route_kind(target, *source) == crate::proto::RouteKind::Lan
-            })
+        self.control_targets(peer).iter().any(|(target, source)| {
+            routes::route_kind(target, *source) == crate::proto::RouteKind::Lan
+        })
     }
 
     // Explicit requests bypass the initial Tailscale delay. After a link
@@ -302,7 +311,7 @@ impl Net {
             return now;
         };
         let mut fallback = recovery.is_some() && self.ble.is_some() && !self.ble_cands.is_empty();
-        for (target, source) in self.routes.attempt_order(peer) {
+        for (target, source) in self.control_targets(peer) {
             match routes::route_kind(&target, source) {
                 RouteKind::Lan | RouteKind::Loopback => return now,
                 RouteKind::Tailscale => fallback = true,
@@ -326,7 +335,7 @@ impl Net {
     /// `None` jika pekerja gagal dimulai. Aktor langsung menjadwalkan percobaan
     /// berikutnya tanpa menunggu hasil dari pekerja yang tidak berjalan.
     pub fn dial_control(&mut self, peer: DeviceId) -> Option<DialAttempt> {
-        let mut order = self.routes.attempt_order(peer);
+        let mut order = self.control_targets(peer);
         if self.ble.is_some() {
             // Coba kandidat BLE yang belum tercatat sesudah rute IP. Sertifikat
             // tetap dipaku ke peer, termasuk saat pengenal BLE berubah.

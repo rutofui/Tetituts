@@ -22,9 +22,11 @@ class PushPolicy < Minitest::Test
      "true" => %w[x86_64-unknown-linux-gnu]}.each do |linux_only, targets|
       Dir.mktmpdir do |dir|
         output = File.join(dir, "output")
-        env = version.fetch("env").merge("GITHUB_OUTPUT"=>output, "GITHUB_RUN_NUMBER"=>"1", "LINUX_ONLY"=>linux_only)
+        env = version.fetch("env").merge("GITHUB_OUTPUT"=>output, "GITHUB_RUN_NUMBER"=>"1",
+                                         "LINUX_ONLY"=>linux_only, "ALPHA_VERSION"=>"")
         out, status = Open3.capture2e(env, "bash", "-ec", version.fetch("run"), chdir: File.expand_path("../../..", __dir__))
         assert status.success?, out
+        assert_includes File.readlines(output, chomp: true), "mode=test"
         matrix = File.readlines(output).find { |line| line.start_with?("targets=") }.delete_prefix("targets=")
         assert_equal targets, JSON.parse(matrix).map { |r| r.fetch("target") }
       end
@@ -45,7 +47,7 @@ class PushPolicy < Minitest::Test
     [{}, apple, updater, apple.merge(updater).merge(windows)].each do |credentials|
       Dir.mktmpdir do |dir|
         Dir.mkdir(File.join(dir, "desktop"))
-        out, status = Open3.capture2e(credentials.merge("VERSION" => "1.2.3"), "bash", "-ec", config, chdir: dir)
+        out, status = Open3.capture2e(credentials.merge("VERSION" => "1.2.3", "PACKAGE_MODE" => "test"), "bash", "-ec", config, chdir: dir)
         assert status.success?, out
         result = JSON.parse(File.read(File.join(dir, "desktop/tauri.release.json")))
         assert_equal "Tetituts-QA", result.fetch("productName")
@@ -56,6 +58,39 @@ class PushPolicy < Minitest::Test
       end
     end
   end
+  def test_regular_identity_requires_manual_alpha_on_main
+    path = File.expand_path("../../../.github/workflows/desktop-release.yml", __dir__)
+    jobs = YAML.safe_load(File.read(path)).fetch("jobs")
+    version = jobs.fetch("prepare").fetch("steps").find { |s| s["id"] == "version" }
+    build = jobs.fetch("build")
+    assert_equal "${{ needs.prepare.outputs.mode }}", build.dig("env", "PACKAGE_MODE")
+    config = build.fetch("steps").find { |s| s["name"] == "Configure packages" }.fetch("run")
+    Dir.mktmpdir do |dir|
+      Dir.mkdir(File.join(dir, "desktop"))
+      output = File.join(dir, "output")
+      env = version.fetch("env").merge("GITHUB_OUTPUT"=>output, "GITHUB_EVENT_NAME"=>"workflow_dispatch",
+                                       "GITHUB_REF"=>"refs/heads/main", "LINUX_ONLY"=>"false", "ALPHA_VERSION"=>"0.1.34")
+      [{"GITHUB_EVENT_NAME"=>"push"}, {"GITHUB_REF"=>"refs/heads/other"}, {"LINUX_ONLY"=>"true"},
+       {"ALPHA_VERSION"=>"1.2.3-alpha"}, {"ALPHA_VERSION"=>"1.2.65536"}, {"ALPHA_VERSION"=>"1.2.3\nmode=test"}].each do |bad|
+        _, status = Open3.capture2e(env.merge(bad), "bash", "-ec", version.fetch("run"), chdir: dir)
+        refute status.success?, bad.inspect
+      end
+      out, status = Open3.capture2e(env, "bash", "-ec", version.fetch("run"), chdir: dir)
+      assert status.success?, out
+      values = File.readlines(output, chomp: true).to_h { |line| line.split("=", 2) }
+      assert_equal "alpha", values.fetch("mode")
+      assert_equal "0.1.34", values.fetch("version")
+      assert_equal 3, JSON.parse(values.fetch("targets")).size
+      out, status = Open3.capture2e({"PACKAGE_MODE"=>values["mode"], "VERSION"=>values["version"]},
+                                   "bash", "-ec", config, chdir: dir)
+      assert status.success?, out
+      result = JSON.parse(File.read(File.join(dir, "desktop/tauri.release.json")))
+      assert_equal "0.1.34", result.fetch("version")
+      assert_equal false, result.dig("bundle", "createUpdaterArtifacts")
+      assert_empty result.keys & %w[productName mainBinaryName identifier plugins]
+    end
+  end
+
   def test_production_is_dispatch_only_and_uses_frozen_targets
     path = File.expand_path("../../../.github/workflows/desktop-production.yml", __dir__)
     workflow = YAML.safe_load(File.read(path))

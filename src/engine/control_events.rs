@@ -103,6 +103,17 @@ impl Engine {
                 });
                 self.dirty();
             }
+            CtlEvent::BroadcastRemoved { attempt, peer } => {
+                if let Some(bc) = self
+                    .core
+                    .broadcast
+                    .as_mut()
+                    .filter(|bc| bc.attempt == attempt)
+                {
+                    bc.note_evicted(peer);
+                    self.dirty();
+                }
+            }
             CtlEvent::BroadcastEnded(attempt) => {
                 self.core.broadcast_finished = self.core.broadcast_finished.max(attempt);
                 if self

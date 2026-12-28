@@ -61,7 +61,7 @@ use super::api::{
     TailscaleState, TailscaleView, DEFAULT_PORT,
 };
 use super::EvTx;
-use crate::ble_link::{BleLink, LinkOpts, LinkRole};
+use crate::ble_link::{BleLink, CreditPacing, LinkOpts, LinkRole};
 use crate::discovery::{DiscoveryChange, LanBrowser, LanCandidates};
 use crate::identity::Identity;
 use crate::link::ControlBinding;
@@ -130,6 +130,9 @@ pub struct NetTuning {
     pub advertise: bool,
     /// Pertahankan pencarian LAN selama runtime desktop aktif.
     pub background_lan: bool,
+    /// Limit this run's automatic control connections to Bluetooth. Keep the
+    /// saved addresses intact so a normal launch can use IP routes again.
+    pub bluetooth_control_only: bool,
     /// Tenggat jabat tangan masuk/keluar termasuk pembuka data: 2 detik.
     pub handshake_timeout: Duration,
     /// Jabat tangan masuk serentak: 8.
@@ -162,6 +165,7 @@ impl Default for NetTuning {
             bind: BindMode::Wildcard,
             advertise: true,
             background_lan: false,
+            bluetooth_control_only: false,
             handshake_timeout: Duration::from_secs(2),
             max_handshakes: 8,
             rate_burst: 16,
@@ -756,7 +760,13 @@ const BLE_INBOUND: &str = "masuk";
 
 impl Net {
     pub fn new(init: NetInit) -> Net {
-        let tuning = init.tuning;
+        let mut tuning = init.tuning;
+        if tuning.bluetooth_control_only {
+            tuning.bind = BindMode::Loopback;
+            tuning.advertise = false;
+            tuning.background_lan = false;
+            tuning.tailscale_auto = None;
+        }
         Net {
             limiter: Arc::new(Mutex::new(RateLimiter::new(
                 tuning.rate_burst,
@@ -789,6 +799,16 @@ impl Net {
             radio: BleView::default(),
             ble_cands: Vec::new(),
         }
+    }
+
+    pub(super) fn set_ble_credit_pacing(&self, peer: DeviceId, pacing: CreditPacing) -> bool {
+        let link = self
+            .ble
+            .as_ref()
+            .and_then(|ble| lock(&ble.live).get(&peer).cloned());
+        let Some(link) = link else { return false };
+        link.set_credit_pacing(pacing);
+        true
     }
 
     /// Pasang transport BLE. Iklan mengikuti pendengar yang sudah aktif.
@@ -917,7 +937,9 @@ impl Net {
         if let Some(ble) = &self.ble {
             // Link ditutup oleh kanal 0-nya sendiri saat sesi dilepas (`LinkChan`).
             lock(&ble.live).remove(&peer);
-            lock(&ble.dialed).remove(&peer);
+            // When simultaneous dials collide, the winning outbound link
+            // can already be waiting here as the old session is torn down.
+            lock(&ble.dialed).retain(|_, link| !link.is_closed());
         }
     }
 

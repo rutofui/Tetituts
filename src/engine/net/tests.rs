@@ -1405,6 +1405,32 @@ fn ble_remote_marker_is_never_a_real_remote() {
 }
 
 #[test]
+fn replacing_an_inbound_session_preserves_the_winning_outbound_ble_link() {
+    let mut s = Side::new(loopback());
+    let fake = crate::testkit::FakeBle::new();
+    s.net.attach_ble(fake.transport("side"));
+    let peer = [9; 32];
+    s.net.note_connected(peer, None, Some(ble_remote(3)));
+    let ble = s.net.ble.as_ref().unwrap().clone();
+    let (pipe, _other, _handle) = crate::testkit::pipe_pair(Default::default());
+    let (link, _io) = ble_control_io(&ble, Box::new(pipe), LinkRole::ControlClient).unwrap();
+    lock(&ble.dialed).insert(peer, link);
+    s.net.note_disconnected(peer, None);
+    assert!(s.net.current_ble_dial(peer));
+    let target = RouteTarget::Ble("outbound".into());
+    s.net.note_connected(peer, Some(&target), None);
+    assert!(!s.net.current_ble_dial(peer));
+    assert!(s
+        .net
+        .set_ble_credit_pacing(peer, CreditPacing::AwaitingHello));
+    assert!(lock(&ble.live).get(&peer).unwrap().open_data().is_ok());
+    s.net.note_disconnected(peer, None);
+    assert!(!s
+        .net
+        .set_ble_credit_pacing(peer, CreditPacing::AwaitingHello));
+}
+
+#[test]
 fn ble_inbound_session_records_a_slow_ble_route_without_any_address() {
     let mut s = Side::new(loopback());
     let fake = crate::testkit::FakeBle::new();
@@ -1616,6 +1642,41 @@ fn dropping_the_network_stops_scans_advertising_and_open_ble_channels() {
     assert!(scan.load(Ordering::Acquire));
     assert!(advert.load(Ordering::Acquire));
     assert!(link.is_closed());
+}
+
+#[test]
+fn bluetooth_control_filters_ip_only_for_the_current_run() {
+    let mut side = Side::new(NetTuning {
+        bluetooth_control_only: true,
+        background_lan: true,
+        ..NetTuning::default()
+    });
+    assert_eq!(side.net.init_tuning.bind, BindMode::Loopback);
+    assert!(!side.net.init_tuning.advertise);
+    assert!(!side.net.background_lan());
+    assert!(side.net.tailscale_auto().is_none());
+    let peer = [9; 32];
+    let ip = RouteTarget::Ip("192.168.1.4:24832".parse().unwrap());
+    side.net.add_manual(peer, ip.clone());
+    let radio = crate::testkit::FakeBle::new();
+    side.net.attach_ble(radio.transport("central"));
+    assert!(!side.net.has_control_route(peer));
+    assert!(!side.net.has_lan_route(peer));
+    side.net
+        .restore_addresses(peer, &["ble://fake-ble-1".into()]);
+    assert!(side.net.has_control_route(peer));
+    assert!(matches!(
+        &side.net.control_targets(peer)[..],
+        [(RouteTarget::Ble(_), _)]
+    ));
+    side.net.detach_ble();
+    assert!(!side.net.has_control_route(peer));
+    assert!(side
+        .net
+        .routes
+        .attempt_order(peer)
+        .iter()
+        .any(|(target, _)| *target == ip));
 }
 
 #[test]

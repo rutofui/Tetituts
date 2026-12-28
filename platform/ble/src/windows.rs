@@ -10,8 +10,8 @@
 //!   baru muncul (nama sering ada di paket scan response). Status radio mati/dicabut diketahui
 //!   dari event `Stopped` watcher (fitur `Devices_Radios` tidak diaktifkan).
 //! - `connect`: `FromBluetoothAddressAsync` -> `GetGattServicesForUuidWithCacheModeAsync(Uncached)`
-//!   -> karakteristik TX (CCCD Notify + `ValueChanged`) dan RX (`WriteWithoutResponse`). mtu =
-//!   `GattSession::MaxPduSize - 3` (diperbarui lewat `MaxPduSizeChanged`). `MaintainConnection`
+//!   -> karakteristik TX (CCCD Notify + `ValueChanged`) dan RX (konfirmasi saat pembukaan
+//!   bila didukung). MTU mengikuti `MaxPduSizeChanged` hingga 180 byte. `MaintainConnection`
 //!   dinyalakan. Tenggat `CONNECT_TIMEOUT` lewat benang pembantu.
 //! - Peripheral: `GattServiceProvider` + dua karakteristik lokal (TX notify, RX
 //!   write-without-response), `StartAdvertisingWithParameters(connectable, discoverable)`. Satu
@@ -20,7 +20,7 @@
 //!   nama lokal lewat API ini (memakai nama perangkat) dan tidak punya API memutus klien: pipa
 //!   yang di-drop menghentikan pengiriman, tautan putus saat klien sendiri memutus.
 //! - Semua `.join()` (blocking, pengganti `.get()` pada windows-future 0.3) di benang pekerja atau benang pembantu. Satu-satunya pengecualian:
-//!   callback `WriteRequested` hanya mengambil `Deferral` lalu menyerahkan ke benang pekerja.
+//!   WriteRequested binds each deferral to the current subscription before queueing it.
 //! - Tidak diimplementasikan: pairing/bonding, beberapa adaptor, L2CAP.
 //!
 //! Waker pipa tidak dipanggil sambil memegang `Mutex`. Logika murni ada di `pure.rs` (diuji di
@@ -54,6 +54,8 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
 };
 use windows::Devices::Bluetooth::{
     BluetoothAdapter, BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
+    BluetoothLEPreferredConnectionParameters,
+    BluetoothLEPreferredConnectionParametersRequestStatus as RequestStatus,
 };
 use windows::Foundation::{Deferral, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
@@ -319,6 +321,49 @@ impl<F: FnOnce()> Drop for Registration<F> {
     }
 }
 
+fn prefer_short_interval(dev: &BluetoothLEDevice) -> Option<Registration<impl FnOnce()>> {
+    // The Windows 11 preference is optional. An unsupported API or a busy
+    // adapter must not prevent an otherwise usable GATT connection.
+    let params = BluetoothLEPreferredConnectionParameters::ThroughputOptimized().ok()?;
+    let request = dev.RequestPreferredConnectionParameters(&params).ok()?;
+    hold_interval_request(request.Status(), move || {
+        let _ = request.Close();
+    })
+}
+
+fn hold_interval_request<F: FnOnce()>(
+    status: windows::core::Result<RequestStatus>,
+    close: F,
+) -> Option<Registration<F>> {
+    let release = Registration(Some(close));
+    matches!(status, Ok(RequestStatus::Success)).then_some(release)
+}
+
+// CoreBluetooth may still have the previous notification subscription on a
+// fast reconnect. Request a fresh subscription before the first TLS bytes.
+fn clear_subscription(tx: &GattCharacteristic) {
+    let _ = tx
+        .WriteClientCharacteristicConfigurationDescriptorAsync(
+            GattClientCharacteristicConfigurationDescriptorValue::None,
+        )
+        .and_then(|op| op.join());
+}
+
+fn central_payload(pdu: u16) -> usize {
+    // The negotiated ATT PDU can exceed the peer's write limit.
+    payload_from_pdu(pdu).min(180)
+}
+
+fn write_mode(properties: GattCharacteristicProperties, sent: usize) -> GattWriteOption {
+    if properties.contains(GattCharacteristicProperties::Write)
+        && (sent < 8 || !properties.contains(GattCharacteristicProperties::WriteWithoutResponse))
+    {
+        GattWriteOption::WriteWithResponse
+    } else {
+        GattWriteOption::WriteWithoutResponse
+    }
+}
+
 fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
     let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
         .and_then(|op| op.join())
@@ -354,7 +399,8 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
 
         let session = svc.Session().map_err(win)?;
         let _ = session.SetMaintainConnection(true);
-        let mtu = payload_from_pdu(session.MaxPduSize().map_err(win)?);
+        let mtu = central_payload(session.MaxPduSize().map_err(win)?);
+        clear_subscription(&tx);
         let (end, drv) = radio_pipe(mtu);
 
         let d = drv.clone();
@@ -362,7 +408,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
             .MaxPduSizeChanged(&TypedEventHandler::new(
                 move |s: Ref<GattSession>, _: Ref<windows::core::IInspectable>| {
                     if let Ok(s) = s.ok() {
-                        d.set_mtu(payload_from_pdu(s.MaxPduSize()?));
+                        d.set_mtu(central_payload(s.MaxPduSize()?));
                     }
                     Ok(())
                 },
@@ -414,22 +460,33 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
             .and_then(|op| op.join())
             .map_err(win)?;
         comm_status(w.0, "subscribe TX")?;
+        // Hold the radio preference only while this subscription is alive.
+        let interval = prefer_short_interval(&dev);
+        let properties = rx.CharacteristicProperties().map_err(win)?;
+        // Give the peripheral time to register the notification subscriber.
+        // This delay applies only to opening a pipe, never to screen changes.
+        thread::sleep(Duration::from_millis(200));
 
         let rx2 = rx.clone();
         let dev2 = dev.clone();
+        let mut sent = 0usize;
         spawn_drain(
             drv,
             move |msg| {
                 let st = rx2
                     .WriteValueWithOptionAsync(
                         &to_buffer(&msg).map_err(win)?,
-                        GattWriteOption::WriteWithoutResponse,
+                        write_mode(properties, sent),
                     )
                     .and_then(|op| op.join())
                     .map_err(win)?;
-                comm_status(st.0, "RX write")
+                comm_status(st.0, "RX write")?;
+                sent = sent.saturating_add(1);
+                Ok(())
             },
             move || {
+                clear_subscription(&tx);
+                drop(interval);
                 drop((value_guard, status_guard, session_guard));
                 let _ = dev2.Close();
             },
@@ -451,6 +508,20 @@ struct PState {
 }
 
 type Shared = Arc<Mutex<PState>>;
+
+impl PState {
+    fn subscribed(&self, id: &str) -> Option<PipeDriver> {
+        self.clients
+            .get(id)
+            .filter(|pipe| !pipe.is_closed())
+            .cloned()
+    }
+
+    fn stop(&mut self) -> Vec<PipeDriver> {
+        self.incoming = None;
+        self.clients.drain().map(|(_, pipe)| pipe).collect()
+    }
+}
 
 struct Active {
     provider: GattServiceProvider,
@@ -499,6 +570,10 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
         live.insert(session_id(&c.Session()?)?, c);
     }
     let mut s = lock(st);
+    if s.incoming.is_none() {
+        // An already dispatched subscription callback outlived teardown.
+        return Ok(());
+    }
     s.clients.retain(|id, drv| {
         let keep = live.contains_key(id);
         if !keep {
@@ -545,22 +620,28 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
     Ok(())
 }
 
-/// Tulis RX dari klien -> pipa klien itu. Dipanggil di benang pekerja (boleh blocking).
-fn handle_write(st: &Shared, a: &GattWriteRequestedEventArgs) -> windows::core::Result<()> {
+/// The device ID can be reused after a quick reconnect. Never look up the
+/// pipe after waiting for GetRequestAsync, or a stale write can reach the
+/// replacement subscription. Complete the deferral even on queue shutdown.
+struct PendingWrite {
+    args: GattWriteRequestedEventArgs,
+    deferred: Deferral,
+    pipe: PipeDriver,
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        let _ = self.deferred.Complete();
+    }
+}
+
+fn handle_write(a: &GattWriteRequestedEventArgs) -> windows::core::Result<Vec<u8>> {
     let req = a.GetRequestAsync()?.join()?;
     let value = from_buffer(&req.Value()?)?;
     if req.Option()? == GattWriteOption::WriteWithResponse {
         req.Respond()?;
     }
-    let id = session_id(&a.Session()?)?;
-    let drv = lock(st).clients.get(&id).cloned();
-    if let Some(d) = drv {
-        if !d.deliver(value) {
-            // Aliran rusak bila pesan dibuang: tutup pipa klien ini.
-            d.close();
-        }
-    }
-    Ok(())
+    Ok(value)
 }
 
 impl Peripheral {
@@ -615,47 +696,48 @@ impl Peripheral {
             ))
             .map_err(win)?;
 
-        // Callback hanya mengambil Deferral; `.join()` dan Respond dikerjakan benang pekerja.
-        let (wtx, wrx) = std::sync::mpsc::sync_channel::<(GattWriteRequestedEventArgs, Deferral)>(
-            WRITE_REQUEST_DEPTH,
-        );
-        let overflow = st.clone();
+        let (wtx, wrx) = std::sync::mpsc::sync_channel::<PendingWrite>(WRITE_REQUEST_DEPTH);
+        let subscriptions = st.clone();
         let write_token = rx
             .WriteRequested(&TypedEventHandler::new(
                 move |_: Ref<GattLocalCharacteristic>, a: Ref<GattWriteRequestedEventArgs>| {
                     let a = a.ok()?;
-                    let d = a.GetDeferral()?;
-                    if let Err(e) = wtx.try_send((a.clone(), d)) {
-                        let (_, deferred) = match e {
-                            std::sync::mpsc::TrySendError::Full(v)
-                            | std::sync::mpsc::TrySendError::Disconnected(v) => v,
-                        };
-                        let _ = deferred.Complete();
-                        let id = session_id(&a.Session()?)?;
-                        let client = lock(&overflow).clients.get(&id).cloned();
-                        if let Some(drv) = client {
-                            drv.close();
-                        }
+                    let id = session_id(&a.Session()?)?;
+                    let Some(pipe) = lock(&subscriptions).subscribed(&id) else {
+                        return Ok(());
+                    };
+                    let deferred = a.GetDeferral().inspect_err(|_| pipe.close())?;
+                    if let Err(
+                        std::sync::mpsc::TrySendError::Full(write)
+                        | std::sync::mpsc::TrySendError::Disconnected(write),
+                    ) = wtx.try_send(PendingWrite {
+                        args: a.clone(),
+                        deferred,
+                        pipe,
+                    }) {
+                        write.pipe.close();
                     }
                     Ok(())
                 },
             ))
             .map_err(win)?;
         let alive = Arc::new(AtomicBool::new(true));
-        let (s3, al) = (st.clone(), alive.clone());
+        let al = alive.clone();
         thread::spawn(move || {
             while al.load(Ordering::SeqCst) {
                 match wrx.recv_timeout(Duration::from_millis(500)) {
-                    Ok((a, d)) => {
-                        let _ = handle_write(&s3, &a);
-                        let _ = d.Complete();
+                    Ok(write) => {
+                        if !write.pipe.is_closed()
+                            && !handle_write(&write.args).is_ok_and(|data| write.pipe.deliver(data))
+                        {
+                            // A missing packet breaks the stream. Only this
+                            // subscription must reconnect.
+                            write.pipe.close();
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-            }
-            for (_, pending) in wrx.try_iter() {
-                let _ = pending.Complete();
             }
         });
 
@@ -740,7 +822,7 @@ fn teardown(a: Active) {
     let _ = a.provider.StopAdvertising();
     let _ = a.tx.RemoveSubscribedClientsChanged(a.subs_token);
     let _ = a.rx.RemoveWriteRequested(a.write_token);
-    let clients: Vec<PipeDriver> = lock(&a.st).clients.drain().map(|(_, d)| d).collect();
+    let clients = lock(&a.st).stop();
     for d in clients {
         d.close();
     }
@@ -751,5 +833,73 @@ impl Drop for Peripheral {
         if let Some(a) = lock(&self.active).take() {
             teardown(a);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn central_respects_small_pdus_and_confirms_only_supported_writes() {
+        assert_eq!(central_payload(23), 20);
+        assert_eq!(central_payload(517), 180);
+        let send = GattCharacteristicProperties::WriteWithoutResponse;
+        let ack = GattCharacteristicProperties::Write;
+        assert_eq!(write_mode(send, 0), GattWriteOption::WriteWithoutResponse);
+        assert_eq!(write_mode(ack, 8), GattWriteOption::WriteWithResponse);
+        assert_eq!(
+            write_mode(send | ack, 7),
+            GattWriteOption::WriteWithResponse
+        );
+        assert_eq!(
+            write_mode(send | ack, 8),
+            GattWriteOption::WriteWithoutResponse
+        );
+    }
+
+    #[test]
+    fn only_a_granted_interval_request_lives_until_disconnect() {
+        for status in [
+            Ok(RequestStatus::Success),
+            Ok(RequestStatus::Unspecified),
+            Ok(RequestStatus::AccessDenied),
+            Ok(RequestStatus::DeviceNotAvailable),
+            Err(windows::core::Error::empty()),
+        ] {
+            let granted = matches!(status, Ok(RequestStatus::Success));
+            let closed = std::cell::Cell::new(0);
+            let request = hold_interval_request(status, || closed.set(closed.get() + 1));
+            assert_eq!(request.is_some(), granted);
+            assert_eq!(closed.get(), i32::from(!granted));
+            drop(request);
+            assert_eq!(closed.get(), 1);
+        }
+    }
+
+    #[test]
+    fn queued_writes_stay_with_the_subscription_that_received_them() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = PState {
+            incoming: Some(tx),
+            clients: HashMap::new(),
+        };
+        let (_old, first) = radio_pipe(20);
+        state.clients.insert("pc".into(), first);
+        let queued = state.subscribed("pc").unwrap();
+        state.clients.remove("pc").unwrap().close();
+        let (mut next, replacement) = radio_pipe(20);
+        state.clients.insert("pc".into(), replacement);
+        assert!(!queued.deliver(vec![1]));
+        queued.close();
+        assert!(next.try_recv().unwrap().is_none());
+        assert!(state.subscribed("pc").unwrap().deliver(vec![2]));
+        assert_eq!(next.try_recv().unwrap(), Some(vec![2]));
+        for pipe in state.stop() {
+            pipe.close();
+        }
+        assert!(state.incoming.is_none());
+        assert!(state.subscribed("pc").is_none());
+        assert!(next.try_recv().is_err());
     }
 }
