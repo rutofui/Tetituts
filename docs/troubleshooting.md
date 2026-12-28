@@ -463,7 +463,7 @@ Turn the adapter back on or plug it in. Select **Retry incoming connections** on
 
 Check the route and round-trip time in **Devices**. When Windows 11 initiates a Bluetooth connection, Tetituts asks for a shorter interval between radio transmissions. Windows may keep the default interval. A shorter interval can use more power and leave room for fewer simultaneous Bluetooth connections. The request ends when the link closes.
 
-To keep a Windows session on Bluetooth, first enable Bluetooth in Tetituts on both computers. Return control to Windows and quit Tetituts from the tray. Press **Win + R** and run `"%LOCALAPPDATA%\Tetituts\tetituts-desktop.exe" --bluetooth-control`. Check the route in **Devices**. This option applies to all connections on this computer for that launch. Start Tetituts normally to use the saved network routes again.
+To keep a Windows session on Bluetooth, first enable Bluetooth in Tetituts on both computers. Return control to Windows and quit Tetituts from the tray. Press the Windows key and R together and run `"%LOCALAPPDATA%\Tetituts\tetituts-desktop.exe" --bluetooth-control`. Check the route in **Devices**. This option applies to all connections on this computer for that launch. Start Tetituts normally to use the saved network routes again.
 
 ### Control returns to this computer during a Bluetooth transfer
 
