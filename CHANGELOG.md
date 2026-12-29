@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ## [Unreleased]
 
+### Added
+- **Automatic route selection.** Paired computers can keep LAN, Tailscale and Bluetooth connected at the same time. Tetituts compares response time, variation and missed replies, and switches to a better connection when it is safe. **Devices** shows the active route and any connections on standby.
+
 ### Fixed
 - **Bluetooth reconnection.** With **Connect automatically** on, Tetituts looks for a previously connected Bluetooth computer when it comes back within range. The saved pairing also works after a change of Bluetooth address. A manual disconnect stays in effect until you reconnect or restart Tetituts.
 

@@ -455,6 +455,23 @@ impl FakeBle {
             h.cut();
         }
     }
+
+    /// Count pipes that are still usable, including a parked backup.
+    pub fn open_connections(&self) -> usize {
+        lock(&self.st)
+            .handles
+            .iter()
+            .filter(|h| {
+                let st = lock(&h.core.st);
+                !st.cut && !st.dirs.iter().any(|d| d.writer_gone)
+            })
+            .count()
+    }
+
+    /// Distinguish promoting a warm link from opening another GATT connection.
+    pub fn connections_made(&self) -> u64 {
+        lock(&self.st).conns
+    }
 }
 
 struct FakeTransport {

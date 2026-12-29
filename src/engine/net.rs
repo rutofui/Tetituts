@@ -246,6 +246,13 @@ pub(crate) enum NetEvent {
         peer: DeviceId,
         remote: SocketAddr,
     },
+    /// Completed a background check. Never feed this through ordinary
+    /// duplicate resolution, which can tear down the working connection.
+    Alternate {
+        peer: DeviceId,
+        attempt: DialAttempt,
+        result: Option<Alternate>,
+    },
     /// Dial kendali berhasil (jabat tangan + pembacaan awal sukses).
     Dialed {
         peer: DeviceId,
@@ -287,6 +294,15 @@ pub(crate) enum NetEvent {
     /// The cancellation token identifies one particular scan or advertisement.
     BleFound(Arc<AtomicBool>, BleCandidate),
     BleStatus(Arc<AtomicBool>, BleStatus),
+}
+
+pub(crate) enum Alternate {
+    Standby {
+        conn: Box<Connection>,
+        remote: Option<SocketAddr>,
+        link: Option<BleLink>,
+    },
+    Legacy(Duration),
 }
 
 // ------------------------------------------------------------------ backoff (murni)
@@ -754,6 +770,27 @@ const MAX_BLE_CANDIDATES: usize = 32;
 const BLE_INBOUND: &str = "masuk";
 
 impl Net {
+    pub(super) fn multi_route(&self) -> bool {
+        !self.init_tuning.bluetooth_control_only && !self.down
+    }
+
+    pub(super) fn known_ble(&self, peer: DeviceId) -> bool {
+        self.routes.ble_id(peer).is_some()
+    }
+
+    pub(super) fn stage_ble(&self, peer: DeviceId, link: BleLink) {
+        if let Some(ble) = &self.ble {
+            lock(&ble.dialed).insert(peer, link);
+        }
+    }
+
+    pub(super) fn incoming_kind(&self, remote: SocketAddr) -> crate::proto::RouteKind {
+        if ble_remote_id(remote).is_some() {
+            return crate::proto::RouteKind::Ble;
+        }
+        routes::route_kind(&RouteTarget::Ip(remote), RouteSource::Manual)
+    }
+
     pub fn new(init: NetInit) -> Net {
         let mut tuning = init.tuning;
         if tuning.bluetooth_control_only {

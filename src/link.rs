@@ -414,7 +414,9 @@ struct Shared {
     iterations: AtomicU64,
     #[cfg(test)]
     write_probe: std::sync::OnceLock<Mutex<tests::WriteProbe>>,
-    rtt_ms: AtomicU32,
+    // Sequence in the upper word, round trip in microseconds below (zero
+    // for a missed reply). Polls of the same sample must not count twice.
+    rtt_sample: AtomicU64,
     // Only the last incomplete ClipData version and arrival time, never its text.
     clip_part: Mutex<Option<(u64, Instant)>>,
     rejected: AtomicU64,
@@ -614,7 +616,7 @@ impl Mux {
             iterations: AtomicU64::new(0),
             #[cfg(test)]
             write_probe: std::sync::OnceLock::new(),
-            rtt_ms: AtomicU32::new(0),
+            rtt_sample: AtomicU64::new(0),
             clip_part: Mutex::new(None),
             rejected: AtomicU64::new(0),
             next_stream: AtomicU32::new(0),
@@ -684,8 +686,20 @@ pub struct MuxHandle {
 impl MuxHandle {
     /// Upper bound of a ten-millisecond bucket. Zero means no recent reply.
     pub(crate) fn rtt_ms(&self) -> Option<u32> {
-        let value = self.shared().rtt_ms.load(Ordering::Relaxed);
-        (value != 0).then_some(value)
+        let micros = self.rtt_sample().1;
+        (micros != 0).then_some(micros.div_ceil(10_000) * 10)
+    }
+
+    pub(crate) fn rtt_sample(&self) -> (u32, u32) {
+        let sample = self.shared().rtt_sample.load(Ordering::Relaxed);
+        ((sample >> 32) as u32, sample as u32)
+    }
+
+    /// A standby can be older than the last active session. Allocate a new
+    /// generation before handing out the first clone of its control binding.
+    pub(crate) fn activate_standby(&mut self) {
+        let inner = Arc::get_mut(&mut self.inner).expect("exclusive standby handle");
+        inner.binding.generation = crate::transport::next_generation();
     }
 
     fn shared(&self) -> &Shared {
@@ -934,8 +948,10 @@ impl Engine {
         if now >= self.next_ping {
             self.ping_count = (self.ping_count + 1) % 0xFFFF;
             let n = KEEPALIVE_N_BASE + self.ping_count;
-            if self.pending_ping.replace((n, now)).is_some() {
-                self.shared.rtt_ms.store(0, Ordering::Relaxed);
+            if let Some((missed, _)) = self.pending_ping.replace((n, now)) {
+                self.shared
+                    .rtt_sample
+                    .store(u64::from(missed) << 32, Ordering::Relaxed);
             }
             self.push_internal(Message::Ping { n });
             self.next_ping = now + self.shared.cfg.keepalive_interval;
@@ -1156,10 +1172,10 @@ impl Engine {
             Message::Pong { n } if n >= KEEPALIVE_N_BASE => {
                 if let Some((_, sent)) = self.pending_ping.filter(|(expected, _)| *expected == n) {
                     self.pending_ping = None;
-                    let bucket = sent.elapsed().as_micros().div_ceil(10_000).max(1) * 10;
+                    let micros = sent.elapsed().as_micros().clamp(1, u32::MAX as u128);
                     self.shared
-                        .rtt_ms
-                        .store(bucket.try_into().unwrap_or(u32::MAX), Ordering::Relaxed);
+                        .rtt_sample
+                        .store((u64::from(n) << 32) | (micros as u64), Ordering::Relaxed);
                 }
                 None
             }

@@ -431,7 +431,7 @@ fn lifecycle_fence_checks_live_actor_and_shutdown_releases_listener() {
     std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 }
 
-fn pairing_engine() -> (Engine, crate::testkit::net::StoreHandle) {
+pub(super) fn pairing_engine() -> (Engine, crate::testkit::net::StoreHandle) {
     let store = MemoryStore::default();
     let sh = store.handle();
     let cfg = EngineConfig::new(

@@ -50,6 +50,10 @@ impl Engine {
                     route.rtt_ms = session.rtt_ms;
                     Some(route)
                 }),
+                standby_routes: e
+                    .filter(|_| live.is_some())
+                    .map(|e| e.paths.ready())
+                    .unwrap_or_default(),
                 addresses: self.core.net.persisted_addresses(*id),
                 my_perms: tp.perms,
                 their_perms: h.map(|h| h.perms).unwrap_or_default(),

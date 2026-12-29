@@ -7,7 +7,7 @@ import { PERMS, allPerms } from "../../lib/pairing.js";
 import { sessionOs, supportFor } from "../../lib/support.js";
 import { ACCESS, CAPS, PLATFORMS, SHORTCUTS } from "./labels.js";
 
-import { routeLabel } from "./route.js";
+import { routeLabel, standbyLabel } from "./route.js";
 
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
 const fileOptions = (o, perms) => ({ files: {
@@ -420,6 +420,8 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     if (PLATFORMS[p.os]) meta.append(el("span", { "data-field": "platform" }, PLATFORMS[p.os]));
     const r = p.online && p.route;
     if (r) meta.append(el("span", { "data-field": "route" }, routeLabel(r)));
+    const standby = r && standbyLabel(p);
+    if (standby) meta.append(el("span", { "data-field": "standby" }, standby));
     if (phase === "connected" && session.receivers.has(p.id)) {
       const label = sessionReceiverLabel(state, session);
       meta.append(el("span", { "data-field": "focus" }, session.kind === "broadcast" ? `Broadcast · ${label}` : label));

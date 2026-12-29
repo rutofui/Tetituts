@@ -641,6 +641,158 @@ fn ts_targets(net: &Net, peer: DeviceId) -> Vec<RouteTarget> {
         .collect()
 }
 
+fn route_engines() -> (crate::engine::Engine, crate::engine::Engine) {
+    use crate::engine::tests::pairing_engine;
+    let (mut a, _) = pairing_engine();
+    let (mut b, _) = pairing_engine();
+    let (left, right) = (a.core.net.identity.clone(), b.core.net.identity.clone());
+    for (engine, other) in [(&mut a, right), (&mut b, left)] {
+        engine.core.trust.insert(
+            TrustedPeer::new(other.certificate().clone(), "paired", Perms::default()).unwrap(),
+        );
+        engine.entry_mut(other.fingerprint());
+    }
+    (a, b)
+}
+
+#[test]
+fn automatic_routes_with_a_legacy_peer_upgrade_only_after_verified_ip_checks() {
+    use crate::testkit::{net::TcpRelay, FakeBle};
+    let (mut a, mut b) = route_engines();
+    let peer = b.core.id;
+    // Suppress MULTI_ROUTE and outgoing IP on the receiver. Its loopback
+    // listener still accepts normal control and data, as a v2 peer does.
+    b.core.net.init_tuning.bluetooth_control_only = true;
+    let port = b.core.net.set_listening(true, 0).unwrap();
+    let ip = TcpRelay::start(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+    let radio = FakeBle::new();
+    b.core.net.attach_ble(radio.transport("receiver"));
+    a.core.net.attach_ble(radio.transport("client"));
+    a.core
+        .net
+        .add_manual(peer, RouteTarget::Ble("fake-ble-0".into()));
+    let mut wait = |a: &mut crate::engine::Engine, want: RouteKind, budget| {
+        let start = Instant::now();
+        loop {
+            for e in [&mut *a, &mut b] {
+                while let Ok(event) = e.rx.try_recv() {
+                    e.handle_ev(event);
+                }
+                e.tick(e.now());
+            }
+            let route = a
+                .core
+                .exposed(&peer)
+                .and_then(|s| a.core.net.socket_route(peer, s.remote));
+            if route.is_some_and(|r| r.kind == want) && b.core.exposed(&a.core.id).is_some() {
+                break;
+            }
+            assert!(start.elapsed() < budget, "wanted {want:?}, got {route:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut a, RouteKind::Ble, WAIT);
+    assert!(!a.core.peers[&peer]
+        .last_hello
+        .as_ref()
+        .unwrap()
+        .caps
+        .contains(proto::Caps::MULTI_ROUTE));
+    a.core.net.add_manual(peer, RouteTarget::Ip(ip.addr()));
+    wait(&mut a, RouteKind::Loopback, Duration::from_secs(12));
+    assert!(ip.accepted() >= 3);
+    assert!(a.core.peers[&peer].paths.ready().is_empty());
+    ip.refuse(true);
+    ip.cut();
+    wait(&mut a, RouteKind::Ble, WAIT);
+    assert!(a.finish());
+    assert!(b.finish());
+}
+
+// Drive two actual actors. Only the tailnet socket addresses are emulated:
+// both TCP streams use independent loopback relays, with the same TLS and
+// standby mux as production. The third link uses the in-memory GATT radio.
+#[test]
+fn simultaneous_routes_survive_lan_then_tailnet_failure_without_a_redial() {
+    use crate::engine::Engine;
+    use crate::testkit::{net::TcpRelay, FakeBle};
+
+    let (mut a, mut b) = route_engines();
+    let (client, server) = (a.core.id, b.core.id);
+    let port = b.core.net.set_listening(true, 0).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let lan = TcpRelay::start(addr).unwrap();
+    let tailnet = TcpRelay::start(addr).unwrap();
+    let ts = SocketAddr::new("100.111.22.33".parse().unwrap(), tailnet.addr().port());
+    test_remap::set(ts, tailnet.addr());
+    let radio = FakeBle::new();
+    b.core.net.attach_ble(radio.transport("server"));
+    a.core.net.attach_ble(radio.transport("client"));
+    a.core.net.add_manual(server, RouteTarget::Ip(lan.addr()));
+    a.core.net.add_manual(server, RouteTarget::Ip(ts));
+    a.core
+        .net
+        .add_manual(server, RouteTarget::Ble("fake-ble-0".into()));
+
+    let step = |engine: &mut Engine| {
+        while let Ok(mut event) = engine.rx.try_recv() {
+            if let Ev::Net(NetEvent::Incoming { conn, remote, .. }) = &mut event {
+                if conn.is_standby() && remote.ip().is_loopback() {
+                    // The only incoming TCP standby in this scenario is
+                    // the simulated tailnet client.
+                    remote.set_ip("100.111.22.34".parse().unwrap());
+                }
+            }
+            engine.handle_ev(event);
+        }
+        engine.tick(engine.now());
+    };
+    let state = |engine: &Engine, peer| {
+        let entry = &engine.core.peers[&peer];
+        let active = engine
+            .core
+            .exposed(&peer)
+            .and_then(|l| engine.core.net.socket_route(peer, l.remote))
+            .map(|r| r.kind);
+        (active, entry.paths.ready())
+    };
+    let mut wait = |want, count, budget| {
+        let start = Instant::now();
+        loop {
+            step(&mut a);
+            step(&mut b);
+            let left = state(&a, server);
+            let right = state(&b, client);
+            if [&left, &right]
+                .iter()
+                .all(|(kind, spare)| *kind == Some(want) && spare.len() == count)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < budget,
+                "wanted {want:?}, got {left:?}, {right:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(RouteKind::Loopback, 2, Duration::from_secs(12));
+    assert_eq!(lan.open_connections(), 1);
+    assert_eq!(tailnet.open_connections(), 1);
+    let tcp = tailnet.accepted();
+    let ble = radio.connections_made();
+    lan.refuse(true);
+    lan.cut();
+    wait(RouteKind::Tailscale, 1, Duration::from_secs(3));
+    assert_eq!(tailnet.accepted(), tcp);
+    tailnet.refuse(true);
+    tailnet.cut();
+    wait(RouteKind::Ble, 0, Duration::from_secs(3));
+    assert_eq!(radio.connections_made(), ble);
+    assert!(a.finish());
+    assert!(b.finish());
+}
+
 #[test]
 fn reconnect_tries_rediscovered_lan_before_remembered_tailnet() {
     use crate::testkit::net::TcpRelay;

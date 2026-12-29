@@ -197,6 +197,7 @@ pub(crate) fn samples() -> Vec<Message> {
             offer: [4; 16],
             prepared: MAX_TRANSFER_ENTRIES as u32,
         },
+        Message::RouteSwitch(RouteSwitch::Upgrade),
     ]
 }
 
@@ -326,7 +327,7 @@ fn metadata_obeys_the_same_limits_as_hello() {
 fn samples_cover_all_variants() {
     // The first byte is the postcard variant index below 128.
     let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-    assert_eq!(idx, (0..31).collect::<Vec<u8>>());
+    assert_eq!(idx, (0..32).collect::<Vec<u8>>());
 }
 
 #[test]
@@ -692,6 +693,7 @@ fn priority_per_variant() {
         Normal, // FolderDrag
         Normal, // AvailabilityChanged
         Normal, // TransferPreparing
+        Normal, // RouteSwitch
     ];
     let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
     assert_eq!(got, expect);

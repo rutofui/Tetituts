@@ -3,7 +3,9 @@
 use crate::link::{ControlBinding, NbConnection, NbIo, DATA_BIND_CONTEXT, EXPORTER_CONTROL_BIND};
 use crate::pairing::fingerprint;
 use crate::ports::DuplexIo;
-use crate::proto::{DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2};
+use crate::proto::{
+    DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2, ALPN_STANDBY,
+};
 use ring::hmac;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -23,6 +25,7 @@ mod multi;
 mod verify;
 
 pub use duplex::{BlockingDuplex, DuplexShutdown};
+pub(crate) use multi::connect_standby;
 pub use multi::{accept_any, connect_pairing, connect_trusted, is_unknown_ca, Accepted};
 pub use verify::PairAcceptGate;
 
@@ -68,7 +71,7 @@ impl Channel {
 
     fn from_protocol(protocol: Option<&[u8]>) -> io::Result<Self> {
         match protocol {
-            Some(ALPN_CONTROL) => Ok(Self::Control),
+            Some(ALPN_CONTROL | ALPN_STANDBY) => Ok(Self::Control),
             Some(ALPN_DATA) => Ok(Self::Data),
             Some(ALPN_PAIR | ALPN_PAIR_V2) => Ok(Self::Pair),
             _ => Err(invalid_data("missing Tetituts channel")),
@@ -189,7 +192,7 @@ fn handshake_io(tls: &mut rustls::Connection, io: &mut Io) -> io::Result<()> {
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Global monotonic session generation counter starting at one.
-fn next_generation() -> u64 {
+pub(crate) fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -304,6 +307,10 @@ impl Connection {
 
     pub fn channel(&self) -> Channel {
         self.channel
+    }
+
+    pub(crate) fn is_standby(&self) -> bool {
+        self.tls.alpn_protocol() == Some(ALPN_STANDBY)
     }
 
     /// Use proposed permissions only when both sides negotiate `pair/2`.

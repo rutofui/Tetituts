@@ -29,7 +29,7 @@ use super::verify::{
 use super::{handshake_io, Channel, Connection, Io, Result, Stream};
 use crate::identity::{Identity, SERVER_NAME};
 use crate::pairing::MAX_CERTIFICATE_BYTES;
-use crate::proto::{DeviceId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2};
+use crate::proto::{DeviceId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2, ALPN_STANDBY};
 use crate::trust::TrustStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::Acceptor;
@@ -67,6 +67,7 @@ fn pick(offered: &[Vec<u8>]) -> (Channel, &'static [u8]) {
     for alpn in offered {
         match alpn.as_slice() {
             ALPN_CONTROL => return (Channel::Control, ALPN_CONTROL),
+            ALPN_STANDBY => return (Channel::Control, ALPN_STANDBY),
             ALPN_DATA => return (Channel::Data, ALPN_DATA),
             ALPN_PAIR_V2 => return (Channel::Pair, ALPN_PAIR_V2),
             ALPN_PAIR => return (Channel::Pair, ALPN_PAIR),
@@ -213,18 +214,47 @@ pub fn connect_trusted(
         )
         .into());
     }
+    trusted_protocol(
+        stream.into(),
+        local,
+        trust,
+        peer,
+        channel.protocol(),
+        timeout,
+    )
+}
+
+pub(crate) fn connect_standby(
+    stream: Stream,
+    local: &Identity,
+    trust: &TrustStore,
+    peer: DeviceId,
+    timeout: Duration,
+) -> Result<Connection> {
+    trusted_protocol(stream, local, trust, peer, ALPN_STANDBY, timeout)
+}
+
+fn trusted_protocol(
+    stream: Stream,
+    local: &Identity,
+    trust: &TrustStore,
+    peer: DeviceId,
+    protocol: &'static [u8],
+    timeout: Duration,
+) -> Result<Connection> {
     let verifier = Arc::new(TrustedServerVerifier::new(trust.clone(), peer));
     let config = client_config(
         local.certificate().clone(),
         local.private_key(),
         verifier,
-        channel.protocol(),
+        protocol,
     )?;
     let tls = ClientConnection::new(config, ServerName::try_from(SERVER_NAME)?)?;
     let mut tls: rustls::Connection = tls.into();
-    let mut io = Io::new(stream.into(), timeout)?;
+    let mut io = Io::new(stream, timeout)?;
     handshake_io(&mut tls, &mut io)?;
-    if Channel::from_protocol(tls.alpn_protocol())? != channel {
+    let channel = Channel::from_protocol(tls.alpn_protocol())?;
+    if tls.alpn_protocol() != Some(protocol) {
         return Err(denied("negotiated ALPN differs from the requested channel"));
     }
     let seen = tls

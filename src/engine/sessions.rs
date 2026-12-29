@@ -3,6 +3,23 @@
 use super::*;
 use crate::ble_link::CreditPacing;
 
+pub(super) struct SessionLink {
+    pub mux: MuxHandle,
+    pub inbound: Receiver<crate::link::Inbound>,
+}
+
+impl SessionLink {
+    pub(super) fn open(conn: Connection, class: RouteClass, is_ble: bool) -> io::Result<Self> {
+        let mut config = MuxConfig::for_route(class);
+        if is_ble {
+            // Leave room for Part framing and TLS in two typical GATT writes.
+            config.part_bytes = 384;
+        }
+        let (mux, inbound) = Mux::spawn_for_link(conn.into_nonblocking()?, config, is_ble)?;
+        Ok(Self { mux, inbound })
+    }
+}
+
 impl Core {
     /// A live session can still be waiting for Hello.
     pub(super) fn live(&self, peer: &DeviceId) -> Option<&LiveSession> {
@@ -63,7 +80,7 @@ impl Engine {
             self.core.net.reject_incoming(conn, ByeReason::Duplicate);
             return;
         }
-        self.setup_session(peer, conn, false, None, Some(remote), None);
+        self.setup_session(peer, conn, None, Some(remote), None);
     }
 
     pub(super) fn on_dialed(
@@ -111,7 +128,7 @@ impl Engine {
             self.core.net.reject_incoming(conn, ByeReason::Duplicate);
             return;
         }
-        self.setup_session(peer, conn, true, Some(target), remote, Some(first));
+        self.setup_session(peer, conn, Some(target), remote, Some(first));
     }
 
     pub(super) fn on_dial_failed(&mut self, peer: DeviceId, errors: Vec<(RouteTarget, DialError)>) {
@@ -183,36 +200,36 @@ impl Engine {
         &mut self,
         peer: DeviceId,
         conn: Connection,
-        dialer_is_local: bool,
+        dialed: Option<RouteTarget>,
+        remote: Option<SocketAddr>,
+        preread: Option<Message>,
+    ) {
+        self.entry_mut(peer).paths.new_control();
+        self.core.net.note_connected(peer, dialed.as_ref(), remote);
+        let route = self.core.net.socket_route(peer, remote);
+        let class = route.map_or(RouteClass::Fast, |r| r.class);
+        let is_ble = route.is_some_and(|r| r.kind == RouteKind::Ble);
+        match SessionLink::open(conn, class, is_ble) {
+            Ok(link) => self.start_session(peer, link, dialed, remote, preread),
+            Err(e) => self.session_setup_failed(peer, dialed.as_ref(), e.kind()),
+        }
+    }
+
+    pub(super) fn start_session(
+        &mut self,
+        peer: DeviceId,
+        link: SessionLink,
         dialed: Option<RouteTarget>,
         remote: Option<SocketAddr>,
         preread: Option<Message>,
     ) {
         let now = self.now();
-        self.core.net.note_connected(peer, dialed.as_ref(), remote);
+        let SessionLink { mux, inbound } = link;
+        let gen = mux.binding().generation();
+        let dialer_is_local = dialed.is_some();
         let route = self.core.net.socket_route(peer, remote);
         let class = route.map_or(RouteClass::Fast, |r| r.class);
         let is_ble = route.is_some_and(|r| r.kind == RouteKind::Ble);
-        // Generasi `ControlBinding` berasal dari penghitung global monoton di
-        // `into_nonblocking`, jadi tiap sesi baru per peer otomatis lebih tinggi (K30-06).
-        let spawned = conn.into_nonblocking().and_then(|nb| {
-            let gen = nb.binding.generation();
-            let mut config = MuxConfig::for_route(class);
-            if is_ble {
-                // A sealed TLS record cannot be preempted. Leave room for
-                // Part framing and TLS within two typical GATT payloads
-                // (244 B each), or about 40 writes at the minimum MTU.
-                config.part_bytes = 384;
-            }
-            Mux::spawn_for_link(nb, config, is_ble).map(|(mux, inbound)| (gen, mux, inbound))
-        });
-        let (gen, mux, inbound) = match spawned {
-            Ok(t) => t,
-            Err(e) => {
-                self.session_setup_failed(peer, dialed.as_ref(), e.kind());
-                return;
-            }
-        };
         let mut hello = self.hello_info(peer);
         if is_ble
             && self
@@ -359,6 +376,11 @@ impl Engine {
                 .net
                 .socket_route(peer, live.remote)
                 .is_some_and(|r| r.kind == RouteKind::Lan);
+        let lost_route = self
+            .core
+            .net
+            .socket_route(peer, live.remote)
+            .map(|route| route.kind);
         self.core.net.note_disconnected(peer, failed);
         if matches!(
             why,
@@ -373,6 +395,22 @@ impl Engine {
         if let Some(e) = self.core.peers.get_mut(&peer) {
             e.last_error = close_error(&why);
             e.dial.backoff.after_session(now, lived, lan_timeout);
+            if live.exposed
+                && matches!(why, CloseWhy::Transport(_))
+                && !e.dial.hold
+                && self
+                    .core
+                    .trust
+                    .get(&peer)
+                    .is_some_and(|p| p.options.auto_connect)
+            {
+                e.paths.transport_lost(now, lost_route, lived);
+                if e.paths.recovering() || self.core.net.has_alternative(peer, lost_route) {
+                    e.dial.backoff.reset();
+                }
+            } else {
+                e.paths = Default::default();
+            }
             e.roster_sent = None;
         }
         self.refresh_target_roster();
@@ -429,6 +467,7 @@ impl Engine {
                 self.core.net.set_ble_credit_pacing(peer, pacing);
             }
             live.exposed = true;
+            e.paths.online(self.core.clock.now());
             // An older outbound search must not open a second connection
             // on its next address after this session is already in use.
             e.dial.stop_retries();
@@ -480,6 +519,12 @@ impl Engine {
             );
         }
         let route_kind = self.core.net.active_route(peer).map(|r| r.kind);
+        if let Some(route) = self.core.net.socket_route(peer, remote) {
+            self.core.cfg.diagnostics.record(Diagnostic::Connection {
+                peer,
+                event: ConnectionEvent::Active(route.kind),
+            });
+        }
         let timing = session_lease_timing(&self.core.cfg, route_kind, class, remote);
         let up = self.core.peers.get(&peer).and_then(|e| {
             let h = e.last_hello.as_ref()?;
@@ -525,6 +570,8 @@ impl Engine {
 
     fn on_peer_msg(&mut self, peer: DeviceId, msg: Message) {
         match msg {
+            // Only standby/1 may negotiate selection, before Hello.
+            Message::RouteSwitch(_) => {}
             Message::FolderDrag { offer, event } => self.receive_gesture(peer, offer, event),
             Message::AvailabilityChanged { caps } => {
                 let Some(e) = self.core.peers.get_mut(&peer) else {
@@ -813,7 +860,7 @@ impl Engine {
                 e.dial.forced = false;
             }
             if let Some(e) = self.core.peers.get_mut(&id) {
-                e.dial.inflight = self.core.net.dial_control(id);
+                e.dial.inflight = self.core.net.dial_after_loss(id, e.paths.failed.take());
                 if e.dial.inflight.is_none() {
                     e.dial.backoff.on_failure(now);
                     self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah

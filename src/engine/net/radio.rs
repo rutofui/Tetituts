@@ -30,10 +30,10 @@ impl BleRecovery {
     fn match_peers(&mut self, routes: &RouteBook, peers: impl Iterator<Item = DeviceId>) {
         let mut missing = Vec::new();
         for peer in peers {
-            let Some(id) = routes.ble_id(peer) else {
-                continue;
-            };
-            if self.seen.iter().any(|s| s == id) {
+            if let Some(id) = routes
+                .ble_id(peer)
+                .filter(|id| self.seen.iter().any(|s| s == id))
+            {
                 self.hints.insert(peer, id.to_owned());
             } else {
                 missing.push(peer);
@@ -209,9 +209,7 @@ impl Net {
         if self.down || self.ble_browse.is_some() {
             return;
         }
-        let mut peers = peers
-            .filter(|p| self.routes.ble_id(*p).is_some())
-            .peekable();
+        let mut peers = peers.peekable();
         if peers.peek().is_none() {
             self.stop_ble_recovery();
             return;

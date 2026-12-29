@@ -18,6 +18,9 @@ pub enum ConnectionEvent {
     DialFailed(std::io::ErrorKind),
     TransportLost(std::io::ErrorKind),
     LanRestored,
+    Standby(crate::proto::RouteKind),
+    Switching(crate::proto::RouteKind),
+    Active(crate::proto::RouteKind),
 }
 
 #[derive(Clone, Copy)]

@@ -1088,6 +1088,9 @@ pub struct PeerView {
     pub pending_pair: bool,
     /// `null` bila offline.
     pub route: Option<PeerRoute>,
+    /// Other authenticated transports with a recent keepalive reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby_routes: Vec<RouteKind>,
     pub addresses: Vec<String>,
     /// Yang saya izinkan.
     pub my_perms: Perms,

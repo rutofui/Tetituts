@@ -114,7 +114,13 @@ Check that Tetituts is open on the other computer. Under **Connection and keyboa
 
 ### Tetituts keeps using Tailscale or Bluetooth on the same Wi-Fi
 
-An active connection keeps its route. Finish any transfer, then select **Disconnect** and **Reconnect** in **Workspace → Devices**. The pairing stays in place. When a network address becomes available again, Tetituts looks for the computer on the local network for up to 2.5 seconds before it tries another route. Select **Cancel connection attempt** to stop.
+Open **Workspace → Devices** to see the active connection and any routes on standby. Turn on **Connect automatically** on both computers. Leave Bluetooth enabled on both if you want it as a backup. A route appears under On standby after Tetituts has verified the other computer and received a reply.
+
+Tetituts compares round-trip time, variations in delay and missed replies. It prefers LAN when performance is similar. Allow several replies after a network change. Tetituts waits for remote control, a drag or a transfer to finish before making an optional switch. A link that keeps dropping gets more time to settle.
+
+If the active connection fails, Tetituts can use a working standby immediately after detecting the loss. If none is ready, it tries the other addresses and continues automatic reconnection. Control returns locally on a lost session. Check any interrupted transfer before sending it again. **Disconnect** still stops automatic connections on this computer.
+
+Update both computers to keep several connections open together. With an older version, Tetituts can still reconnect through another saved address and check for a faster IP connection while using Bluetooth.
 
 ### Tetituts couldn’t confirm a connection change
 

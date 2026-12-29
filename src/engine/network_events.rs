@@ -50,6 +50,16 @@ impl Engine {
                 let _ = self.core.net.set_listening(false, 0);
                 self.dirty();
             }
+            NetEvent::Incoming { conn, peer, remote } if conn.is_standby() => {
+                self.accept_standby(peer, conn, remote);
+            }
+            NetEvent::Alternate {
+                peer,
+                attempt,
+                result,
+            } => {
+                self.on_alternate(peer, attempt, result);
+            }
             NetEvent::Incoming { conn, peer, remote } => self.on_incoming(conn, peer, remote),
             NetEvent::Dialed {
                 peer,
@@ -164,14 +174,38 @@ impl Engine {
         let missing = c
             .peers
             .values()
-            .filter(|e| e.live.is_none() && !e.dial.hold && e.dial.backoff.failures() > 0)
+            .filter(|e| !e.dial.hold)
+            .filter(|e| {
+                let known = c.net.known_ble(e.id);
+                let advertises = e
+                    .last_hello
+                    .as_ref()
+                    .is_some_and(|h| h.caps.contains(Caps::MULTI_ROUTE | Caps::BLE_STANDBY));
+                match &e.live {
+                    None => {
+                        !e.paths.recovering()
+                            && (e.dial.backoff.failures() > 0 || e.paths.failed.is_some())
+                            && (known || advertises)
+                    }
+                    Some(live) => {
+                        live.exposed
+                            && live.sent_caps.contains(Caps::MULTI_ROUTE)
+                            && advertises
+                            && e.paths.needs_radio(known)
+                            && c.net
+                                .active_route(e.id)
+                                .is_some_and(|r| r.kind != RouteKind::Ble)
+                    }
+                }
+            })
             .filter(|e| {
                 trusted
                     .get(&e.id)
                     .is_some_and(|p| !p.pending && p.options.auto_connect)
             })
-            .map(|e| e.id);
-        c.net.recover_ble(now, missing);
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        c.net.recover_ble(now, missing.into_iter());
         if c.net.ble_view() != Some(before) {
             self.dirty();
         }

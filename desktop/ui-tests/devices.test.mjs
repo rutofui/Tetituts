@@ -83,6 +83,23 @@ test("Devices distinguishes direct, relayed, unknown and offline routes and upda
   assert.equal(label(), undefined);
 });
 
+test("Devices distinguishes the active connection from ready backup routes", async t => {
+  const s = localState(), p = s.peers[0];
+  p.route = {kind: "lan", class: "fast"};
+  p.standby_routes = ["ble", "tailscale"];
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  const standby = () => q(m, `[data-peer="${p.id}"] [data-field="standby"]`)?.textContent;
+  assert.equal(standby(), "On standby · Tailscale · Bluetooth");
+  p.route = {kind: "ble", class: "slow"};
+  p.standby_routes = ["lan"];
+  m.panel.update(structuredClone(s));
+  assert.equal(standby(), "On standby · LAN");
+  p.online = false;
+  m.panel.update(structuredClone(s));
+  assert.equal(standby(), undefined);
+});
+
 test("a latency sample updates the label in place without replacing focused permission controls", async t => {
   const s = localState(), p = s.peers[0];
   const m = await open(s);

@@ -27,6 +27,8 @@ use std::time::Duration;
 
 pub const PROTO_VERSION: u16 = 2;
 pub const ALPN_CONTROL: &[u8] = b"tetituts/control/2";
+/// A trusted spare control link. It cannot start a session until selected.
+pub const ALPN_STANDBY: &[u8] = b"tetituts/standby/1";
 pub const ALPN_DATA: &[u8] = b"tetituts/data/1";
 pub const ALPN_PAIR: &[u8] = b"tetituts/pair/1";
 /// Pairing with a permission proposal during code comparison.
@@ -104,6 +106,10 @@ bitflags::bitflags! {
         const TRANSFER_PREPARATION = 1 << 19;
         /// BLE peers return stream credits early to bound radio queueing.
         const BLE_CREDIT_PACING = 1 << 20;
+        /// Can keep other authenticated transports ready while one carries input.
+        const MULTI_ROUTE = 1 << 21;
+        /// A Bluetooth listener is available for an automatic standby link.
+        const BLE_STANDBY = 1 << 22;
     }
 }
 
@@ -116,6 +122,7 @@ impl Caps {
         .union(Self::POINTER_ABSOLUTE)
         .union(Self::BROADCAST_TARGET)
         .union(Self::LAYOUT_SYNC)
+        .union(Self::BLE_STANDBY)
         .union(Self::CLIP_TEXT)
         .union(Self::CLIP_FILES);
 
@@ -395,6 +402,15 @@ pub enum FolderGesture {
     Rejected,
 }
 
+/// Only on standby/1 before Hello. The smaller device ID selects the route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteSwitch {
+    Upgrade,
+    Failover,
+    Busy,
+    ActiveLost(RouteKind),
+}
+
 /// Postcard uses variant indices on the wire. Append new variants only at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -573,6 +589,7 @@ pub enum Message {
         #[serde(deserialize_with = "bounded::prepared_entries")]
         prepared: u32,
     },
+    RouteSwitch(RouteSwitch),
 }
 
 impl Message {
@@ -730,6 +747,7 @@ impl Message {
             // Variants without bounded fields. Explicit matching forces a decision for each new
             // variant.
             Message::PermsChanged { .. }
+            | Message::RouteSwitch(_)
             | Message::AvailabilityChanged { .. }
             | Message::Ping { .. }
             | Message::Pong { .. }

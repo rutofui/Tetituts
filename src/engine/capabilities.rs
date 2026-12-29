@@ -74,6 +74,15 @@ impl Engine {
                 c.clipboard.caps(),
                 c.sharing && !c.settings.receive_dir.as_os_str().is_empty(),
             );
+        if c.net.multi_route() {
+            caps |= Caps::MULTI_ROUTE;
+            if c.net
+                .ble_view()
+                .is_some_and(|ble| ble.advertising == api::BleStatus::Active)
+            {
+                caps |= Caps::BLE_STANDBY;
+            }
+        }
         if c.cfg.folder_drag.is_some() && c.sharing {
             caps |= Caps::FOLDER_DRAG;
         }
@@ -287,7 +296,18 @@ impl Engine {
                     }
                     // BLE pacing belongs to this connection's Hello, independent
                     // of the local OS permissions sampled by local_caps().
-                    let caps = caps | (live.sent_caps & Caps::BLE_CREDIT_PACING);
+                    let mut caps = caps | (live.sent_caps & Caps::BLE_CREDIT_PACING);
+                    let supports_standby = e
+                        .last_hello
+                        .as_ref()
+                        .is_some_and(|h| h.caps.contains(Caps::MULTI_ROUTE));
+                    if !supports_standby {
+                        // Legacy availability masks do not include radio status.
+                        caps.set(
+                            Caps::BLE_STANDBY,
+                            live.sent_caps.contains(Caps::BLE_STANDBY),
+                        );
+                    }
                     if live.sent_caps == caps {
                         return None;
                     }
@@ -295,11 +315,16 @@ impl Engine {
                     // changes. Legacy peers, role changes and a full queue still
                     // need a fresh Hello, so a stale snapshot cannot persist.
                     let update = caps & Caps::LIVE_FIELDS;
+                    let wire = if supports_standby {
+                        update
+                    } else {
+                        update - Caps::BLE_STANDBY
+                    };
                     if e.last_hello.as_ref().is_some_and(|h| {
                         live.sent_caps.with_availability(h.caps, update) == Some(caps)
                     }) && live
                         .mux
-                        .send_msg(Message::AvailabilityChanged { caps: update })
+                        .send_msg(Message::AvailabilityChanged { caps: wire })
                         .is_ok()
                     {
                         live.sent_caps = caps;

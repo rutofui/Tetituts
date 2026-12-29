@@ -180,6 +180,54 @@ struct Opened<'a> {
 }
 
 impl DialCx {
+    fn alternate(
+        &self,
+        peer: DeviceId,
+        target: &RouteTarget,
+        legacy: bool,
+        attempt: &DialAttempt,
+    ) -> Option<Alternate> {
+        let started = Instant::now();
+        let opened = self
+            .open(target, self.timeout.min(Duration::from_millis(1200)))
+            .ok()?;
+        let latency = started.elapsed();
+        if attempt.stopped() {
+            return None;
+        }
+        if legacy {
+            // A control handshake would replace the current session on an
+            // older receiver. Verify the server pin without claiming an offer.
+            connect_trusted(
+                opened.stream,
+                &self.identity,
+                &self.trust,
+                peer,
+                Channel::Data,
+                opened.timeout,
+            )
+            .ok()?;
+            return Some(Alternate::Legacy(latency));
+        }
+        let conn = transport::connect_standby(
+            opened.stream,
+            &self.identity,
+            &self.trust,
+            peer,
+            opened.timeout,
+        )
+        .ok()?;
+        let (remote, link) = match opened.remote {
+            Remote::Tcp(addr) => (Some(addr), None),
+            Remote::Ble(_, link) => (None, Some(link)),
+        };
+        Some(Alternate::Standby {
+            conn: Box::new(conn),
+            remote,
+            link,
+        })
+    }
+
     fn open(&self, target: &RouteTarget, connect_timeout: Duration) -> io::Result<Opened<'_>> {
         match target {
             RouteTarget::Ble(id) => {
@@ -273,12 +321,51 @@ impl Net {
 
     // ---- dial kendali ----
 
-    pub(super) fn control_targets(&self, peer: DeviceId) -> Vec<(RouteTarget, RouteSource)> {
+    pub(in crate::engine) fn control_targets(
+        &self,
+        peer: DeviceId,
+    ) -> Vec<(RouteTarget, RouteSource)> {
         let mut targets = self.routes.attempt_order(peer);
         if self.init_tuning.bluetooth_control_only {
             targets.retain(|(target, _)| matches!(target, RouteTarget::Ble(_)));
         }
         targets
+    }
+
+    pub(in crate::engine) fn take_ble_hint(&mut self, peer: DeviceId) -> Option<RouteTarget> {
+        self.recovery.hints.remove(&peer).map(RouteTarget::Ble)
+    }
+
+    pub(in crate::engine) fn dial_alternate(
+        &self,
+        peer: DeviceId,
+        target: RouteTarget,
+        legacy: bool,
+    ) -> Option<DialAttempt> {
+        // Independent budgets prevent slow GATT setup from blocking IP.
+        static IP: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(8));
+        static RADIO: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(2));
+        let slot = if matches!(target, RouteTarget::Ble(_)) {
+            RADIO.try_acquire()?
+        } else {
+            IP.try_acquire()?
+        };
+        let cx = self.dial_cx();
+        let handle = DialAttempt::default();
+        let attempt = handle.clone();
+        spawn_named("tetituts-alternate", move || {
+            let _slot = slot;
+            let result = cx.alternate(peer, &target, legacy, &attempt);
+            if !attempt.stopped() {
+                cx.ev.net(NetEvent::Alternate {
+                    peer,
+                    attempt,
+                    result,
+                });
+            }
+        })
+        .ok()?;
+        Some(handle)
     }
 
     pub fn has_control_route(&self, peer: DeviceId) -> bool {
@@ -287,7 +374,7 @@ impl Net {
                 && (!self.ble_cands.is_empty() || !self.control_targets(peer).is_empty());
         }
         self.routes.has_targets(peer, self.ble.is_some())
-            || (self.ble.is_some() && !self.ble_cands.is_empty())
+            || (self.ble.is_some() && (!self.ble_cands.is_empty() || self.has_ble_hint(peer)))
     }
 
     pub(in crate::engine) fn has_lan_route(&self, peer: DeviceId) -> bool {
@@ -296,9 +383,21 @@ impl Net {
         })
     }
 
+    pub(in crate::engine) fn has_alternative(
+        &self,
+        peer: DeviceId,
+        failed: Option<crate::proto::RouteKind>,
+    ) -> bool {
+        self.multi_route()
+            && self.control_targets(peer).iter().any(|(target, source)| {
+                (!matches!(target, RouteTarget::Ble(_)) || self.ble.is_some())
+                    && Some(routes::route_kind(target, *source)) != failed
+            })
+    }
+
     // Explicit requests bypass the initial Tailscale delay. After a link
     // returns, give mDNS a bounded head start over both fallback transports,
-    // including on Reconnect. Discovery never replaces an active session.
+    // including on Reconnect. A discovery hint alone never replaces a session.
     pub(in crate::engine) fn lan_ready_at(
         &self,
         peer: DeviceId,
@@ -334,7 +433,16 @@ impl Net {
     /// Satu pekerja per peer sekaligus; aktor menegakkan lewat `DialState.inflight`.
     /// `None` jika pekerja gagal dimulai. Aktor langsung menjadwalkan percobaan
     /// berikutnya tanpa menunggu hasil dari pekerja yang tidak berjalan.
+    #[cfg(test)]
     pub fn dial_control(&mut self, peer: DeviceId) -> Option<DialAttempt> {
+        self.dial_after_loss(peer, None)
+    }
+
+    pub(in crate::engine) fn dial_after_loss(
+        &mut self,
+        peer: DeviceId,
+        failed: Option<crate::proto::RouteKind>,
+    ) -> Option<DialAttempt> {
         let mut order = self.control_targets(peer);
         if self.ble.is_some() {
             // Try a fresh radio endpoint before a stale address, still after
@@ -358,6 +466,28 @@ impl Net {
         }
         ble_last(&mut order);
         let promoted = self.promote_lan(peer, &mut order, Instant::now());
+        if let Some(failed) = failed {
+            // Try the other transports before spending the whole IP budget
+            // on the link that just failed. This affects one batch only.
+            order.sort_by_key(|(target, source)| routes::route_kind(target, *source) == failed);
+        }
+        self.start_dial(peer, order, promoted)
+    }
+
+    pub(in crate::engine) fn dial_upgrade(
+        &mut self,
+        peer: DeviceId,
+        target: RouteTarget,
+    ) -> Option<DialAttempt> {
+        self.start_dial(peer, vec![(target, RouteSource::Manual)], None)
+    }
+
+    fn start_dial(
+        &mut self,
+        peer: DeviceId,
+        order: Vec<(RouteTarget, RouteSource)>,
+        promoted: Option<SocketAddr>,
+    ) -> Option<DialAttempt> {
         let cx = self.dial_cx();
         let handle = DialAttempt::default();
         let attempt = handle.clone();

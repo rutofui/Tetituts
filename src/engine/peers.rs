@@ -138,6 +138,7 @@ impl Engine {
         self.require_peer(&peer)?;
         let e = self.entry_mut(peer);
         e.dial.hold = true;
+        e.paths = Default::default();
         e.dial.stop_retries();
         e.dial.forced = false;
         self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
@@ -315,6 +316,9 @@ impl Engine {
             e.dial.hold = false;
             e.dial.backoff.reset();
         }
+        if !auto_connect {
+            self.entry_mut(peer).paths = Default::default();
+        }
         self.push_peer_params(peer);
         self.dirty();
         Ok(Reply::Done)
@@ -326,6 +330,7 @@ impl PeerEntry {
         PeerEntry {
             id,
             live: None,
+            paths: Default::default(),
             dial: DialState {
                 backoff: Backoff::new(backoff),
                 inflight: None,

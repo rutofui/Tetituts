@@ -22,6 +22,13 @@ export function routeLabel(route) {
   return label;
 }
 
+export function standbyLabel(peer) {
+  const names = [["lan", "LAN"], ["loopback", "On this computer"], ["tailscale", "Tailscale"], ["ble", "Bluetooth"]];
+  const ready = names.filter(([kind]) => kind !== peer.route?.kind && peer.standby_routes?.includes(kind))
+    .map(([, name]) => name);
+  return ready.length ? `On standby · ${ready.join(" · ")}` : "";
+}
+
 export function slowRouteNotice(notify, now = Date.now) {
   let active = new Set();
   let next = 0;

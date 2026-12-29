@@ -56,6 +56,7 @@ mod layout_profiles;
 mod lifecycle;
 mod network_events;
 mod pairing;
+mod paths;
 mod peers;
 mod roster;
 mod sessions;
@@ -492,6 +493,7 @@ pub(crate) struct LiveSession {
 pub(crate) struct PeerEntry {
     pub id: DeviceId,
     pub live: Option<LiveSession>,
+    paths: paths::Paths,
     pub dial: DialState,
     /// `Hello` terakhir (tampilan caps/monitor/label tetap ada saat offline).
     pub last_hello: Option<HelloInfo>,
@@ -844,6 +846,9 @@ impl Engine {
         }
         let mut any_live = false;
         for e in c.peers.values() {
+            if !self.lifecycle.fenced() {
+                d = min_opt(d, e.paths.deadline());
+            }
             if let Some(s) = e.pending_deadline {
                 d = min_opt(d, Some(s));
             }
@@ -861,7 +866,12 @@ impl Engine {
 
     /// Peer yang boleh di-dial (terlepas dari backoff).
     fn dial_candidate(&self, e: &PeerEntry) -> bool {
-        if self.lifecycle.fenced() || e.dial.hold || e.live.is_some() || e.dial.inflight.is_some() {
+        if self.lifecycle.fenced()
+            || e.dial.hold
+            || e.live.is_some()
+            || e.dial.inflight.is_some()
+            || e.paths.recovering()
+        {
             return false;
         }
         e.dial.forced
@@ -952,6 +962,7 @@ impl Engine {
         self.expire_pending(now);
         self.poll_os(now);
         self.recover_bluetooth(now);
+        self.manage_paths(now);
         self.maybe_dial(now);
         self.auto_probe_tailscale(now);
         let any_live = self.core.peers.values().any(|e| e.live.is_some());

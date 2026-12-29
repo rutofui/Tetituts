@@ -562,6 +562,103 @@ fn bluetooth_recovery_after_restart_authenticates_a_rotated_id_and_keeps_access(
 // ================================================================== b. lease dan input urut
 
 #[test]
+fn automatic_routes_keep_bluetooth_warm_and_return_to_a_recovered_ip_link() {
+    let radio = FakeBle::new();
+    let host = peer("host", &radio);
+    let guest = peer("guest", &radio);
+    let lan = TcpRelay::in_front_of(&host);
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            via: Some(lan.endpoint()),
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: true,
+        },
+    );
+    wait_session(&guest, &host);
+    let started = Instant::now();
+    let route = |p: &TestPeer, other: &TestPeer| {
+        p.peer_view(other.id).and_then(|v| v.route).map(|r| r.kind)
+    };
+    let both = |kind| route(&guest, &host) == Some(kind) && route(&host, &guest) == Some(kind);
+    let warm = || {
+        guest
+            .peer_view(host.id)
+            .is_some_and(|v| v.standby_routes == [RouteKind::Ble])
+            && host
+                .peer_view(guest.id)
+                .is_some_and(|v| v.standby_routes == [RouteKind::Ble])
+    };
+    assert!(both(RouteKind::Loopback));
+    let first_session = guest.peer_view(host.id).unwrap().session;
+    // No BLE pairing or explicit BrowseBle on either side. There must be
+    // two real connections alive before the first one fails.
+    assert!(
+        poll_until(SLOW_WAIT, || warm()
+            && radio.open_connections() == 1
+            && started.elapsed() > Duration::from_secs(9)),
+        "no warm backup, pipes={}, attempts={}",
+        radio.open_connections(),
+        radio.connections_made()
+    );
+    assert_eq!(lan.open_connections(), 1);
+    assert_eq!(guest.peer_view(host.id).unwrap().session, first_session);
+    let before = radio.connections_made();
+    lan.refuse(true);
+    lan.cut();
+    assert!(
+        poll_until(Duration::from_secs(3), || both(RouteKind::Ble)),
+        "failover: guest={:?}, host={:?}",
+        route(&guest, &host),
+        route(&host, &guest)
+    );
+    assert_eq!(
+        radio.connections_made(),
+        before,
+        "failover redialed the radio"
+    );
+    assert!(guest
+        .peer_view(host.id)
+        .unwrap()
+        .caps
+        .contains(Caps::BLE_CREDIT_PACING));
+    let scratch = TempDir::new("automatic-routes");
+    update_settings(&host, |s| s.auto_accept_files = true);
+    let src = write_file(scratch.path(), "backup.txt", 4096, 42);
+    send_and_verify(&guest, &host, &src);
+    lan.refuse(false);
+    assert!(
+        poll_until(SLOW_WAIT, || both(RouteKind::Loopback)),
+        "upgrade: guest={:?}, host={:?}",
+        route(&guest, &host),
+        route(&host, &guest)
+    );
+    assert_ne!(guest.peer_view(host.id).unwrap().session, first_session);
+    let src = write_file(scratch.path(), "restored.txt", 4096, 43);
+    send_and_verify(&guest, &host, &src);
+    assert!(poll_until(SLOW_WAIT, warm));
+    // Stop the remote's independent reconnects so this count includes
+    // only the local Disconnect, not fresh incoming attempts it refuses.
+    host.call_ok(Cmd::SetPeerOptions {
+        peer: guest.id,
+        auto_connect: false,
+        swap_ctrl_cmd: false,
+    });
+    guest.call_ok(Cmd::Disconnect { peer: host.id });
+    assert!(
+        poll_until(WAIT, || radio.open_connections() == 0
+            && lan.open_connections() == 0),
+        "open BLE={}, TCP={}",
+        radio.open_connections(),
+        lan.open_connections()
+    );
+    assert!(never(QUIET, || route(&guest, &host).is_some()));
+    assert!(guest.state().candidates.is_empty());
+}
+
+#[test]
 fn attaching_a_radio_does_not_advertise_ble_pacing_on_tcp() {
     let fake = FakeBle::new();
     let host = peer("host", &fake);
