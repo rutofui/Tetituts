@@ -4,7 +4,7 @@
 //! transfer memakai kode yang SAMA dengan jalur IP; hanya pipa di bawahnya yang berbeda.
 //!
 //! Sinkronisasi lewat `wait_*`/`poll_until`; waktu nyata, tetapi deterministik (seed tetap,
-//! laju dan jitter tetap). Total < 90 detik. Pengukuran latensi (d) dicetak ke stderr dan
+//! laju dan jitter tetap). Pengukuran latensi (d) dicetak ke stderr dan
 //! dicatat di rincian WS-74-D-engine-ble.md.
 #![cfg(feature = "net")]
 
@@ -368,24 +368,39 @@ fn wait_transfer(
     }
 }
 
-/// Kirim berkas `len` byte dari pengendali ke tujuan lewat BLE; terima otomatis; hash cocok.
-fn send_and_verify(d: &Duo, name: &str, len: usize, seed: u8) {
-    let src = write_file(d.scratch.path(), name, len, seed);
-    let offer = send(&d.ctrl, d.tgt.id, &src);
-    let at_tgt = d.tgt.expect_sharing("tawaran tiba di tujuan", |v| {
-        v.transfers
-            .iter()
-            .any(|t| t.direction == TransferDirection::Receive)
+/// Penerima masih menyimpan tawaran sebelumnya. Ikuti ID berkas yang baru dikirim.
+fn send_and_verify(from: &TestPeer, to: &TestPeer, src: &Path) {
+    let offer = send(from, to.id, src);
+    to.expect_sharing("tawaran tiba di tujuan", |v| {
+        v.transfer(offer)
+            .is_some_and(|t| t.direction == TransferDirection::Receive)
     });
-    let incoming = at_tgt
-        .transfers
-        .iter()
-        .find(|t| t.direction == TransferDirection::Receive)
-        .expect("tawaran masuk")
-        .offer;
-    wait_transfer(&d.tgt, incoming, "Done di tujuan", is_done);
-    wait_transfer(&d.ctrl, offer, "Done di pengendali", is_done);
-    assert_same_file(&src, &recv_dir(&d.tgt).join(name));
+
+    // Transfer 5 MiB dengan kredit BLE bisa memakan lebih dari 30 detik di CI.
+    // Hanya kemajuan byte yang memperbarui batas diam. Tetap batasi durasi total.
+    let deadline = Instant::now() + 3 * SLOW_WAIT;
+    let mut received = 0;
+    loop {
+        let t = wait_transfer(to, offer, "kemajuan berkas", |t| {
+            assert!(Instant::now() < deadline, "transfer terlalu lama: {t:?}");
+            assert!(
+                !matches!(
+                    t.state,
+                    TransferState::Cancelled
+                        | TransferState::Declined
+                        | TransferState::Failed { .. }
+                ),
+                "transfer terhenti: {t:?}"
+            );
+            is_done(t) || (t.state == TransferState::Running && t.done > received)
+        });
+        if is_done(&t) {
+            break;
+        }
+        received = t.done;
+    }
+    wait_transfer(from, offer, "Done di pengirim", is_done);
+    assert_same_file(src, &recv_dir(to).join(src.file_name().unwrap()));
 }
 
 // ================================================================== a. TLS + pairing SAS di kanal 0
@@ -506,28 +521,18 @@ fn c_files_up_to_the_slow_limit_flow_over_logical_data_channel_with_matching_has
     });
     update_settings(&d.tgt, |s| s.auto_accept_files = true);
     // Kecil, lalu 1 MiB; keduanya lewat kanal data (bukan kanal 0).
-    send_and_verify(&d, "kecil.bin", 100_000, 1);
-    send_and_verify(&d, "satu-mib.bin", MIB, 2);
+    let send_forward = |name, len, seed| {
+        let src = write_file(d.scratch.path(), name, len, seed);
+        send_and_verify(&d.ctrl, &d.tgt, &src);
+    };
+    send_forward("kecil.bin", 100_000, 1);
+    send_forward("satu-mib.bin", MIB, 2);
     // Tepat di batas kelas lambat (5 MiB, `max_file_bytes_slow`, batas inklusif): diterima utuh.
-    send_and_verify(&d, "tepat-batas.bin", 5 * MIB, 5);
+    send_forward("tepat-batas.bin", 5 * MIB, 5);
     // Arah sebaliknya (tujuan -> pengendali): pengendali tetap yang membuka kanal data logis.
     update_settings(&d.ctrl, |s| s.auto_accept_files = true);
     let back = write_file(d.scratch.path(), "balik.bin", 300_000, 4);
-    let offer = send(&d.tgt, d.ctrl.id, &back);
-    let at_ctrl = d.ctrl.expect_sharing("tawaran balik tiba", |v| {
-        v.transfers
-            .iter()
-            .any(|t| t.direction == TransferDirection::Receive)
-    });
-    let incoming = at_ctrl
-        .transfers
-        .iter()
-        .find(|t| t.direction == TransferDirection::Receive)
-        .expect("tawaran masuk")
-        .offer;
-    wait_transfer(&d.ctrl, incoming, "Done di pengendali", is_done);
-    wait_transfer(&d.tgt, offer, "Done di tujuan", is_done);
-    assert_same_file(&back, &recv_dir(&d.ctrl).join("balik.bin"));
+    send_and_verify(&d.tgt, &d.ctrl, &back);
     // Berkas di atas batas kelas lambat (5 MiB, WS-31): ditolak dengan catatan "pindah ke IP".
     let big = write_file(d.scratch.path(), "besar.bin", 5 * MIB + 1, 3);
     d.ctrl.take_events();
@@ -573,7 +578,8 @@ fn c2_silent_ble_pipes_do_not_block_data_channels_of_a_trusted_session() {
         .collect();
     std::thread::sleep(Duration::from_millis(300));
     let start = Instant::now();
-    send_and_verify(&d, "saat-slot-penuh.bin", 50_000, 7);
+    let src = write_file(d.scratch.path(), "saat-slot-penuh.bin", 50_000, 7);
+    send_and_verify(&d.ctrl, &d.tgt, &src);
     assert!(
         start.elapsed() < Duration::from_secs(15),
         "kanal data menunggu slot jabat tangan BLE: {:?}",
@@ -704,15 +710,8 @@ fn d_e_f_input_latency_lease_and_keepalive_hold_while_a_file_and_one_mib_of_text
     }
     let transfer_took = started.elapsed();
     // Transfer selesai dengan hash cocok.
-    let incoming = d
-        .tgt
-        .sharing_view()
-        .transfers
-        .iter()
-        .find(|t| t.direction == TransferDirection::Receive)
-        .map(|t| t.offer)
-        .expect("tawaran masuk");
-    wait_transfer(&d.tgt, incoming, "Done di tujuan", is_done);
+    let incoming = wait_transfer(&d.tgt, offer, "Done di tujuan", is_done);
+    assert_eq!(incoming.direction, TransferDirection::Receive);
     wait_transfer(&d.ctrl, offer, "Done di pengendali", is_done);
     assert_same_file(&src, &recv_dir(&d.tgt).join("arus.bin"));
     // ClipData 1 MiB utuh di tujuan.
