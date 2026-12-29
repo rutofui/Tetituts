@@ -2,6 +2,8 @@
 
 Start with [Getting started](getting-started.md) or [Troubleshooting](troubleshooting.md). Contributors can find build commands and a code map in [Contributing](../CONTRIBUTING.md).
 
+Use the [ICM system map](map/AGENTS.md) to trace a user action to its implementation or [find the tests affected by a change](map/effects/CONTEXT.md).
+
 Several paths keep their original Indonesian names so existing links continue to work.
 
 | Path | English meaning and use |
