@@ -602,6 +602,20 @@ impl RouteBook {
     }
 
     #[cfg(feature = "net")]
+    pub(crate) fn ble_id(&self, peer: DeviceId) -> Option<&str> {
+        let p = self.peers.get(&peer)?;
+        p.entries.iter().rev().find_map(|e| match &e.target {
+            RouteTarget::Ble(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn known_ble_id(&self, id: &str) -> bool {
+        self.peers.keys().any(|peer| self.ble_id(*peer) == Some(id))
+    }
+
+    #[cfg(feature = "net")]
     pub(crate) fn has_targets(&self, peer: DeviceId, ble: bool) -> bool {
         let usable = |target: &RouteTarget| ble || !matches!(target, RouteTarget::Ble(_));
         self.peers.get(&peer).is_some_and(|p| {
@@ -776,6 +790,9 @@ impl RouteBook {
         }
         if let Some(t) = remembered {
             let src = if matches!(t, RouteTarget::Ble(_)) {
+                // A later successful IP connection replaces the last route.
+                // Keep the radio address available for the next Bluetooth retry.
+                self.add(peer, t.clone(), RouteSource::Ble);
                 RouteSource::Ble
             } else if t.is_tailscale() {
                 RouteSource::Tailscale

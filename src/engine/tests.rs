@@ -532,6 +532,63 @@ fn stopping_a_dial_preserves_a_new_request_while_the_worker_finishes() {
 }
 
 #[test]
+fn bluetooth_recovery_respects_disconnect_auto_connect_and_forget() {
+    let (mut eng, _) = pairing_engine();
+    eng.cmd_set_listening(false).unwrap();
+    let radio = crate::testkit::FakeBle::new();
+    eng.core.net.attach_ble(radio.transport("central"));
+    let now = eng.now();
+    let network = Identity::generate().unwrap();
+    eng.store_paired(paired(&network, "127.0.0.1:24000"), now)
+        .unwrap();
+    eng.entry_mut(network.fingerprint()).dial.forced = false;
+    eng.entry_mut(network.fingerprint())
+        .dial
+        .backoff
+        .on_failure(now);
+    let remote = Identity::generate().unwrap();
+    let id = remote.fingerprint();
+    eng.store_paired(paired(&remote, "ble://remote"), now)
+        .unwrap();
+    eng.entry_mut(id).dial.forced = false;
+    let begin = |eng: &mut Engine| {
+        eng.entry_mut(id).dial.backoff.on_failure(now);
+        eng.recover_bluetooth(now);
+        loop {
+            let ev = eng.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            if let Ev::Net(NetEvent::BleStatus(scan, api::BleStatus::Active)) = ev {
+                eng.handle_net(NetEvent::BleStatus(scan.clone(), api::BleStatus::Active));
+                assert!(eng.core.net.ble_deadline().is_some());
+                return scan;
+            }
+        }
+    };
+    let stopped = |eng: &mut Engine, scan: Arc<std::sync::atomic::AtomicBool>| {
+        eng.recover_bluetooth(now);
+        assert!(scan.load(std::sync::atomic::Ordering::Acquire));
+        assert!(eng.core.net.ble_deadline().is_none());
+        assert!(
+            eng.next_dial_at(&eng.core.peers[&network.fingerprint()], now)
+                .unwrap()
+                > now
+        );
+    };
+    let scan = begin(&mut eng);
+    eng.cmd_disconnect(id).unwrap();
+    stopped(&mut eng, scan);
+    eng.cmd_connect(id).unwrap();
+    eng.entry_mut(id).dial.forced = false;
+    let scan = begin(&mut eng);
+    eng.cmd_set_peer_options(id, false, false).unwrap();
+    stopped(&mut eng, scan);
+    eng.cmd_set_peer_options(id, true, false).unwrap();
+    let scan = begin(&mut eng);
+    eng.cmd_forget(id).unwrap();
+    stopped(&mut eng, scan);
+    assert!(eng.finish());
+}
+
+#[test]
 fn startup_waits_only_for_automatic_tailnet_connections_until_lan_is_available() {
     let (mut eng, _) = pairing_engine();
     let peer = Identity::generate().unwrap();

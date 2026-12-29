@@ -142,10 +142,38 @@ impl Engine {
                 }
             }
             NetEvent::BleStatus(role, status) => {
-                if self.core.net.apply_ble_status(&role, status) {
+                if self.core.net.apply_ble_status(&role, status, now) {
                     self.dirty();
                 }
             }
+        }
+    }
+
+    pub(super) fn recover_bluetooth(&mut self, now: Instant) {
+        let c = &mut self.core;
+        let Some(before) = c.net.ble_view() else {
+            return;
+        };
+        if self.lifecycle.fenced() || c.shutting_down {
+            c.net.stop_ble_recovery();
+            return;
+        }
+        // Give ordinary direct reconnects the first try. A failed dial can
+        // still be in backoff when the radio sees the computer come back.
+        let trusted = c.trust.snapshot();
+        let missing = c
+            .peers
+            .values()
+            .filter(|e| e.live.is_none() && !e.dial.hold && e.dial.backoff.failures() > 0)
+            .filter(|e| {
+                trusted
+                    .get(&e.id)
+                    .is_some_and(|p| !p.pending && p.options.auto_connect)
+            })
+            .map(|e| e.id);
+        c.net.recover_ble(now, missing);
+        if c.net.ble_view() != Some(before) {
+            self.dirty();
         }
     }
 

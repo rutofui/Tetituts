@@ -507,13 +507,6 @@ fn fp_hex(fp: &[u8; 32]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `last:<kanonis>` (bentuk ingatan `RouteBook::persisted_addresses`).
-fn is_remembered(address: &str) -> bool {
-    address
-        .strip_prefix(routes::REMEMBERED_PREFIX)
-        .is_some_and(|rest| rest.parse::<RouteTarget>().is_ok())
-}
-
 // ---- batas laju dan kuota jabat tangan (murni)
 
 /// Batas laju per alamat sumber: paling banyak `burst` koneksi per `window`
@@ -746,9 +739,11 @@ pub(crate) struct Net {
     /// Transport BLE (`attach_ble`); `None` = semua perilaku BLE `belum_tersedia`.
     ble: Option<Arc<BleShared>>,
     ble_ids: Arc<AtomicU64>,
-    /// Bendera henti pekerja browse BLE; `Some` = sedang `BrowseBle`.
+    /// The picker and background recovery take turns using one native scan.
     ble_browse: Option<Arc<AtomicBool>>,
+    recovery: radio::BleRecovery,
     ble_advert: Option<Arc<AtomicBool>>,
+    advert_retry: Option<Instant>,
     radio: BleView,
     ble_cands: Vec<BleCandidate>,
 }
@@ -795,7 +790,9 @@ impl Net {
             ble: None,
             ble_ids: Arc::new(AtomicU64::new(0)),
             ble_browse: None,
+            recovery: Default::default(),
             ble_advert: None,
+            advert_retry: None,
             radio: BleView::default(),
             ble_cands: Vec::new(),
         }
@@ -878,8 +875,9 @@ impl Net {
                     self.lan_retry.remove(&(peer, *addr));
                 }
                 if let (RouteTarget::Ble(_), Some(ble)) = (target, &self.ble) {
-                    // Alamat BLE yang berhasil (juga hasil percobaan kandidat) diingat.
-                    self.routes.add(peer, target.clone(), RouteSource::Ble);
+                    // Replace a rotated radio ID only after peer authentication.
+                    self.routes
+                        .replace_source(peer, RouteSource::Ble, vec![target.clone()]);
                     lock(&ble.live).remove(&peer);
                     if let Some(link) = lock(&ble.dialed).remove(&peer) {
                         lock(&ble.live).insert(peer, link);
@@ -965,43 +963,44 @@ impl Net {
         self.routes = saved;
     }
 
-    /// Untuk `PeerRecord.addresses` (`RouteBook::persisted_addresses`).
+    /// Keep one previously paired Bluetooth endpoint across IP sessions.
+    /// Both forms are supported by older profiles and route parsers.
     pub fn persisted_addresses(&self, peer: DeviceId) -> Vec<String> {
-        self.routes.persisted_addresses(peer)
+        let mut addresses = self.routes.persisted_addresses(peer);
+        if let Some(id) = self.routes.ble_id(peer) {
+            if !addresses.iter().any(|a| a.starts_with("last:ble://")) {
+                addresses.push(format!("ble://{id}"));
+            }
+        }
+        addresses
     }
 
-    /// Alamat manual untuk peer (mis. dari `PairWith { Ip }` yang berhasil): `RouteBook::add(.., Manual)`.
-    /// Tidak mengusir diam-diam: bila peer sudah punya 8 Manual dan alamat ini baru, diabaikan.
-    /// Pemanggil yang perlu galatnya memakai [`Net::try_add_manual`].
+    #[cfg(test)]
     pub fn add_manual(&mut self, peer: DeviceId, target: RouteTarget) {
         let _ = self.try_add_manual(peer, target);
     }
 
-    /// Seperti [`Net::add_manual`], tetapi alamat Manual ke-9 ditolak dengan
-    /// `EngineError { code: "alamat_manual_penuh" }` (KENDALA WS-53), bukan mengusir
-    /// alamat tertua. Alamat yang sudah tercatat selalu `Ok`.
+    /// Save a pairing address without evicting another manual address.
     pub fn try_add_manual(
         &mut self,
         peer: DeviceId,
         target: RouteTarget,
     ) -> Result<(), EngineError> {
-        if matches!(target, RouteTarget::Ble(_)) {
-            // `last_ok` agar alamat BLE tersimpan (`last:ble://<id>`) sebelum sambung pertama.
+        if let RouteTarget::Ble(id) = &target {
+            // Pairing has already verified this address, even if an IP session is live.
             let was_active = self.routes.active(peer).is_some();
-            self.routes.add(peer, target.clone(), RouteSource::Ble);
+            if let Some(old) = self.routes.ble_id(peer).filter(|old| *old != id) {
+                self.routes.remove(peer, &RouteTarget::Ble(old.to_owned()));
+            }
+            self.routes
+                .replace_source(peer, RouteSource::Ble, vec![target.clone()]);
             if !was_active {
                 self.routes.mark_ok(peer, &target);
                 self.routes.clear_active(peer);
             }
             return Ok(());
         }
-        let manual: Vec<String> = self
-            .routes
-            .persisted_addresses(peer)
-            .into_iter()
-            .filter(|a| !is_remembered(a))
-            .collect();
-        if !manual.contains(&target.to_string()) && manual.len() >= routes::MAX_MANUAL_TARGETS {
+        if super::manual_full(&self.persisted_addresses(peer), &target) {
             return Err(EngineError::new(
                 ERR_MANUAL_FULL,
                 "That computer already has 8 manual addresses. Remove one before adding another.",
@@ -1013,6 +1012,7 @@ impl Net {
 
     /// `Forget`: `RouteBook::forget`.
     pub fn forget(&mut self, peer: DeviceId) {
+        self.recovery.hints.remove(&peer);
         self.lan_retry.retain(|(id, _), _| *id != peer);
         self.routes.forget(peer);
         lock(&self.dial_targets).remove(&peer);
@@ -1070,6 +1070,7 @@ impl Net {
             return;
         }
         self.down = true;
+        self.stop_ble_recovery();
         self.stop_listeners();
         if let Some(stop) = self.browse.take() {
             stop.store(true, Ordering::SeqCst);

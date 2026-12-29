@@ -669,13 +669,20 @@ pub(crate) fn pending_expired(since: Instant, now: Instant) -> bool {
     now >= since + PENDING_TTL
 }
 
-/// Alamat Manual peer sudah penuh dan `target` bukan salah satunya (WS-53:
-/// engine menolak, bukan mengusir diam-diam).
+/// Only addresses entered by the user count toward the manual limit.
 pub(crate) fn manual_full(addresses: &[String], target: &RouteTarget) -> bool {
+    if matches!(target, RouteTarget::Ble(_)) {
+        return false;
+    }
     let canon = target.to_string();
     let manual = addresses
         .iter()
-        .filter(|a| !a.starts_with(REMEMBERED_PREFIX))
+        .filter(|a| {
+            !a.starts_with("ble://")
+                && !a
+                    .strip_prefix(REMEMBERED_PREFIX)
+                    .is_some_and(|rest| rest.parse::<RouteTarget>().is_ok())
+        })
         .collect::<Vec<_>>();
     !manual.iter().any(|a| **a == canon) && manual.len() >= MAX_MANUAL_TARGETS
 }
@@ -828,6 +835,9 @@ impl Engine {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let c = &self.core;
         let mut d = min_opt(c.pairing.next_deadline(), c.snapshot.next_deadline(now));
+        if !self.lifecycle.fenced() {
+            d = min_opt(d, c.net.ble_deadline());
+        }
         d = min_opt(d, Some(c.last_os_poll.map_or(now, |t| t + OS_PERM_POLL)));
         if c.net.tailscale_auto().is_some() {
             d = min_opt(d, Some(c.ts_next.unwrap_or(now)));
@@ -869,7 +879,7 @@ impl Engine {
         if !self.dial_candidate(e) {
             return None;
         }
-        let (retry, startup) = if e.dial.forced {
+        let (retry, startup) = if e.dial.forced || self.core.net.has_ble_hint(e.id) {
             (now, None)
         } else {
             (
@@ -941,6 +951,7 @@ impl Engine {
         }
         self.expire_pending(now);
         self.poll_os(now);
+        self.recover_bluetooth(now);
         self.maybe_dial(now);
         self.auto_probe_tailscale(now);
         let any_live = self.core.peers.values().any(|e| e.live.is_some());

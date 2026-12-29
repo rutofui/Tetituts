@@ -294,14 +294,7 @@ impl Engine {
         // `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
         if let (None, Some(target)) = (p.inbound, &p.dialed) {
-            let have = self.core.net.persisted_addresses(id);
-            let manual = have
-                .iter()
-                .filter(|a| !a.starts_with(REMEMBERED_PREFIX))
-                .count();
-            if have.iter().any(|a| *a == target.to_string()) || manual < MAX_MANUAL_TARGETS {
-                self.core.net.add_manual(id, target.clone());
-            } else {
+            if self.core.net.try_add_manual(id, target.clone()).is_err() {
                 self.notice(
                     notice::MANUAL_FULL,
                     "That computer has reached its manual address limit. The new address was not added.",

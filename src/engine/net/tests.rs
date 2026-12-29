@@ -1579,7 +1579,7 @@ fn ble_browse_lists_advertisers_and_stops_cleanly() {
         match next_net(&s.rx, WAIT) {
             Some(NetEvent::BleFound(token, c)) => break (token, c),
             Some(NetEvent::BleStatus(token, status)) => {
-                assert!(s.net.apply_ble_status(&token, status));
+                assert!(s.net.apply_ble_status(&token, status, Instant::now()));
             }
             Some(_) => {}
             None => panic!("kandidat BLE tidak datang"),
@@ -1602,7 +1602,9 @@ fn ble_browse_lists_advertisers_and_stops_cleanly() {
     // Id yang bukan `ble://<id>` sah dibuang (spasi).
     s.net.browse_ble(true).expect("browse lagi");
     let current = s.net.ble_browse.clone().unwrap();
-    assert!(!s.net.apply_ble_status(&token, BleStatus::Interrupted));
+    assert!(!s
+        .net
+        .apply_ble_status(&token, BleStatus::Interrupted, Instant::now()));
     assert!(!s.net.apply_ble_found(&token, found.clone()));
     assert!(s.net.candidates(&BTreeMap::new()).is_empty());
     assert_eq!(s.net.ble_view().unwrap().scan_id, 2);
@@ -1616,9 +1618,205 @@ fn ble_browse_lists_advertisers_and_stops_cleanly() {
     noisy.name = format!("\u{202e}{}\n", "🎵".repeat(32));
     assert!(s.net.apply_ble_found(&current, noisy));
     assert_eq!(s.net.ble_cands[0].name, "🎵".repeat(15));
-    assert!(s.net.apply_ble_status(&current, BleStatus::Interrupted));
+    assert!(s
+        .net
+        .apply_ble_status(&current, BleStatus::Interrupted, Instant::now()));
     assert!(s.net.candidates(&BTreeMap::new()).is_empty());
     assert!(s.net.ble_browse.is_none());
+}
+
+#[test]
+fn bluetooth_survives_a_successful_ip_route_and_does_not_use_a_manual_slot() {
+    let peer = [1; 32];
+    let mut s = Side::new(loopback());
+    s.net
+        .restore_addresses(peer, &["last:ble://original".into()]);
+    let lan: RouteTarget = "192.168.1.5:24832".parse().unwrap();
+    s.net.routes.add(peer, lan.clone(), RouteSource::Lan);
+    s.net.note_connected(peer, Some(&lan), None);
+    let saved = s.net.persisted_addresses(peer);
+    assert_eq!(saved, ["last:192.168.1.5:24832", "ble://original"]);
+    let mut restored = Side::new(loopback());
+    restored.net.restore_addresses(peer, &saved);
+    assert_eq!(restored.net.persisted_addresses(peer), saved);
+    for i in 1..=routes::MAX_MANUAL_TARGETS {
+        restored
+            .net
+            .try_add_manual(peer, format!("10.0.0.{i}:10").parse().unwrap())
+            .unwrap();
+    }
+    restored
+        .net
+        .try_add_manual(peer, RouteTarget::Ble("new".into()))
+        .unwrap();
+    let saved = restored.net.persisted_addresses(peer);
+    assert_eq!(saved.len(), routes::MAX_MANUAL_TARGETS + 1);
+    assert!(saved.iter().any(|s| s == "last:ble://new"));
+    assert!(!restored.net.routes.known_ble_id("original"));
+}
+
+fn next_ble_start(side: &mut Side, now: Instant) -> Arc<AtomicBool> {
+    loop {
+        match next_net(&side.rx, WAIT) {
+            Some(NetEvent::BleStatus(token, BleStatus::Active)) => return token,
+            // The old native sender can close after the actor replaced it.
+            Some(NetEvent::BleStatus(token, status)) if token.load(Ordering::Acquire) => {
+                assert!(!side.net.apply_ble_status(&token, status, now));
+            }
+            Some(NetEvent::LocalAddresses { .. }) => {}
+            _ => panic!("expected an active Bluetooth subscription"),
+        }
+    }
+}
+
+#[test]
+fn background_discovery_yields_to_the_picker_and_ignores_old_results() {
+    let mut s = Side::new(loopback());
+    let radio = crate::testkit::FakeBle::new();
+    let other = radio.transport("other");
+    let (tx, _rx) = mpsc::channel();
+    other.advertise(true, tx).unwrap();
+    let id = [1; 32];
+    let now = Instant::now();
+    s.net
+        .restore_addresses(id, &["last:ble://fake-ble-0".into()]);
+    s.net.attach_ble(radio.transport("local"));
+    s.net.recover_ble(now, [id].into_iter());
+    let scan = next_ble_start(&mut s, now);
+    assert!(!s.net.apply_ble_status(&scan, BleStatus::Active, now));
+    let Some(NetEvent::BleFound(token, found)) = next_net(&s.rx, WAIT) else {
+        panic!("no advertisement");
+    };
+    assert!(Arc::ptr_eq(&scan, &token));
+    assert!(!s.net.apply_ble_found(&scan, found.clone()));
+    assert!(s.net.candidates(&BTreeMap::new()).is_empty());
+    assert_eq!(s.net.ble_view(), Some(BleView::default()));
+    let end = s.net.ble_deadline().unwrap();
+    assert!(end > now);
+    s.net.recover_ble(end, [id].into_iter());
+    assert!(scan.load(Ordering::Acquire));
+    assert!(s.net.has_ble_hint(id));
+    let resume = s.net.ble_deadline().unwrap();
+    assert!(resume > end);
+    s.net.recover_ble(resume, [id].into_iter());
+    let second = next_ble_start(&mut s, resume);
+    s.net.browse_ble(true).unwrap();
+    assert!(second.load(Ordering::Acquire));
+    assert!(!s.net.apply_ble_found(&second, found));
+    assert!(!s
+        .net
+        .apply_ble_status(&second, BleStatus::Interrupted, resume));
+    s.net.recover_ble(resume, [id].into_iter());
+    assert!(s.net.ble_deadline().is_none());
+    assert!(!s.net.has_ble_hint(id));
+    assert_eq!(s.net.ble_view().unwrap().scan_id, 1);
+    assert_eq!(s.net.ble_view().unwrap().scan, BleStatus::Starting);
+    let foreground = s.net.ble_browse.clone().unwrap();
+    s.net.recover_ble(resume, std::iter::empty());
+    assert!(!foreground.load(Ordering::Acquire));
+    s.net.browse_ble(false).unwrap();
+    s.net.recover_ble(resume, [id].into_iter());
+    s.net.detach_ble();
+    assert!(s.net.ble_deadline().is_none());
+    assert!(s.net.ble_view().is_none());
+}
+
+#[test]
+fn one_recovery_scan_serves_multiple_peers_without_reusing_another_saved_radio() {
+    let mut side = Side::new(loopback());
+    let radio = crate::testkit::FakeBle::new();
+    side.net.attach_ble(radio.transport("local"));
+    let (known, offline_a, offline_b, busy) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+    for (peer, id) in [
+        (known, "known"),
+        (offline_a, "a"),
+        (offline_b, "b"),
+        (busy, "busy"),
+    ] {
+        side.net
+            .restore_addresses(peer, &[format!("last:ble://{id}")]);
+    }
+    let eligible = || [known, offline_a, offline_b].into_iter();
+    let mut now = Instant::now();
+    for rotated in [offline_a, offline_b] {
+        side.net.recover_ble(now, eligible());
+        let scan = next_ble_start(&mut side, now);
+        side.net.apply_ble_status(&scan, BleStatus::Active, now);
+        for id in ["busy", "new", "known", "new", "invalid id"] {
+            side.net.apply_ble_found(
+                &scan,
+                BleCandidate {
+                    id: id.into(),
+                    name: "same name".into(),
+                    rssi: Some(-40),
+                },
+            );
+        }
+        let at = side.net.ble_deadline().unwrap();
+        side.net.recover_ble(at, eligible());
+        assert_eq!(
+            side.net.recovery.hints,
+            BTreeMap::from([(known, "known".into()), (rotated, "new".into()),])
+        );
+        assert_eq!(side.net.persisted_addresses(offline_a), ["last:ble://a"]);
+        assert_eq!(side.net.persisted_addresses(offline_b), ["last:ble://b"]);
+        now = side.net.ble_deadline().unwrap();
+    }
+}
+
+#[test]
+fn interrupted_recovery_waits_before_retrying_and_respects_permission_denial() {
+    let mut side = Side::new(loopback());
+    let id = [1; 32];
+    side.net.restore_addresses(id, &["last:ble://old".into()]);
+    side.net
+        .attach_ble(crate::testkit::FakeBle::new().transport("local"));
+    let now = Instant::now();
+    side.net.recover_ble(now, [id].into_iter());
+    let scan = next_ble_start(&mut side, now);
+    side.net
+        .apply_ble_status(&scan, BleStatus::Interrupted, now);
+    let at = side.net.ble_deadline().unwrap();
+    assert!(at > now);
+    side.net.recover_ble(now, [id].into_iter());
+    assert_eq!(side.net.ble_deadline(), Some(at));
+    side.net.recover_ble(at, [id].into_iter());
+    let retry = next_ble_start(&mut side, at);
+    side.net
+        .apply_ble_status(&retry, BleStatus::PermissionDenied, at);
+    side.net
+        .recover_ble(at + Duration::from_secs(60), [id].into_iter());
+    assert!(side.net.ble_deadline().is_none());
+    while let Some(event) = next_net(&side.rx, Duration::from_millis(80)) {
+        assert!(matches!(event, NetEvent::BleStatus(token, _) if token.load(Ordering::Acquire)));
+    }
+}
+
+#[test]
+fn interrupted_advertising_recovers_only_while_still_listening() {
+    let mut s = Side::new(loopback());
+    s.net
+        .attach_ble(crate::testkit::FakeBle::new().transport("radio"));
+    let addr = s.listen();
+    let now = Instant::now();
+    let apply = |s: &mut Side, now| {
+        let token = next_ble_start(s, now);
+        assert!(s.net.apply_ble_status(&token, BleStatus::Active, now));
+        assert!(s.net.apply_ble_status(&token, BleStatus::Interrupted, now));
+        assert!(token.load(Ordering::Acquire));
+        s.net.ble_deadline().unwrap()
+    };
+    let at = apply(&mut s, now);
+    assert!(at > now);
+    s.net.recover_ble(now, std::iter::empty());
+    assert!(s.net.ble_advert.is_none());
+    s.net.recover_ble(at, std::iter::empty());
+    assert_eq!(s.net.listening_port(), Some(addr.port()));
+    let next = apply(&mut s, at);
+    s.net.set_listening(false, 0).unwrap();
+    s.net.recover_ble(next, std::iter::empty());
+    assert!(s.net.ble_advert.is_none());
+    assert!(s.net.ble_deadline().is_none());
 }
 
 #[test]
@@ -1700,7 +1898,9 @@ fn disabling_ble_closes_pending_channels_and_does_not_disturb_tcp() {
     assert!(link.is_closed());
     assert!(side.net.ble_view().is_none());
     assert!(!side.net.has_control_route(peer));
-    assert!(!side.net.apply_ble_status(&token, BleStatus::Active));
+    assert!(!side
+        .net
+        .apply_ble_status(&token, BleStatus::Active, Instant::now()));
     assert!(side.net.browse_ble(true).is_err());
     let (pipe, _other, _handle) = crate::testkit::pipe_pair(Default::default());
     assert!(ble_control_io(&old, Box::new(pipe), LinkRole::ControlClient).is_err());
@@ -1745,7 +1945,7 @@ fn ble_role_failures_are_retryable_without_rebinding_tcp() {
         let Some(NetEvent::BleStatus(token, status)) = next_net(&s.rx, WAIT) else {
             panic!("missing BLE status");
         };
-        assert!(s.net.apply_ble_status(&token, status));
+        assert!(s.net.apply_ble_status(&token, status, Instant::now()));
     };
     let addr = s.listen();
     s.net.browse_ble(true).unwrap();

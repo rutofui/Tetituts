@@ -467,6 +467,98 @@ fn a_pairing_sas_and_tls_run_on_channel_zero_without_any_ip_address() {
     );
 }
 
+#[test]
+fn a_returning_bluetooth_peer_wakes_a_long_retry_without_reopening_the_picker() {
+    let radio = FakeBle::new();
+    let remote = peer("receiver", &radio);
+    let local = TestPeer::start(
+        PeerOpts::new("central")
+            .ble(radio.transport("central"))
+            .tuning(|t| {
+                t.bluetooth_control_only = true;
+                t.backoff.min = Duration::from_secs(60);
+                t.backoff.max = t.backoff.min;
+            }),
+    );
+    let id = ble_candidate_id(&local, "receiver");
+    pair_ble(&remote, &local, &id, all_perms(), all_perms(), false, true);
+    wait_session(&local, &remote);
+    local.call_ok(Cmd::BrowseBle(false));
+    let before = local.store.peers();
+    remote.call_ok(Cmd::SetListening(false));
+    radio.cut_all();
+    local.expect_state("offline during the outage", |s| {
+        s.peers.iter().any(|p| p.id == remote.id && !p.online)
+    });
+    // Normal backoff is longer than the entire test. Only an advertisement
+    // received by background discovery can make this attempt happen early.
+    remote.call_ok(Cmd::SetListening(true));
+    wait_session(&local, &remote);
+    assert_eq!(local.store.peers(), before);
+    assert!(local.state().candidates.is_empty());
+    assert_eq!(
+        local.peer_view(remote.id).unwrap().route.unwrap().kind,
+        RouteKind::Ble
+    );
+}
+
+#[test]
+fn bluetooth_recovery_after_restart_authenticates_a_rotated_id_and_keeps_access() {
+    use tetituts::identity::Identity;
+    let radio = FakeBle::new();
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let start = |name: &str, identity: &Identity| {
+        PeerOpts::new(name)
+            .identity(clone_identity(identity))
+            .ble(radio.transport(name))
+            .tuning(|t| {
+                t.backoff.min = Duration::from_secs(60);
+                t.backoff.max = t.backoff.min;
+            })
+    };
+    let client = TestPeer::start(start("client", &a));
+    let server = TestPeer::start(start("previous name", &b));
+    let old = ble_candidate_id(&client, "previous name");
+    pair_ble(
+        &server,
+        &client,
+        &old,
+        Perms::default(),
+        all_perms(),
+        false,
+        true,
+    );
+    wait_session(&client, &server);
+    let client_profile = client.store.persisted();
+    let server_profile = server.store.persisted();
+    client.shutdown();
+    server.shutdown();
+
+    // New radios have new IDs. A same-named computer isn't the paired one.
+    let unrelated = peer("previous name", &radio);
+    let server = TestPeer::start(start("renamed", &b).persisted(server_profile));
+    let client = TestPeer::start(start("client", &a).persisted(client_profile.clone()));
+    let state = client
+        .wait_state(
+            |s| s.peers.iter().any(|p| p.id == server.id && p.online),
+            SLOW_WAIT,
+        )
+        .expect("the saved identity should reconnect despite a stale radio ID");
+    server.wait_online(&client);
+    assert!(state.candidates.is_empty());
+    assert_eq!(state.peers.len(), 1);
+    assert_eq!(state.peers[0].route.unwrap().kind, RouteKind::Ble);
+    let saved = client.store.peers();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, server.id);
+    assert_eq!(saved[0].perms, client_profile.peers[0].perms);
+    assert_eq!(saved[0].addresses.len(), 1);
+    assert!(saved[0].addresses[0].starts_with("last:ble://"));
+    assert_ne!(saved[0].addresses, [format!("last:ble://{old}")]);
+    assert!(unrelated.state().peers.is_empty());
+}
+
 // ================================================================== b. lease dan input urut
 
 #[test]

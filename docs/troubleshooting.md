@@ -457,7 +457,9 @@ Turn on Bluetooth in the system and in **Settings → Advanced** on both compute
 
 ### Bluetooth stopped working
 
-Turn the adapter back on or plug it in. Select **Retry incoming connections** on the computer you want to find and **Find computers** on the other one. Pairings are kept. Turning off Bluetooth in Tetituts closes Bluetooth connections and keeps the pairings.
+If the computers moved apart, bring them back within range and leave Tetituts open on both. On the computer that started the Bluetooth connection, check **Connect automatically** in **Devices → Connection and keyboard**. After a failed connection, Tetituts searches briefly in the background and retries when the paired computer returns. You can leave **Connect a computer** closed. If you selected **Disconnect**, select **Reconnect** to resume.
+
+If the adapter was off, turn it back on or plug it in. If Bluetooth still shows an error, select **Retry incoming connections** on the receiving computer and **Find computers** on the other one. Turning off Bluetooth in Tetituts closes Bluetooth connections and keeps the pairings.
 
 ### The pointer lags over Bluetooth
 

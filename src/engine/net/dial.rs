@@ -337,8 +337,13 @@ impl Net {
     pub fn dial_control(&mut self, peer: DeviceId) -> Option<DialAttempt> {
         let mut order = self.control_targets(peer);
         if self.ble.is_some() {
-            // Coba kandidat BLE yang belum tercatat sesudah rute IP. Sertifikat
-            // tetap dipaku ke peer, termasuk saat pengenal BLE berubah.
+            // Try a fresh radio endpoint before a stale address, still after
+            // IP routes. DialCx::control verifies the original peer on each.
+            if let Some(id) = self.recovery.hints.remove(&peer) {
+                let target = RouteTarget::Ble(id);
+                order.retain(|(t, _)| t != &target);
+                order.insert(0, (target, RouteSource::Ble));
+            }
             let candidates = self
                 .ble_cands
                 .iter()
