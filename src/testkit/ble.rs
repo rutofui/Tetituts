@@ -23,6 +23,8 @@ pub struct PipeOpts {
     pub mtu: usize,
     /// Byte/detik per arah (`None` = tak terbatas).
     pub rate_bytes_per_sec: Option<u64>,
+    /// Fixed latency added to every message.
+    pub delay: Duration,
     /// Tunda acak tambahan `0..=jitter` per pesan (urutan tetap terjaga).
     pub jitter: Option<Duration>,
     /// Maks pesan antri per arah; penuh -> `try_send` `WouldBlock`.
@@ -38,6 +40,7 @@ impl Default for PipeOpts {
         Self {
             mtu: 185,
             rate_bytes_per_sec: None,
+            delay: Duration::ZERO,
             jitter: None,
             depth: 64,
             seed: 1,
@@ -291,6 +294,7 @@ impl MessagePipe for MemPipe {
                 ready = start + ser;
                 st.dirs[side].next_free = Some(ready);
             }
+            ready += self.core.opts.delay;
             if let Some(j) = self.core.opts.jitter.filter(|j| !j.is_zero()) {
                 let r = st.rand() % (j.as_nanos() as u64 + 1);
                 ready += Duration::from_nanos(r);
