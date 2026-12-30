@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ### Fixed
 - **Bluetooth reconnection.** With **Connect automatically** on, Tetituts looks for a previously connected Bluetooth computer when it comes back within range. The saved pairing also works after a change of Bluetooth address. A manual disconnect stays in effect until you reconnect or restart Tetituts.
+- **Control on a busy computer.** The parts of Tetituts that carry input now run at a higher priority on Windows and macOS, so an app that fills the processor is less likely to end control or drop the connection. If a control request still goes unanswered, the last error says so. It used to read “protocol violation”.
 - **Repeated Bluetooth attempts.** When only one computer has **Connect automatically** on, it waits longer after each refused backup connection. It used to try again every few seconds.
 
 ### Security

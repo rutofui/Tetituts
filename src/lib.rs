@@ -15,6 +15,7 @@ pub mod layout_doc;
 pub mod layout_sync;
 pub mod lease;
 pub mod ports;
+pub mod priority;
 pub mod proto;
 pub mod router;
 pub mod routes;

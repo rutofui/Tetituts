@@ -122,6 +122,10 @@ If the active connection fails, Tetituts can use a working standby immediately a
 
 Update both computers to keep several connections open together. With an older version, Tetituts can still reconnect through another saved address and check for a faster IP connection while using Bluetooth.
 
+### The last error says a control request wasn’t answered in time
+
+The connection was working, but one of the computers was too busy to confirm control. Tetituts returns the mouse and keyboard to their own computer and reconnects. If it happens often, look for an app that keeps the processor full on either computer.
+
 ### Tetituts couldn’t confirm a connection change
 
 Tetituts checks the connection after five seconds without an answer. Check both computers before you reconnect or disconnect again.

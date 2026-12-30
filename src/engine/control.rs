@@ -624,13 +624,12 @@ impl Control {
         ctl.router.set_edge_hold(edge_hold);
         let source_caps = ctl.source_caps;
         let tgt = Tgt::new(sink, local_monitors, ev, latency, timings, ctl_tx);
-        let t_ctl = std::thread::Builder::new()
-            .name("tetituts-ctl".into())
-            .spawn(move || ctl_main(ctl, ctl_rx, controller_input))?;
-        let t_tgt = match std::thread::Builder::new()
-            .name("tetituts-tgt".into())
-            .spawn(move || tgt_main(tgt, tgt_rx, target_input))
-        {
+        let t_ctl = crate::priority::spawn("tetituts-ctl", move || {
+            ctl_main(ctl, ctl_rx, controller_input)
+        })?;
+        let t_tgt = match crate::priority::spawn("tetituts-tgt", move || {
+            tgt_main(tgt, tgt_rx, target_input)
+        }) {
             Ok(t) => t,
             Err(e) => {
                 handle.controller(CtlCmd::Shutdown);

@@ -853,9 +853,10 @@ impl InputSource for Source {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (t_state, t_signal) = (Arc::clone(&state), Arc::clone(&signal));
-        let handle = std::thread::Builder::new()
-            .name("tetituts-capture".into())
-            .spawn(move || run(t_state, events, cmd_rx, ready_tx, t_signal))?;
+        // Windows removes a low-level hook that answers too slowly.
+        let handle = tetituts::priority::spawn("tetituts-capture", move || {
+            run(t_state, events, cmd_rx, ready_tx, t_signal)
+        })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Box::new(Control {
                 state,

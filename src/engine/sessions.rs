@@ -886,5 +886,8 @@ pub(super) fn close_error(why: &CloseWhy) -> Option<String> {
         CloseWhy::Transport(kind) => Some(format!("connection dropped ({kind:?})")),
         CloseWhy::HelloTimeout => Some("the other computer did not send a Hello message".into()),
         CloseWhy::Protocol(_) => Some("protocol violation".into()),
+        CloseWhy::LeaseTimeout => {
+            Some("the other computer did not answer a control request in time".into())
+        }
     }
 }

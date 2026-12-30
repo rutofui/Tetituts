@@ -653,9 +653,7 @@ impl Mux {
             write_interest: false,
             closed_sent: false,
         };
-        std::thread::Builder::new()
-            .name("tetituts-mux".into())
-            .spawn(move || run(engine, poll))?;
+        crate::priority::spawn("tetituts-mux", move || run(engine, poll))?;
         Ok((
             MuxHandle {
                 inner: Arc::new(HandleInner { shared, binding }),

@@ -311,9 +311,7 @@ pub fn start_with(
                 ev.send(Ev::CallsClosed);
             })?;
     }
-    std::thread::Builder::new()
-        .name("tetituts-engine".into())
-        .spawn(move || engine.run())?;
+    crate::priority::spawn("tetituts-engine", move || engine.run())?;
     Ok((handle, out_rx))
 }
 

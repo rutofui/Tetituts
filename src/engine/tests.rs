@@ -1167,6 +1167,11 @@ fn closing_reasons_have_short_private_free_text() {
     assert_eq!(close_error(&CloseWhy::Local), None);
     assert_eq!(close_error(&CloseWhy::PeerBye(ByeReason::Duplicate)), None);
     assert!(close_error(&CloseWhy::HelloTimeout).is_some());
+    // A slow answer is not the other computer misbehaving.
+    assert_ne!(
+        close_error(&CloseWhy::LeaseTimeout),
+        close_error(&CloseWhy::Protocol("frame before Hello"))
+    );
     assert!(close_error(&CloseWhy::Transport(io::ErrorKind::TimedOut))
         .unwrap()
         .contains("TimedOut"));

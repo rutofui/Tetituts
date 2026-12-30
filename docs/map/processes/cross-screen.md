@@ -2,8 +2,8 @@
 type: process
 universe: live
 status: verified
-verified_on: 2026-12-29
-revision: b0002b8
+verified_on: 2026-12-30
+revision: main
 consumes: [../objects/control/layout-doc.md, ../objects/control/adapters.md, ../objects/connections/live-session.md]
 produces: [../objects/control/router.md, ../objects/desktop/app-state.md]
 ---
@@ -20,7 +20,7 @@ A user can move away from the edge or hold a key while the request is pending. T
 
 ## Steps
 
-1. [`on_captured`](../../../src/engine/control/controller/capture.rs#L338) handles source events. The controller drains queued inputs through [`settle`](../../../src/engine/control/controller.rs#L639).
+1. [`on_captured`](../../../src/engine/control/controller/capture.rs#L336) handles source events. The controller drains queued inputs through [`settle`](../../../src/engine/control/controller.rs#L639).
 2. For observed motion, [`try_cross_observe`](../../../src/router.rs#L1271) selects a destination and checks outward movement and held controls. Barrier activations enter via [`on_activated`](../../../src/router.rs#L1648).
 3. [`launch_focus`](../../../src/router/switching.rs#L64) starts a request. The controller executes [`RequestLease`](../../../src/engine/control/controller.rs#L752) for the destination.
 4. [`on_lease`](../../../src/router/switching.rs#L300) matches the reply to the pending request. A grant can enter remote focus, while a denial fails the switch. [`cancel_departed_edge`](../../../src/router.rs#L1121) handles an early departure.

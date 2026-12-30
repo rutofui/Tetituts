@@ -163,7 +163,7 @@ impl Engine {
                 }
                 match fault {
                     LinkFault::Redial => {
-                        self.end_session(peer, None, CloseWhy::Protocol("lease"));
+                        self.end_session(peer, None, CloseWhy::LeaseTimeout);
                     }
                     LinkFault::Overflow => {
                         self.notice(
