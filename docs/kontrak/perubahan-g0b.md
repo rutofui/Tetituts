@@ -490,3 +490,10 @@ For an accepted `pairing_confirm`, `before` carries the six saved permission fla
 - **K-4.** `Settings.theme` is `"system"`, `"light"` or `"dark"`. It defaults to `"system"` and is omitted from JSON while it has that value, so existing `settings.json` files and IPC fixtures stay byte-identical. An earlier version ignores the field and follows the system.
 - **K-5.** `settings_set` accepts `theme` with the reviewed `before` value, like the other fields. A stale value returns `settings_conflict` without saving. The desktop applies the saved value to its windows, title bars and menus. It never leaves this computer.
 - **Desktop.** `help_text` takes no arguments and returns the troubleshooting guide that was built into the app. It reads no file, profile or network and is available to the main window only.
+
+## Idle sleep, 2026-12-30
+
+- **K-3.** `PowerHint` adds `hold_awake`, with a default that holds nothing. `hold_active` no longer blocks idle sleep on Windows and Linux. macOS never did, so all three platforms now follow the same rule for a connected computer that nobody uses.
+- The engine holds `hold_awake` while a session is open and at least one of two things is true. A transfer is being prepared, moved or saved, or input crossed any session within the last ten minutes. Both directions count, because the controlling computer captures its own mouse and keyboard. Offers, conflicts and suspended transfers do not count.
+- A lease alone does not count. With a shared pointer every follower holds one for as long as the computers are connected.
+- `PeerView.last_error` reports an unanswered control request as such. It used to read “protocol violation”. The wire format and IPC payloads are unchanged.

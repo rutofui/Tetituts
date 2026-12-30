@@ -1,19 +1,21 @@
-//! Penjaga aktivitas (power request).
+//! Power guards for Windows.
 //!
-//! KONSTRUKTOR BEKU: `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
-//! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! FROZEN CONSTRUCTOR: `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
+//! Changing this signature needs the contract change process.
 //!
-//! Keputusan (kecocokan-port.md 3.3, kolom win): `PowerCreateRequest` + `PowerSetRequest(
-//! PowerRequestSystemRequired)`, berbasis handle sehingga bebas utas (`SetThreadExecutionState`
-//! terikat utas dan `Drop` bisa berjalan di utas lain). Layar tidak ditahan (setara mac:
-//! `PreventUserIdleSystemSleep`). Drop = `PowerClearRequest` + `CloseHandle`. Bila pembuatan gagal,
-//! penjaga kosong (tanpa efek) dikembalikan: petunjuk daya tidak boleh menggagalkan kontrol.
-//! K70-69: `Guard::new` mematikan throttling daya proses (EcoQoS, `ProcessPowerThrottling`
-//! dengan `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` dan `StateMask = 0`) sekali per pembuatan
-//! agar timer jendela tersembunyi tidak ditunda. Dipilih di `new` (bukan saat hold) karena
-//! efeknya level proses dan idempoten. Kegagalan (Windows lama) diabaikan.
+//! `hold_awake` uses `PowerCreateRequest` and `PowerSetRequest(PowerRequestSystemRequired)`
+//! (kecocokan-port.md 3.3). The request belongs to a handle, so any thread may drop it, unlike
+//! `SetThreadExecutionState`. The display may still turn off. Dropping it calls
+//! `PowerClearRequest` and `CloseHandle`. A request that cannot be created yields an empty
+//! guard, because a power hint must never stop control.
 //!
-//! Gerbang `lib.rs` agar tes murni jalan di host: `#[cfg(any(windows, test))] pub mod power;`.
+//! `hold_active` holds nothing. K70-69: `Guard::new` already turns off power throttling for the
+//! process (EcoQoS, `ProcessPowerThrottling` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` and
+//! `StateMask = 0`), so timers of the hidden window are not delayed. It belongs in `new` because it
+//! is idempotent and covers the whole process. Older Windows versions refuse it, which is ignored.
+//!
+//! `lib.rs` gates this module so that the pure tests run on any host:
+//! `#[cfg(any(windows, test))] pub mod power;`.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use crate::AdapterOpts;
@@ -127,7 +129,11 @@ mod sys {
 
 #[cfg(windows)]
 impl PowerHint for Guard {
-    fn hold_active(&self, reason: &str) -> Box<dyn Send> {
+    fn hold_active(&self, _reason: &str) -> Box<dyn Send> {
+        Box::new(())
+    }
+
+    fn hold_awake(&self, reason: &str) -> Box<dyn Send> {
         let mut text = reason_text(&self.profile, reason);
         match sys::Hold::acquire(&mut text) {
             Some(h) => Box::new(h),
@@ -158,6 +164,14 @@ mod tests {
         let v = reason_text("", &long);
         assert!(v.len() <= MAX_REASON + 1);
         assert!(String::from_utf16(&v[..v.len() - 1]).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_grants_an_awake_request_that_any_thread_can_drop() {
+        let mut text = reason_text("test", "awake request");
+        let held = sys::Hold::acquire(&mut text).expect("power request");
+        std::thread::spawn(move || drop(held)).join().unwrap();
     }
 
     #[test]

@@ -1180,6 +1180,26 @@ fn closing_reasons_have_short_private_free_text() {
 }
 
 #[test]
+fn only_recent_input_or_a_moving_transfer_keeps_the_computer_awake() {
+    use super::capabilities::in_use;
+    use api::TransferState::*;
+    let none = || std::iter::empty();
+    assert!(!in_use(None, none()), "a connection alone is not use");
+    assert!(in_use(Some(Duration::ZERO), none()));
+    assert!(in_use(
+        Some(AWAKE_AFTER_INPUT - Duration::from_secs(1)),
+        none()
+    ));
+    assert!(!in_use(Some(AWAKE_AFTER_INPUT), none()));
+    for moving in [Preparing, Accepted, Running, Verified] {
+        assert!(in_use(None, [Queued, moving].iter()));
+    }
+    let conflict = Conflict { entries: vec![] };
+    let waiting = [Queued, Offered, Suspended, conflict, Cancelled, Declined];
+    assert!(!in_use(None, waiting.iter()));
+}
+
+#[test]
 fn listener_can_stop_while_the_actor_queue_is_full() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (ev, rx) = EvTx::channel();

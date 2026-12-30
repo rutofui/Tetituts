@@ -538,6 +538,10 @@ pub(crate) const PENDING_TTL: Duration = Duration::from_secs(600);
 pub(crate) const OS_PERM_POLL: Duration = Duration::from_secs(2);
 /// Selang `SharingHooks::tick` selagi ada sesi hidup.
 pub(crate) const HOOK_TICK: Duration = Duration::from_millis(250);
+/// How long remote input keeps this computer awake. The OS cannot be relied on to
+/// count it, since the controlling computer captures its own mouse and keyboard.
+/// A shared pointer holds its leases all day, so a lease alone means nothing here.
+pub(crate) const AWAKE_AFTER_INPUT: Duration = Duration::from_secs(10 * 60);
 
 /// Seluruh state aktor kecuali kait.
 pub(crate) struct Core {
@@ -570,8 +574,12 @@ pub(crate) struct Core {
     pub _session: Box<dyn SessionWatch>,
     pub permissions: Box<dyn OsPermissions>,
     pub power: Box<dyn PowerHint>,
-    /// Penjaga aktivitas OS: dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
+    /// Keeps the app responsive while a session is open or a lease is active.
     pub power_guard: Option<Box<dyn Send>>,
+    /// Blocks idle sleep while remote input or a transfer uses this computer.
+    pub awake_guard: Option<Box<dyn Send>>,
+    /// Last time input crossed a session in either direction.
+    pub input_at: Option<Instant>,
     pub local_monitors: Vec<crate::proto::MonitorInfo>,
     pub focus: FocusView,
     pending_focus_request: Option<u64>,
@@ -975,6 +983,7 @@ impl Engine {
             self.core.last_hook_tick = Some(now);
             self.call_hooks(|h, cx| h.tick(cx, now));
         }
+        self.update_awake_guard(now);
         if self.core.peers_dirty {
             self.core.peers_dirty = false;
             self.sync_metadata();

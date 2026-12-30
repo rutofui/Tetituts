@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 ### Added
 - **Automatic route selection.** Paired computers can keep LAN, Tailscale and Bluetooth connected at the same time. Tetituts compares response time, variation and missed replies, and switches to a better connection when it is safe. **Devices** shows the active route and any connections on standby.
 
+### Changed
+- **Sleep while connected.** On Windows and Linux, a connection alone no longer keeps the computer awake. It stays awake while files are moving and for ten minutes after remote mouse or keyboard input, then follows its own sleep settings. Macs already did this.
+
 ### Fixed
 - **Bluetooth reconnection.** With **Connect automatically** on, Tetituts looks for a previously connected Bluetooth computer when it comes back within range. The saved pairing also works after a change of Bluetooth address. A manual disconnect stays in effect until you reconnect or restart Tetituts.
 - **Control on a busy computer.** The parts of Tetituts that carry input now run at a higher priority on Windows and macOS, so an app that fills the processor is less likely to end control or drop the connection. If a control request still goes unanswered, the last error says so. It used to read “protocol violation”.

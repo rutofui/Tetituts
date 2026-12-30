@@ -3,8 +3,8 @@ type: object
 cluster: control
 universe: live
 status: verified
-verified_on: 2026-12-29
-revision: b0002b8
+verified_on: 2026-12-30
+revision: main
 entity: src/ports.rs
 ---
 
@@ -18,7 +18,7 @@ The engine can use the same operations on several desktops, including when a bac
 
 ## Shape
 
-- [`Adapters`](../../../../src/ports.rs#L704) bundles capture, injection, displays, clipboard, session state, OS permissions, power and an optional Bluetooth transport.
+- [`Adapters`](../../../../src/ports.rs#L712) bundles capture, injection, displays, clipboard, session state, OS permissions, power and an optional Bluetooth transport.
 - [`os_adapters`](../../../../desktop/src/runtime.rs#L446) selects the platform implementation. [`ble_transport`](../../../../desktop/src/runtime.rs#L507) handles Bluetooth separately.
 
 ## Connected to
@@ -36,4 +36,4 @@ Desktop startup selects the adapters. The engine derives advertised support thro
 
 ## See
 
-[src/ports.rs:704](../../../../src/ports.rs#L704) · [Adapter construction test](../../../../desktop/src/runtime.rs#L1124)
+[src/ports.rs:712](../../../../src/ports.rs#L712) · [Adapter construction test](../../../../desktop/src/runtime.rs#L1124)

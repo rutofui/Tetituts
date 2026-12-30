@@ -668,8 +668,16 @@ pub trait OsPermissions: Send {
 }
 
 pub trait PowerHint: Send {
-    /// Penjaga aktivitas; dilepas saat di-drop.
+    /// Keep the app responsive while a computer is connected. Never blocks idle
+    /// sleep, since a connection can stay open for days. Dropping it ends the hold.
     fn hold_active(&self, reason: &str) -> Box<dyn Send>;
+
+    /// Keep the system from going to sleep on its own while remote input or a file
+    /// transfer is using this computer. Sleep that the user asks for still works.
+    /// The default holds nothing. Dropping it ends the hold.
+    fn hold_awake(&self, _reason: &str) -> Box<dyn Send> {
+        Box::new(())
+    }
 }
 
 // ---------------------------------------------------------------- BLE

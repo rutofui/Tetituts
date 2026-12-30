@@ -2,8 +2,8 @@
 type: process
 universe: live
 status: verified
-verified_on: 2026-12-29
-revision: b0002b8
+verified_on: 2026-12-30
+revision: main
 consumes: [../objects/desktop/engine-command.md]
 produces: [../objects/desktop/app-state.md]
 ---
@@ -21,7 +21,7 @@ The initial snapshot request and the live event stream can finish in either orde
 ## Steps
 
 1. For example, [`set_listening`](../../../desktop/src/cmd_state.rs#L45) submits a request. [`handle_call`](../../../src/engine/commands.rs#L8) routes it and sends a reply independently of snapshot delivery.
-2. The actor calls [`maybe_snapshot`](../../../src/engine/snapshots.rs#L142) from its [event loop](../../../src/engine/mod.rs#L814). It builds and sends a state event when due.
+2. The actor calls [`maybe_snapshot`](../../../src/engine/snapshots.rs#L142) from its [event loop](../../../src/engine/mod.rs#L820). It builds and sends a state event when due.
 3. The [event bridge](../../../desktop/src/runtime.rs#L90) passes the view to [`publish_state`](../../../desktop/src/app_rt.rs#L216). It preserves newer cached settings, updates the cache and emits the state payload.
 4. On startup, [`start`](../../../desktop/ui/lib/state.js#L28) subscribes before requesting [`app_state`](../../../desktop/src/cmd_state.rs#L25). It discards a late initial value after an event. The [app subscriber](../../../desktop/ui/app.js#L410) updates the mounted panels.
 

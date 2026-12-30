@@ -1204,6 +1204,40 @@ fn cross_screen_drag_reconnects_to_the_original_folder_without_a_second_prompt()
 }
 
 #[test]
+fn a_moving_transfer_keeps_both_computers_awake_until_it_ends() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let power = [CountingPower::default(), CountingPower::default()];
+    let start =
+        |name, i: usize| TestPeer::start(PeerOpts::new(name).sharing().power(power[i].clone()));
+    let (a, b) = (start("source", 0), start("target", 1));
+    let relay = TcpRelay::in_front_of(&b);
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            via: Some(relay.endpoint()),
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: false,
+        },
+    );
+    wait_session(&a, &b);
+    let awake = || [&power[0], &power[1]].map(|p| p.awake.load(SeqCst));
+    let scratch = TempDir::new("awake");
+    let src = write_file(scratch.path(), "large.bin", 4 * MIB, 5);
+    relay.throttle(Some(1_000_000));
+    let offer = send(&a, b.id, &[src]);
+    // An offer that waits for a person does not count.
+    b.expect_sharing("offer", |v| v.transfers.iter().any(offered));
+    assert!(poll_until(WAIT, || awake() == [0, 0]), "{:?}", awake());
+    answer(&b, offer, true);
+    assert!(poll_until(WAIT, || awake() == [1, 1]), "{:?}", awake());
+    relay.throttle(None);
+    wait_done(&b, offer);
+    assert!(poll_until(WAIT, || awake() == [0, 0]), "{:?}", awake());
+}
+
+#[test]
 fn edge_send_needs_only_directional_file_permissions_for_a_folder() {
     use tetituts::engine::api::FileOptions;
     let a = TestPeer::start(PeerOpts::new("source").sharing());
