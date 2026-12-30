@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ## [Unreleased]
 
+## [0.1.35-alpha] — 2026-12-30
+
 ### Added
 - **Automatic route selection.** Paired computers can keep LAN, Tailscale and Bluetooth connected at the same time. Tetituts compares response time, variation and missed replies, and switches to a better connection when it is safe. **Devices** shows the active route and any connections on standby.
 
@@ -19,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ### Security
 - **D-Bus library on Linux.** Updated `zbus` and `zvariant` to versions that fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741.
+- **System call library.** Updated `rustix` to 1.1.7, which fixes three low-severity advisories. Smaller updates to `if-addrs`, `async-io`, `plist` and `dbus-secret-service` are included too.
 
 ## [0.1.34-alpha] — 2026-12-29
 
