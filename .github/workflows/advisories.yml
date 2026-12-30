@@ -1,0 +1,56 @@
+# Compare every Cargo.lock with the RustSec advisory database. This is separate from CI because a
+# new advisory can appear without a code change. It must not fail an unrelated pull request or hold
+# back the release gate, which requires a successful CI run.
+name: Dependency advisories
+
+on:
+  push:
+    branches: [main]
+    paths: ['**/Cargo.lock', .cargo/audit.toml, .github/workflows/advisories.yml]
+  pull_request:
+    branches: [main]
+    paths: ['**/Cargo.lock', .cargo/audit.toml, .github/workflows/advisories.yml]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --fail --silent --show-error --location --output cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/cargo-audit-x86_64-unknown-linux-musl-v$VERSION.tgz"
+          echo "$SHA256  cargo-audit.tgz" | sha256sum --check
+          mkdir cargo-audit
+          tar -xzf cargo-audit.tgz -C cargo-audit --strip-components=1
+      - name: Check every lockfile
+        run: |
+          failed=0
+          while IFS= read -r lock; do
+            echo "::group::$lock"
+            "$RUNNER_TEMP/cargo-audit/cargo-audit" audit --file "$lock" || failed=1
+            echo "::endgroup::"
+          done < <(git ls-files -- 'Cargo.lock' '*/Cargo.lock')
+          exit "$failed"

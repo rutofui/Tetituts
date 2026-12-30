@@ -65,6 +65,8 @@ cargo fmt --check
 cargo fmt --check --manifest-path desktop/Cargo.toml
 ```
 
+After a dependency change, run `cargo audit --file` on each changed `Cargo.lock` from the repository root. [Dependency advisories](.github/workflows/advisories.yml) repeats this check every day. Give a reason for each entry in the [ignore list](.cargo/audit.toml).
+
 CI also runs the desktop UI with simulated devices and IPC on WebView2, WebKitGTK and macOS WebKit. The tests verify device selection, cancellation and feature availability. The executable for this check uses `--features dev-hooks`. On Linux, run `python3 -B desktop/ui-tests/wayland.py` after this build to check the WebView at 200% on a wide headless Sway display. Build again without that flag before using the app with real devices.
 
 For platform changes, run `cargo test --locked --manifest-path platform/macos/Cargo.toml -- --test-threads=1` on macOS or `cargo test --locked --manifest-path platform/windows/Cargo.toml -- --test-threads=1` on Windows. On macOS, use the development bundle for tests that need system permissions. [Desktop packaging and permissions](desktop/packaging/README.md).

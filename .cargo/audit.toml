@@ -1,0 +1,14 @@
+# Read by `cargo audit` from the repository root. See .github/workflows/advisories.yml.
+
+[advisories]
+# All three concern zbus 4.4.0 and zvariant 4.2.0, which desktop/Cargo.lock lists but no build
+# compiles. The `crypto-rust` feature of keyring 3 names its unused asynchronous backend
+# (`secret-service?/crypto-rust`), and Cargo locks such a dependency without building it. This
+# command must print "nothing to print":
+#
+#   cargo tree --manifest-path desktop/Cargo.toml --locked --all-features \
+#     --target x86_64-unknown-linux-gnu -i zbus@4.4.0
+#
+# Keep the feature, since it encrypts secrets on their way to the login keyring. Every other copy
+# is at a patched version. Remove these entries once keyring no longer locks zbus 4.
+ignore = ["RUSTSEC-2026-0724", "RUSTSEC-2026-0740", "RUSTSEC-2026-0741"]
