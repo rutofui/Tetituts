@@ -659,6 +659,51 @@ fn automatic_routes_keep_bluetooth_warm_and_return_to_a_recovered_ip_link() {
 }
 
 #[test]
+fn a_refused_backup_link_is_not_redialed_at_a_constant_rate() {
+    let radio = FakeBle::new();
+    let host = peer("host", &radio);
+    let guest = peer("guest", &radio);
+    let lan = TcpRelay::in_front_of(&host);
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            via: Some(lan.endpoint()),
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: true,
+        },
+    );
+    wait_session(&guest, &host);
+    host.call_ok(Cmd::SetPeerOptions {
+        peer: guest.id,
+        auto_connect: false,
+        swap_ctrl_cmd: false,
+    });
+    // A spare that was already up closes now. Count the attempts after that.
+    assert!(poll_until(WAIT, || radio.open_connections() == 0));
+    let next_attempt = || {
+        let before = radio.connections_made();
+        assert!(
+            poll_until(SLOW_WAIT, || radio.connections_made() > before),
+            "the guest stopped trying"
+        );
+        Instant::now()
+    };
+    next_attempt();
+    let second = next_attempt();
+    let third = next_attempt();
+    // Two refusals in a row wait at least 6 s. The host accepts each handshake
+    // before it closes the link, which used to restart the wait at 3 s.
+    assert!(
+        third - second > Duration::from_millis(5500),
+        "redialed after {:?}",
+        third - second
+    );
+    assert!(guest.peer_view(host.id).unwrap().route.is_some());
+}
+
+#[test]
 fn attaching_a_radio_does_not_advertise_ble_pacing_on_tcp() {
     let fake = FakeBle::new();
     let host = peer("host", &fake);

@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre
 
 ### Fixed
 - **Bluetooth reconnection.** With **Connect automatically** on, Tetituts looks for a previously connected Bluetooth computer when it comes back within range. The saved pairing also works after a change of Bluetooth address. A manual disconnect stays in effect until you reconnect or restart Tetituts.
+- **Repeated Bluetooth attempts.** When only one computer has **Connect automatically** on, it waits longer after each refused backup connection. It used to try again every few seconds.
 
 ### Security
 - **D-Bus library on Linux.** Updated `zbus` and `zvariant` to versions that fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741.

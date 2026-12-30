@@ -95,6 +95,20 @@ impl Retry {
         self.failures = self.failures.saturating_add(1);
         self.next = Some(now + Duration::from_secs(3 << (self.failures - 1).min(3)));
     }
+
+    /// A handshake succeeded. The failures stay until [`Retry::answered`], since
+    /// the other computer can still close the link, for example because it turned
+    /// off automatic connections. Forgetting them here would redial it forever.
+    fn connected(&mut self) {
+        self.pending = None;
+        self.next = None;
+        self.legacy = None;
+    }
+
+    /// The other computer answered a keepalive on the spare link.
+    fn answered(&mut self) {
+        self.failures = 0;
+    }
 }
 
 struct Spare {
@@ -192,6 +206,11 @@ impl Paths {
         while i < self.spares.len() {
             let s = &mut self.spares[i];
             s.quality.sample(s.link.mux.rtt_sample());
+            if s.quality.consecutive > 0 {
+                if let Some(retry) = self.retry.get_mut(&s.kind) {
+                    retry.answered();
+                }
+            }
             let usable = (s.kind != RouteKind::Ble || ble)
                 && s.link.mux.binding().is_alive()
                 && s.requested.is_none_or(|at| now < at + SWITCH_TIMEOUT);
@@ -521,9 +540,17 @@ impl Engine {
         };
         if !self.path_allowed(peer)
             || !conn.is_standby()
-            || link.as_ref().is_some_and(BleLink::is_closed)
             || (kind == RouteKind::Ble && self.core.net.ble_view().is_none())
         {
+            return;
+        }
+        if link.as_ref().is_some_and(BleLink::is_closed) {
+            // Only our own attempt counts. An incoming link must not cancel it.
+            if target.is_some() {
+                let now = self.now();
+                let paths = &mut self.entry_mut(peer).paths;
+                paths.retry.entry(kind).or_default().failed(now);
+            }
             return;
         }
         let Some(active) = self
@@ -569,7 +596,9 @@ impl Engine {
         // Keep a possible crossed outbound handshake until the smaller
         // initiator wins at both ends.
         if target.is_some() || self.core.id > peer {
-            paths.retry.remove(&kind);
+            if let Some(retry) = paths.retry.get_mut(&kind) {
+                retry.connected();
+            }
         }
         paths.spares.push(Spare {
             kind,
@@ -755,5 +784,22 @@ mod tests {
         assert_eq!(paths.settle_until, Some(now + SETTLE));
         assert!(legacy_upgrade(Ble, Lan) && legacy_upgrade(Ble, Tailscale));
         assert!(legacy_upgrade(Tailscale, Lan) && !legacy_upgrade(Lan, Ble));
+    }
+
+    #[test]
+    fn a_spare_link_that_never_answers_is_dialed_less_and_less_often() {
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        let mut wait = || {
+            retry.connected();
+            assert_eq!(retry.next, None);
+            retry.failed(now);
+            (retry.next.unwrap() - now).as_secs()
+        };
+        assert_eq!([wait(), wait(), wait(), wait(), wait()], [3, 6, 12, 24, 24]);
+        retry.connected();
+        retry.answered();
+        retry.failed(now);
+        assert_eq!(retry.next, Some(now + Duration::from_secs(3)));
     }
 }
