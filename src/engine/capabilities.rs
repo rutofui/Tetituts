@@ -347,7 +347,7 @@ impl Engine {
         }
     }
 
-    /// Pasang/lepas power guard menurut keadaan.
+    /// Hold or release the activity guard to match the open sessions.
     pub(super) fn update_power_guard(&mut self) {
         let want = self.core.peers.values().any(|e| e.live.is_some())
             || self.core.incoming.is_some()
@@ -362,4 +362,38 @@ impl Engine {
             _ => {}
         }
     }
+
+    /// Block idle sleep only while another computer uses this one or the reverse.
+    pub(super) fn update_awake_guard(&mut self, now: Instant) {
+        let c = &mut self.core;
+        let mut connected = false;
+        for live in c.peers.values().filter_map(|e| e.live.as_ref()) {
+            connected = true;
+            if live.mux.take_input_seen() {
+                c.input_at = Some(now);
+            }
+        }
+        let idle = c.input_at.map(|at| now.saturating_duration_since(at));
+        let transfers = c.share.iter().flat_map(|(transfers, _)| transfers);
+        let want = connected && in_use(idle, transfers.map(|t| &t.state));
+        match (want, c.awake_guard.is_some()) {
+            (true, false) => {
+                c.awake_guard = Some(c.power.hold_awake("Remote control or file transfer"));
+            }
+            (false, true) => c.awake_guard = None,
+            _ => {}
+        }
+    }
+}
+
+/// Whether idle sleep would interrupt someone. `idle` is the time since the last
+/// remote input. Offers, conflicts and suspended transfers wait for a person or a
+/// connection and continue after sleep, so they do not count.
+pub(super) fn in_use<'a>(
+    idle: Option<Duration>,
+    mut transfers: impl Iterator<Item = &'a api::TransferState>,
+) -> bool {
+    use api::TransferState::{Accepted, Preparing, Running, Verified};
+    idle.is_some_and(|d| d < AWAKE_AFTER_INPUT)
+        || transfers.any(|t| matches!(t, Preparing | Accepted | Running | Verified))
 }

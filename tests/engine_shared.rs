@@ -259,14 +259,23 @@ fn build(roles: &[Role], pairs: &[(usize, usize)]) -> Mesh {
 }
 
 fn build_with(roles: &[Role], pairs: &[(usize, usize)], edge_hold: EdgeHold) -> Mesh {
+    build_with_opts(roles, pairs, |o| PeerOpts { edge_hold, ..o })
+}
+
+fn build_with_opts(
+    roles: &[Role],
+    pairs: &[(usize, usize)],
+    mut adjust: impl FnMut(PeerOpts) -> PeerOpts,
+) -> Mesh {
     let p: Vec<TestPeer> = roles
         .iter()
         .enumerate()
         .map(|(i, &role)| {
-            TestPeer::start(PeerOpts {
-                edge_hold,
+            let base = PeerOpts {
+                edge_hold: EdgeHold::NONE,
                 ..opts(NAMES[i], role)
-            })
+            };
+            TestPeer::start(adjust(base))
         })
         .collect();
     let links: Vec<_> = pairs
@@ -508,6 +517,27 @@ fn follower_mouse_moves_the_pointer_on_the_holder() {
     assert!(never(QUIET, || !b.sink.inputs().is_empty()));
     m.expect_holder(A);
     m.clean();
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn only_input_from_another_computer_keeps_a_shared_pointer_awake() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let power = [CountingPower::default(), CountingPower::default()];
+    let mut hints = power.iter().cloned();
+    let m = build_with_opts(&[SHARED; 2], &[(A, B)], |o| o.power(hints.next().unwrap()));
+    let (a, b) = (&m.p[A], &m.p[B]);
+    let awake = || [&power[A], &power[B]].map(|p| p.awake.load(SeqCst));
+    m.settle_on_a();
+    // B holds its lease on A from now on, and A moves its own mouse.
+    motion(a, 9, 9);
+    assert!(never(QUIET, || awake() != [0, 0]), "{:?}", awake());
+    assert_eq!(power[A].active.load(SeqCst), 1);
+
+    motion(b, 30, -20);
+    assert!(poll_until(WAIT, || awake() == [1, 1]), "{:?}", awake());
+    b.shutdown();
+    assert!(poll_until(WAIT, || awake() == [0, 0]), "{:?}", awake());
 }
 
 // 3. Papan ketik mengikuti pointer, termasuk chord pengubah dan tukar Ctrl/Cmd.

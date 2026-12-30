@@ -178,6 +178,7 @@ impl Engine {
         self.core.net.shutdown();
         let mut clean = self.core.ctl.shutdown();
         self.core.power_guard = None;
+        self.core.awake_guard = None;
         let deadline = Instant::now() + JOIN_BUDGET;
         for h in pumps.into_iter().chain(self.core.hook_workers.drain(..)) {
             clean &= join_until(h, deadline);

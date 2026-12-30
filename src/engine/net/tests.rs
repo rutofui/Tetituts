@@ -715,7 +715,7 @@ fn automatic_routes_with_a_legacy_peer_upgrade_only_after_verified_ip_checks() {
 #[test]
 fn simultaneous_routes_survive_lan_then_tailnet_failure_without_a_redial() {
     use crate::engine::Engine;
-    use crate::testkit::{net::TcpRelay, FakeBle};
+    use crate::testkit::{net::TcpRelay, FakeBle, PipeOpts};
 
     let (mut a, mut b) = route_engines();
     let (client, server) = (a.core.id, b.core.id);
@@ -726,6 +726,12 @@ fn simultaneous_routes_survive_lan_then_tailnet_failure_without_a_redial() {
     let ts = SocketAddr::new("100.111.22.33".parse().unwrap(), tailnet.addr().port());
     test_remap::set(ts, tailnet.addr());
     let radio = FakeBle::new();
+    // Failover ranks the spares by one measured reply each. An instant radio
+    // would win as soon as a busy test machine held a tailnet reply for 20 ms.
+    radio.set_pipe_opts(PipeOpts {
+        delay: Duration::from_millis(100),
+        ..PipeOpts::default()
+    });
     b.core.net.attach_ble(radio.transport("server"));
     a.core.net.attach_ble(radio.transport("client"));
     a.core.net.add_manual(server, RouteTarget::Ip(lan.addr()));

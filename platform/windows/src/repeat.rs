@@ -181,34 +181,32 @@ impl Driver {
             wake: Condvar::new(),
         });
         let inner = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name("tetituts-key-repeat".into())
-            .spawn(move || {
-                let mut st = lock(&inner.state);
-                loop {
-                    if st.closed {
-                        return;
-                    }
-                    let now = Instant::now();
-                    if let Some(usage) = st.rep.due(now) {
-                        if let Err(e) = poster(usage) {
-                            st.rep.cancel_all();
-                            st.failure = Some(e);
-                        }
-                        continue;
-                    }
-                    st = match st.rep.next_deadline() {
-                        Some(at) => {
-                            inner
-                                .wake
-                                .wait_timeout(st, at.saturating_duration_since(now))
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0
-                        }
-                        None => inner.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
-                    };
+        let thread = tetituts::priority::spawn("tetituts-key-repeat", move || {
+            let mut st = lock(&inner.state);
+            loop {
+                if st.closed {
+                    return;
                 }
-            })?;
+                let now = Instant::now();
+                if let Some(usage) = st.rep.due(now) {
+                    if let Err(e) = poster(usage) {
+                        st.rep.cancel_all();
+                        st.failure = Some(e);
+                    }
+                    continue;
+                }
+                st = match st.rep.next_deadline() {
+                    Some(at) => {
+                        inner
+                            .wake
+                            .wait_timeout(st, at.saturating_duration_since(now))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    }
+                    None => inner.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+        })?;
         Ok(Driver {
             shared,
             thread: Some(thread),

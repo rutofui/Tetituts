@@ -1094,11 +1094,12 @@ impl SharingHooks for DialerProbe {
     }
 }
 
-/// `PowerHint` yang menghitung penjaga aktif (`active`, turun saat guard di-drop)
-/// dan total `hold_active` (`holds`).
+/// A `PowerHint` that counts live activity guards (`active`), live sleep guards
+/// (`awake`) and every `hold_active` call (`holds`).
 #[derive(Clone, Default)]
 pub struct CountingPower {
     pub active: Arc<AtomicUsize>,
+    pub awake: Arc<AtomicUsize>,
     pub holds: Arc<AtomicUsize>,
 }
 
@@ -1115,6 +1116,10 @@ impl PowerHint for CountingPower {
         self.holds.fetch_add(1, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);
         Box::new(CountingGuard(self.active.clone()))
+    }
+    fn hold_awake(&self, _reason: &str) -> Box<dyn Send> {
+        self.awake.fetch_add(1, Ordering::SeqCst);
+        Box::new(CountingGuard(self.awake.clone()))
     }
 }
 

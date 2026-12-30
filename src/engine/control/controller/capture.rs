@@ -248,30 +248,28 @@ impl Ctl {
         let source = self.source.clone();
         let me = self.me.clone();
         let pending = self.captured_pending.clone();
-        let spawned = std::thread::Builder::new()
-            .name("tetituts-src".into())
-            .spawn(move || {
-                let (tx, rx) = mpsc::sync_channel::<Captured>(CAPTURE_QUEUE);
-                let started = lock(&source).start_cancellable(tx, stop.clone());
-                drop(source);
-                match started {
-                    Ok(cap) if stop.load(Ordering::Acquire) => {
-                        cap.stop();
-                        let _ = me.send(CtlIn::SourceReady {
-                            gen,
-                            res: Err(io::ErrorKind::Interrupted.into()),
-                        });
-                    }
-                    Ok(cap) => match me.send(CtlIn::SourceReady { gen, res: Ok(cap) }) {
-                        Ok(()) => bridge(&rx, &stop, &me, gen, &pending),
-                        Err(mpsc::SendError(CtlIn::SourceReady { res: Ok(cap), .. })) => cap.stop(),
-                        Err(_) => unreachable!("only a successful capture start was sent"),
-                    },
-                    Err(e) => {
-                        let _ = me.send(CtlIn::SourceReady { gen, res: Err(e) });
-                    }
+        let spawned = crate::priority::spawn("tetituts-src", move || {
+            let (tx, rx) = mpsc::sync_channel::<Captured>(CAPTURE_QUEUE);
+            let started = lock(&source).start_cancellable(tx, stop.clone());
+            drop(source);
+            match started {
+                Ok(cap) if stop.load(Ordering::Acquire) => {
+                    cap.stop();
+                    let _ = me.send(CtlIn::SourceReady {
+                        gen,
+                        res: Err(io::ErrorKind::Interrupted.into()),
+                    });
                 }
-            });
+                Ok(cap) => match me.send(CtlIn::SourceReady { gen, res: Ok(cap) }) {
+                    Ok(()) => bridge(&rx, &stop, &me, gen, &pending),
+                    Err(mpsc::SendError(CtlIn::SourceReady { res: Ok(cap), .. })) => cap.stop(),
+                    Err(_) => unreachable!("only a successful capture start was sent"),
+                },
+                Err(e) => {
+                    let _ = me.send(CtlIn::SourceReady { gen, res: Err(e) });
+                }
+            }
+        });
         self.source_workers.retain(|worker| !worker.is_finished());
         match spawned {
             Ok(worker) => self.source_workers.push(worker),

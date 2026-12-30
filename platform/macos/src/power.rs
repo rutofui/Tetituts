@@ -7,8 +7,9 @@
 //! `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`.
 //! - Mencegah App Nap dan penundaan/penggabungan timer (aplikasi latar yang sedang dikendalikan
 //!   tetap responsif).
-//! - TIDAK menahan tidur sistem: koneksi bisa terbuka lama dan tidur memang mengakhiri lease, jadi
-//!   `NSActivityIdleSystemSleepDisabled` tidak dipakai dan tidak ada `IOPMAssertion`.
+//! - Does not block system sleep. A connection can stay open for a long time and sleep ends the
+//!   lease anyway, so `NSActivityIdleSystemSleepDisabled` and `IOPMAssertion` are not used and
+//!   `hold_awake` keeps its default, which holds nothing.
 //!
 //! `hold_active` mengembalikan token yang saat di-drop memanggil `endActivity` (boleh dari thread
 //! mana pun; `NSProcessInfo` aman-utas). Alasan aktivitas: `"tetituts:<profil>: <alasan>"`

@@ -1568,9 +1568,10 @@ impl InputSource for Source {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("tetituts-capture".into())
-            .spawn(move || run(thread_shared, events, cmd_rx, ready_tx))?;
+        // macOS turns off an event tap that answers too slowly.
+        let handle = tetituts::priority::spawn("tetituts-capture", move || {
+            run(thread_shared, events, cmd_rx, ready_tx)
+        })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Box::new(Control {
                 shared,

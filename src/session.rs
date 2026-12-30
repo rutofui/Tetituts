@@ -150,8 +150,10 @@ pub(crate) enum CloseWhy {
     /// `Hello` lawan berversi lain (nilai = versi lawan).
     VersionMismatch(u16),
     HelloTimeout,
-    /// Pelanggaran protokol sisi lawan (alasan statis, bukan isi pesan).
+    /// The other computer broke the protocol. The reason is static, never message content.
     Protocol(&'static str),
+    /// A control request stayed unanswered while the link itself was alive.
+    LeaseTimeout,
     /// Pump berhenti karena aktor memutuskan (handle mux ditutup lokal).
     Local,
 }
@@ -400,9 +402,7 @@ pub(crate) fn spawn_pump(params: PumpParams) -> io::Result<JoinHandle<()>> {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    std::thread::Builder::new()
-        .name(name)
-        .spawn(move || run_pump(params))
+    crate::priority::spawn(name, move || run_pump(params))
 }
 
 fn run_pump(p: PumpParams) {

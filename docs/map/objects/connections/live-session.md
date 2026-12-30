@@ -3,8 +3,8 @@ type: object
 cluster: connections
 universe: live
 status: verified
-verified_on: 2026-12-29
-revision: b0002b8
+verified_on: 2026-12-30
+revision: main
 entity: src/engine/mod.rs
 ---
 
@@ -18,7 +18,7 @@ A connection can exist while its first `Hello` is still pending. A late event fr
 
 ## Shape
 
-- [`LiveSession`](../../../../src/engine/mod.rs#L463) holds the generation, multiplexer, route metadata and exposure flag. [`PeerEntry`](../../../../src/engine/mod.rs#L493) keeps standby paths separately.
+- [`LiveSession`](../../../../src/engine/mod.rs#L461) holds the generation, multiplexer, route metadata and exposure flag. [`PeerEntry`](../../../../src/engine/mod.rs#L491) keeps standby paths separately.
 - [`exposed`](../../../../src/engine/sessions.rs#L30) filters for ready sessions. [`handle_session`](../../../../src/engine/sessions.rs#L426) discards events whose generation is no longer current.
 
 ## Connected to
@@ -36,4 +36,4 @@ The engine starts and retires sessions. Control workers and sharing hooks consum
 
 ## See
 
-[src/engine/mod.rs:463](../../../../src/engine/mod.rs#L463) · [Waiting for Hello](../../../../tests/engine_pairing.rs#L1759) · [Focus after recovery](../../../../tests/engine_control.rs#L419)
+[src/engine/mod.rs:461](../../../../src/engine/mod.rs#L461) · [Waiting for Hello](../../../../tests/engine_pairing.rs#L1761) · [Focus after recovery](../../../../tests/engine_control.rs#L419)

@@ -19,6 +19,7 @@ Start with the [contracts](docs/kontrak/README.md) when changing a port, an IPC 
 | Platform support | [Ports](src/ports.rs) validate capture settings. [Fallback adapters](src/ports/fallback.rs) implement unavailable capabilities. Each [platform](platform) supplies its native adapters. |
 | Engine commands and state | [The actor](src/engine/mod.rs) owns the event loop. [Commands](src/engine/commands.rs) dispatch requests, [lifecycle](src/engine/lifecycle.rs) coordinates restarts and updates, and [snapshots](src/engine/snapshots.rs) expose state. |
 | Connections | [Networking](src/engine/net.rs) manages sessions. [Listening](src/engine/net/listener.rs), [dialing](src/engine/net/dial.rs) and [pairing](src/engine/net/pair_link.rs) own their respective workers. |
+| Threads that carry input | [Priority](src/priority.rs) starts the capture, control, session and link threads above normal priority. File, discovery and connection workers stay at normal priority. |
 | Pointer and keyboard routing | [The router](src/router.rs) owns focus. [Geometry](src/router/geometry.rs) selects destinations, [switching](src/router/switching.rs) handles handoffs and [broadcast](src/router/broadcast.rs) tracks members. |
 | Display layouts | [Synchronization](src/layout_sync.rs) ranks layouts and converts them for the network. [Reconciliation](src/layout_sync/reconcile.rs) arranges devices and merges layouts from peers using the [placement rules](src/layout_sync/placement.rs). The desktop [checks each reply](desktop/ui/lib/layout-validation.js) before the editor uses it. |
 | File and clipboard sharing | [The engine](src/engine/sharing/xfer/offers.rs) checks the route, clipboard request and local folder selection. [The transfer manager](src/transfer_mgr/offers.rs) validates permissions, [manifests](src/transfer_manifest.rs) and capacity. [Data channels](src/engine/sharing/xfer/channel.rs) handle pacing and progress. [Worker results](src/engine/sharing/xfer/jobs.rs) are checked against the current session and attempt. [Clipboard progress](src/clip_sync/progress.rs) tracks network transfers. |
@@ -64,6 +65,8 @@ node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
 cargo fmt --check
 cargo fmt --check --manifest-path desktop/Cargo.toml
 ```
+
+After a dependency change, run `cargo audit --file` on each changed `Cargo.lock` from the repository root. [Dependency advisories](.github/workflows/advisories.yml) repeats this check every day. Give a reason for each entry in the [ignore list](.cargo/audit.toml).
 
 CI also runs the desktop UI with simulated devices and IPC on WebView2, WebKitGTK and macOS WebKit. The tests verify device selection, cancellation and feature availability. The executable for this check uses `--features dev-hooks`. On Linux, run `python3 -B desktop/ui-tests/wayland.py` after this build to check the WebView at 200% on a wide headless Sway display. Build again without that flag before using the app with real devices.
 

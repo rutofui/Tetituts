@@ -126,7 +126,7 @@ use crate::proto::{
 use mio::{Events, Interest, Poll, Token, Waker};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -417,6 +417,8 @@ struct Shared {
     // Sequence in the upper word, round trip in microseconds below (zero
     // for a missed reply). Polls of the same sample must not count twice.
     rtt_sample: AtomicU64,
+    // Input crossed this link in either direction since the last look.
+    input_seen: AtomicBool,
     // Only the last incomplete ClipData version and arrival time, never its text.
     clip_part: Mutex<Option<(u64, Instant)>>,
     rejected: AtomicU64,
@@ -458,6 +460,7 @@ impl Shared {
         if q.closing || q.closed {
             return Err(SendError::Closed);
         }
+        self.input_seen.store(true, Ordering::Relaxed);
         if let Some(High::Input {
             lease: tail_lease,
             input: tail,
@@ -617,6 +620,7 @@ impl Mux {
             #[cfg(test)]
             write_probe: std::sync::OnceLock::new(),
             rtt_sample: AtomicU64::new(0),
+            input_seen: AtomicBool::new(false),
             clip_part: Mutex::new(None),
             rejected: AtomicU64::new(0),
             next_stream: AtomicU32::new(0),
@@ -653,9 +657,7 @@ impl Mux {
             write_interest: false,
             closed_sent: false,
         };
-        std::thread::Builder::new()
-            .name("tetituts-mux".into())
-            .spawn(move || run(engine, poll))?;
+        crate::priority::spawn("tetituts-mux", move || run(engine, poll))?;
         Ok((
             MuxHandle {
                 inner: Arc::new(HandleInner { shared, binding }),
@@ -693,6 +695,11 @@ impl MuxHandle {
     pub(crate) fn rtt_sample(&self) -> (u32, u32) {
         let sample = self.shared().rtt_sample.load(Ordering::Relaxed);
         ((sample >> 32) as u32, sample as u32)
+    }
+
+    /// Whether input crossed this link in either direction since the last call.
+    pub(crate) fn take_input_seen(&self) -> bool {
+        self.shared().input_seen.swap(false, Ordering::Relaxed)
     }
 
     /// A standby can be older than the last active session. Allocate a new
@@ -1153,7 +1160,13 @@ impl Engine {
                 })?;
                 msg.and_then(|m| self.on_msg(m))
             }
-            Ok(_) => Some(Inbound::Frame(Frame::decode(payload)?)),
+            Ok(_) => {
+                let frame = Frame::decode(payload)?;
+                if matches!(frame, Frame::Input { .. }) {
+                    self.shared.input_seen.store(true, Ordering::Relaxed);
+                }
+                Some(Inbound::Frame(frame))
+            }
             Err(_) => return Err(invalid("Unknown tag")),
         };
         if let Some(i) = item {

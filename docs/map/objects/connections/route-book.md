@@ -3,8 +3,8 @@ type: object
 cluster: connections
 universe: live
 status: verified
-verified_on: 2026-12-29
-revision: b0002b8
+verified_on: 2026-12-30
+revision: main
 entity: src/routes.rs
 ---
 
@@ -23,7 +23,7 @@ Discovery can withdraw an address that the user also entered manually. The engin
 
 ## Connected to
 
-[`routes`](../../../../src/engine/net.rs#L731) belongs to `Net`. It feeds the dialer and [saved peer records](../connections/peer-record.md). Selection among already connected paths lives in [`Paths`](../../../../src/engine/paths.rs#L118).
+[`routes`](../../../../src/engine/net.rs#L731) belongs to `Net`. It feeds the dialer and [saved peer records](../connections/peer-record.md). Selection among already connected paths lives in [`Paths`](../../../../src/engine/paths.rs#L132).
 
 ## If you change this
 

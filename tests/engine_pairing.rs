@@ -1599,8 +1599,10 @@ fn power_guard_is_held_while_a_session_is_live_and_released_after() {
         pa.active.load(SeqCst),
         pb.active.load(SeqCst)
     );
-    // Pasang sekali per sesi, bukan tiap perubahan keadaan.
+    // Once per session, not on every state change.
     assert_eq!((pa.holds.load(SeqCst), pb.holds.load(SeqCst)), (1, 1));
+    // Both computers may still go to sleep on their own while nobody uses them.
+    assert_eq!((pa.awake.load(SeqCst), pb.awake.load(SeqCst)), (0, 0));
 
     // Lawan berhenti -> sesi di A berakhir -> penjaga A dilepas; B sendiri dilepas saat shutdown.
     b.shutdown();

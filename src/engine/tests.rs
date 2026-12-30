@@ -1167,11 +1167,36 @@ fn closing_reasons_have_short_private_free_text() {
     assert_eq!(close_error(&CloseWhy::Local), None);
     assert_eq!(close_error(&CloseWhy::PeerBye(ByeReason::Duplicate)), None);
     assert!(close_error(&CloseWhy::HelloTimeout).is_some());
+    // A slow answer is not the other computer misbehaving.
+    assert_ne!(
+        close_error(&CloseWhy::LeaseTimeout),
+        close_error(&CloseWhy::Protocol("frame before Hello"))
+    );
     assert!(close_error(&CloseWhy::Transport(io::ErrorKind::TimedOut))
         .unwrap()
         .contains("TimedOut"));
     assert_eq!(deny_text(DenyReason::Locked), "screen is locked");
     assert_eq!(end_text(EndReason::Revoked), "access was removed");
+}
+
+#[test]
+fn only_recent_input_or_a_moving_transfer_keeps_the_computer_awake() {
+    use super::capabilities::in_use;
+    use api::TransferState::*;
+    let none = || std::iter::empty();
+    assert!(!in_use(None, none()), "a connection alone is not use");
+    assert!(in_use(Some(Duration::ZERO), none()));
+    assert!(in_use(
+        Some(AWAKE_AFTER_INPUT - Duration::from_secs(1)),
+        none()
+    ));
+    assert!(!in_use(Some(AWAKE_AFTER_INPUT), none()));
+    for moving in [Preparing, Accepted, Running, Verified] {
+        assert!(in_use(None, [Queued, moving].iter()));
+    }
+    let conflict = Conflict { entries: vec![] };
+    let waiting = [Queued, Offered, Suspended, conflict, Cancelled, Declined];
+    assert!(!in_use(None, waiting.iter()));
 }
 
 #[test]

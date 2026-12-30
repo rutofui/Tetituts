@@ -221,6 +221,8 @@ pub(super) fn build(
         permissions,
         power,
         power_guard: None,
+        awake_guard: None,
+        input_at: None,
         local_monitors,
         focus: FocusView::Local,
         pending_focus_request: None,

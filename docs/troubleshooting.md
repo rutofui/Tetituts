@@ -122,6 +122,14 @@ If the active connection fails, Tetituts can use a working standby immediately a
 
 Update both computers to keep several connections open together. With an older version, Tetituts can still reconnect through another saved address and check for a faster IP connection while using Bluetooth.
 
+### The other computer went to sleep while it was connected
+
+A connection alone doesn’t keep a computer awake. Windows and Linux stay awake while files are moving and for ten minutes after remote mouse or keyboard input. After that, the sleep settings of that computer apply. A Mac always follows its own sleep settings. Wake the computer with its own keyboard or mouse. To reach it at any time, choose a longer sleep time in its system settings.
+
+### The last error says a control request wasn’t answered in time
+
+The connection was working, but one of the computers was too busy to confirm control. Tetituts returns the mouse and keyboard to their own computer and reconnects. If it happens often, look for an app that keeps the processor full on either computer.
+
 ### Tetituts couldn’t confirm a connection change
 
 Tetituts checks the connection after five seconds without an answer. Check both computers before you reconnect or disconnect again.

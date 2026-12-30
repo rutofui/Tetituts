@@ -261,8 +261,9 @@ impl PipeDriver {
     }
 }
 
-/// Penguras untuk backend dengan operasi kirim yang memblokir (BlueZ dan WinRT).
-/// Pesan tetap berada di pipa. Satu notifikasi cukup untuk menguras seluruh antrean.
+/// Drain for backends whose send blocks (BlueZ and WinRT). Messages stay in the
+/// pipe, so one notification is enough to empty the whole queue. Input travels
+/// through this thread when Bluetooth is the active route.
 pub(crate) fn spawn_drain(
     drv: PipeDriver,
     mut send: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
@@ -272,7 +273,7 @@ pub(crate) fn spawn_drain(
     drv.set_outgoing_notify(Arc::new(move || {
         let _ = wake.try_send(());
     }));
-    std::thread::spawn(move || {
+    tetituts::priority::spawn("tetituts-ble-send", move || {
         loop {
             while let Some(message) = drv.take_outgoing() {
                 if send(message).is_err() {
@@ -280,13 +281,14 @@ pub(crate) fn spawn_drain(
                     break;
                 }
             }
-            // close() melepas pengirim. Drop PipeEnd juga membangunkan pekerja.
+            // close() releases the sender. Dropping PipeEnd also wakes this worker.
             if drv.drain_finished() || ready.recv().is_err() {
                 break;
             }
         }
         on_exit();
-    });
+    })
+    .expect("the OS refused to start a thread");
 }
 
 #[cfg(test)]
